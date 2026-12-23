@@ -15,6 +15,7 @@ import App from "./App";
 import ApplyPage from "./ApplyPage";
 import MePage from "./MePage";
 import "./styles.css";
+import "./staff-ui.css";
 
 const path = window.location.pathname.replace(/\/+$/, "") || "/";
 const isApply = path === "/apply" || path.startsWith("/apply/");

@@ -8,7 +8,7 @@ from fastapi import HTTPException
 
 from app.auth_context import get_actor_user_id
 from app.database import get_conn
-from app.services.order_status import sync_order_status, sync_orders_for_items
+from app.services.order_status import outbound_quantities, sync_order_status, sync_orders_for_items, sync_outbound_item_status
 
 # ============================================================
 # FEATURE: ACTION_LOG
@@ -72,8 +72,36 @@ def get_latest_undoable() -> Optional[dict[str, Any]]:
         return _row_out(row) if row else None
 
 
+def _undo_split_item(conn, payload: dict[str, Any]) -> None:
+    """把到货扫码台拆出的剩余行并回原行（两行都还没进运单时才可以）。"""
+    item_id = int(payload["item_id"])
+    rest_id = int(payload["rest_item_id"])
+    rows = {
+        int(r["id"]): r
+        for r in conn.execute(
+            "SELECT id, status, qty, order_id FROM items WHERE id IN (?, ?)", (item_id, rest_id)
+        ).fetchall()
+    }
+    if item_id not in rows or rest_id not in rows:
+        raise HTTPException(status_code=400, detail="拆分的明细已不存在，无法撤回")
+    if any(r["status"] != "ordered" for r in rows.values()) or conn.execute(
+        "SELECT 1 FROM shipment_items WHERE item_id IN (?, ?)", (item_id, rest_id)
+    ).fetchone():
+        raise HTTPException(status_code=400, detail="拆分后的明细已进库或出库，请先撤回那些操作")
+    conn.execute(
+        "UPDATE items SET qty = ? WHERE id = ?",
+        (int(rows[item_id]["qty"]) + int(rows[rest_id]["qty"]), item_id),
+    )
+    conn.execute("DELETE FROM items WHERE id = ?", (rest_id,))
+    from app.services.order_status import sync_order_status
+
+    if rows[item_id]["order_id"] is not None:
+        sync_order_status(conn, int(rows[item_id]["order_id"]))
+
+
 def undo(log_id: int) -> dict[str, Any]:
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             "SELECT * FROM action_logs WHERE id = ?", (log_id,)
         ).fetchone()
@@ -102,6 +130,9 @@ def undo(log_id: int) -> dict[str, Any]:
             _undo_create_shipment(conn, payload)
         elif action_type == "confirm_shipment":
             _undo_confirm_shipment(conn, payload)
+        elif action_type == "confirm_outbound_batch":
+            for shipment_id in payload["shipment_ids"]:
+                _undo_outbound_confirmation(conn, shipment_id)
         elif action_type == "create_outbound_batch":
             _undo_create_outbound_batch(conn, payload)
         elif action_type == "cancel_item":
@@ -116,6 +147,8 @@ def undo(log_id: int) -> dict[str, Any]:
             _undo_create_order_batch(conn, payload)
         elif action_type == "add_lines":
             _undo_add_lines(conn, payload)
+        elif action_type == "split_item":
+            _undo_split_item(conn, payload)
         else:
             raise HTTPException(
                 status_code=400, detail=f"unsupported action type: {action_type}"
@@ -131,8 +164,45 @@ def undo(log_id: int) -> dict[str, Any]:
         return _row_out(updated)
 
 
+_STOCK_STATUS = {
+    "ordered": "已下单",
+    "inbound_shipped": "入库在途",
+    "in_stock": "仓内库存",
+    "outbound_shipped": "出库在途",
+    "delivered": "已签收",
+}
+
+
+def _stock_flow(action_type: str, payload_json: str) -> tuple[str | None, str | None]:
+    try:
+        payload = json.loads(payload_json)
+    except (TypeError, ValueError):
+        return None, None
+    if not isinstance(payload, dict):
+        return None, None
+    direction = payload.get("direction")
+    if action_type == "create_shipment" and direction == "inbound":
+        return "已下单", "入库在途"
+    if action_type == "confirm_shipment":
+        if direction == "inbound":
+            return "入库在途", "仓内库存"
+        if direction == "outbound":
+            return "出库在途", "已签收"
+    batch_id = payload.get("batch_id")
+    if action_type == "create_outbound_batch":
+        return "仓内库存", f"出库批次 #{batch_id}" if batch_id else "出库在途"
+    if action_type == "confirm_outbound_batch":
+        return f"出库批次 #{batch_id}" if batch_id else "出库在途", "已签收"
+    if action_type in ("cancel_order", "cancel_item"):
+        previous = payload.get("prev_status")
+        if isinstance(previous, str) and previous in _STOCK_STATUS:
+            return _STOCK_STATUS[previous], "已取消"
+    return None, None
+
+
 def _row_out(row) -> dict[str, Any]:
     keys = row.keys()
+    flow_from, flow_to = _stock_flow(row["action_type"], row["payload_json"])
     return {
         "id": row["id"],
         "action_type": row["action_type"],
@@ -141,6 +211,8 @@ def _row_out(row) -> dict[str, Any]:
         "undone_at": row["undone_at"],
         "undoable": row["undone_at"] is None,
         "actor_user_id": row["actor_user_id"] if "actor_user_id" in keys else None,
+        "flow_from": flow_from,
+        "flow_to": flow_to,
     }
 
 
@@ -183,7 +255,28 @@ def _undo_create_shipment(conn, payload: dict[str, Any]) -> None:
     sync_orders_for_items(conn, item_ids)
 
 
+def _undo_outbound_confirmation(conn, shipment_id: int) -> None:
+    updated = conn.execute(
+        """
+        UPDATE shipments SET status = 'shipped', delivered_at = NULL
+        WHERE id = ? AND direction = 'outbound' AND status = 'delivered'
+        """,
+        (shipment_id,),
+    )
+    if updated.rowcount != 1:
+        raise HTTPException(status_code=400, detail="shipment is not confirmed")
+    ids = [row["item_id"] for row in conn.execute(
+        "SELECT item_id FROM shipment_items WHERE shipment_id = ?", (shipment_id,)
+    )]
+    for iid in ids:
+        sync_outbound_item_status(conn, iid)
+    sync_orders_for_items(conn, ids)
+
+
 def _undo_confirm_shipment(conn, payload: dict[str, Any]) -> None:
+    if payload.get("quantity_allocations"):
+        _undo_outbound_confirmation(conn, payload["shipment_id"])
+        return
     shipment_id = payload["shipment_id"]
     ship = conn.execute(
         "SELECT * FROM shipments WHERE id = ?", (shipment_id,)
@@ -210,6 +303,8 @@ def _undo_confirm_shipment(conn, payload: dict[str, Any]) -> None:
             )
         if current["status"] == "cancelled":
             continue
+        if payload.get("direction") == "inbound" and outbound_quantities(conn, item["id"])["packed"]:
+            raise HTTPException(status_code=409, detail="已有部分货物出库，不能撤回到仓")
         conn.execute(
             "UPDATE items SET status = ?, arrived_at = ? WHERE id = ?",
             (item["status"], item.get("arrived_at"), item["id"]),
@@ -243,6 +338,20 @@ def _undo_create_outbound_batch(conn, payload: dict[str, Any]) -> None:
             status_code=400,
             detail="batch already confirmed; cannot undo",
         )
+
+    if payload.get("quantity_allocations"):
+        ids = [row["item_id"] for row in conn.execute(
+            """
+            SELECT DISTINCT si.item_id FROM shipment_items si
+            JOIN shipments s ON s.id = si.shipment_id WHERE s.batch_id = ?
+            """,
+            (batch_id,),
+        )]
+        conn.execute("DELETE FROM outbound_batches WHERE id = ?", (batch_id,))
+        for iid in ids:
+            sync_outbound_item_status(conn, iid)
+        sync_orders_for_items(conn, ids)
+        return
 
     for item in payload["item_restores"]:
         current = conn.execute(

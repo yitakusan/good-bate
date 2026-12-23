@@ -70,7 +70,9 @@ class RetailerCartOrderTests(IsolatedDbTestCase):
         self.assertEqual(order["lines"][0]["unit_cost"], 1500.0)
         self.assertEqual(order["order_total"], 1500.0)
 
-    def test_duplicate_order_ref_is_allowed(self) -> None:
+    def test_duplicate_order_ref_same_shop_is_rejected(self) -> None:
+        from fastapi import HTTPException
+
         parsed = parse_template(
             TEMPLATE_CSV.encode("utf-8"),
             "sample.csv",
@@ -79,9 +81,9 @@ class RetailerCartOrderTests(IsolatedDbTestCase):
         first = orders_svc.create_order(
             OrderCreate(**build_order_payload(parsed["eligible"], "BR-DUP", 1800))
         )
-        second = orders_svc.create_order(
-            OrderCreate(**build_order_payload(parsed["eligible"], "BR-DUP", 1900))
-        )
-        self.assertNotEqual(first["id"], second["id"])
-        self.assertEqual(first["order_ref"], "BR-DUP")
-        self.assertEqual(second["order_ref"], "BR-DUP")
+        with self.assertRaises(HTTPException) as ctx:
+            orders_svc.create_order(
+                OrderCreate(**build_order_payload(parsed["eligible"], "BR-DUP", 1900))
+            )
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertIn(f"#{first['id']}", ctx.exception.detail)

@@ -203,6 +203,10 @@ async def _fetch(
     return await client.get(url, follow_redirects=True, timeout=timeout)
 
 
+MOVIC_QUEUE_RETRIES = 40
+MOVIC_QUEUE_WAIT_SECONDS = 5.0
+
+
 async def _fill_ecbeing_goods_images(products: list[dict[str, Any]]) -> int:
     """Order HTML has no product photo. Load each goods page and keep /img/goods/L/."""
     from app.scrapers.movic import image_url_from_goods_page
@@ -216,8 +220,7 @@ async def _fill_ecbeing_goods_images(products: list[dict[str, Any]]) -> int:
     if not pending:
         return 0
 
-    async def one(product: dict[str, Any]) -> str:
-        url = str(product.get("source_url") or "")
+    async def one(client: httpx.AsyncClient, url: str) -> str:
         try:
             resp = await _fetch(client, url, timeout=12.0)
         except httpx.HTTPError:
@@ -226,14 +229,65 @@ async def _fill_ecbeing_goods_images(products: list[dict[str, Any]]) -> int:
             return ""
         return image_url_from_goods_page(resp.text, str(resp.url))
 
+    async def one_movic(client: httpx.AsyncClient, url: str) -> dict[str, Any]:
+        # movic 高峰时返回排队页（503 或「大変混みあっております」）：等一会儿再试。
+        from app.scrapers.movic import is_movic_waiting_room, parse_movic_goods_html
+
+        for attempt in range(MOVIC_QUEUE_RETRIES):
+            try:
+                resp = await _fetch(client, url, timeout=12.0)
+            except httpx.HTTPError:
+                resp = None
+            if resp is not None and resp.status_code == 200 and not is_movic_waiting_room(resp.text):
+                return parse_movic_goods_html(resp.text, str(resp.url)) or {}
+            if resp is not None and resp.status_code not in (503, 429) and not is_movic_waiting_room(resp.text):
+                return {}
+            await asyncio.sleep(MOVIC_QUEUE_WAIT_SECONDS)
+        return {}
+
+    images: list[str] = [""] * len(pending)
     async with httpx.AsyncClient(headers=HEADERS) as client:
-        images = await asyncio.gather(*(one(product) for product in pending))
+        # movic 串行取图和 JAN（逐个等排队），其它站并发
+        for index, product in enumerate(pending):
+            url = str(product.get("source_url") or "")
+            if "movic.jp" in url:
+                goods = await one_movic(client, url)
+                images[index] = str(goods.get("image_url") or "")
+                if goods.get("barcode") and not product.get("barcode"):
+                    product["barcode"] = goods["barcode"]
+        others = [
+            (index, str(product.get("source_url") or ""))
+            for index, product in enumerate(pending)
+            if "movic.jp" not in str(product.get("source_url") or "")
+        ]
+        if others:
+            fetched = await asyncio.gather(*(one(client, url) for _, url in others))
+            for (index, _), image in zip(others, fetched):
+                images[index] = image
     filled = 0
     for product, image in zip(pending, images):
         if image:
             product["image_url"] = image
             filled += 1
     return filled
+
+
+def _movic_goods_result(parsed: dict[str, Any]) -> dict[str, Any]:
+    product = _product_dict(
+        name=parsed["name"],
+        source_url=parsed.get("source_url") or "",
+        shop=parsed.get("shop") or "movic.jp",
+        unit_cost=parsed.get("unit_cost"),
+        image_url=parsed.get("image_url") or "",
+        barcode=parsed.get("barcode") or "",
+        release_date=parsed.get("release_date"),
+    )
+    extra = "，JAN " + product["barcode"] if product["barcode"] else ""
+    return {
+        "kind": "list",
+        "products": [product],
+        "message": f"已从 movic 商品页抓取 1 件（税込价{extra}），请核对后导入",
+    }
 
 
 class RetailerAccessBlockedError(RuntimeError):
@@ -1042,6 +1096,43 @@ async def scrape_html_document(html: str, source_url: str = "") -> dict[str, Any
         }
 
     # vvstore.jp ご注文履歴詳細 — multi-line order with unit price + shipping.
+    from app.scrapers.felissimo import (
+        is_felissimo_order_detail_html,
+        parse_felissimo_order_detail_html,
+    )
+
+    if is_felissimo_order_detail_html(html):
+        parsed = parse_felissimo_order_detail_html(html)
+        products = parsed.get("products") or []
+        if not products:
+            raise ValueError(
+                "检测到 felissimo（フェリシモ）お申し込み内容の詳細页，但未能解析出商品。"
+                "请确认保存的是整页 HTML。"
+            )
+        for product in products:
+            if not product.get("ip"):
+                product["ip"] = _guess_ip(product.get("name") or "")
+        qty_sum = sum(int(p.get("qty") or 1) for p in products)
+        order_ref = parsed.get("order_ref") or ""
+        slip = parsed.get("slip_no") or ""
+        fee = parsed.get("shipping_fee")
+        total = parsed.get("order_total")
+        return {
+            "kind": "list",
+            "products": products,
+            "message": (
+                f"已从 felissimo 注文番号 {order_ref or '（未识别）'}解析 {len(products)} 种"
+                f"（合计数量 {qty_sum}"
+                + (f"，运费 ¥{int(fee)}" if fee is not None else "")
+                + (f"，合计 ¥{int(total)}" if total is not None else "")
+                + (f"，伝票番号 {slip}" if slip else "")
+                + "）。页面没有条码，入库时请扫码补。请核对后导入"
+            ),
+            "order_ref": order_ref,
+            "shipping_fee": fee,
+            "order_total": total,
+        }
+
     if is_vvstore_order_detail_html(html):
         parsed = parse_vvstore_order_detail_html(html)
         products = parsed.get("products") or []
@@ -1593,6 +1684,13 @@ async def scrape_html_document(html: str, source_url: str = "") -> dict[str, Any
             "order_total": total,
         }
 
+    from app.scrapers.movic import is_movic_goods_html, parse_movic_goods_html
+
+    if is_movic_goods_html(html):
+        goods = parse_movic_goods_html(html, source_url if "movic.jp" in (source_url or "") else "")
+        if goods:
+            return _movic_goods_result(goods)
+
     # movic.jp 購入履歴詳細. Line 合計 is subtotal; 手数料 is not shipping.
     from app.scrapers.movic import (
         is_movic_order_detail_html,
@@ -1624,17 +1722,22 @@ async def scrape_html_document(html: str, source_url: str = "") -> dict[str, Any
             else ""
         )
         shop = (products[0].get("shop") or "") if products else ""
-        store_label = "カドスト" if "kadokawa" in shop else "ムービック"
+        store_label = (
+            "カドスト" if "kadokawa" in shop
+            else "TOHO ENTERTAINMENT ONLINE" if "tohoentertainment" in shop
+            else "ムービック"
+        )
         ref_label = "注文コード" if "kadokawa" in shop else "オーダーＩＤ"
         ref_text = f"{ref_label} {order_ref}" if order_ref else "購入履歴詳細"
+        jan_before = sum(1 for product in products if product.get("barcode"))
+        image_n = await _fill_ecbeing_goods_images(products)
+        image_text = f"，已从商品页补 {image_n} 张主图" if image_n else ""
         jan_n = sum(1 for product in products if product.get("barcode"))
         jan_text = (
             f"{jan_n} 行已从13位商品代码填入 JAN"
-            if jan_n
-            else "订单页无 JAN"
+            if jan_n and not jan_before
+            else (f"{jan_n} 行 JAN（{jan_before} 行来自订单页，其余从商品页补）" if jan_n else "订单页无 JAN")
         )
-        image_n = await _fill_ecbeing_goods_images(products)
-        image_text = f"，已从商品页补 {image_n} 张主图" if image_n else ""
         return {
             "kind": "list",
             "products": products,
@@ -1686,11 +1789,221 @@ async def scrape_html_document(html: str, source_url: str = "") -> dict[str, Any
             "order_total": total,
         }
 
+    # PONYCANYON STORE 注文情報詳細（商品番号 P… / 単価 / 数量、画像・リンク・JAN は無し）.
+    from app.scrapers.ponycanyon import is_ponycanyon_order_html, parse_ponycanyon_order_html
+
+    if is_ponycanyon_order_html(html):
+        parsed = parse_ponycanyon_order_html(html)
+        products = parsed.get("products") or []
+        if not products:
+            raise ValueError("检测到 PONYCANYON 注文详情，但未能解析出商品。请确认复制的是整页源代码。")
+        for product in products:
+            if not product.get("ip"):
+                product["ip"] = _guess_ip(product.get("name") or "")
+        qty_sum = sum(int(p.get("qty") or 1) for p in products)
+        return {
+            "kind": "list",
+            "products": products,
+            "order_ref": parsed.get("order_ref") or "",
+            "shipping_fee": parsed.get("shipping_fee"),
+            "message": (
+                f"已从 PONYCANYON STORE 注文番号 {parsed.get('order_ref') or '?'} 解析 {len(products)} 种"
+                f"（合计数量 {qty_sum}，商品合计 ¥{int(parsed.get('items_total') or 0)}，送料 ¥{int(parsed.get('shipping_fee') or 0)}，"
+                f"注文合计 ¥{int(parsed.get('order_total') or 0)}；页面无商品图和链接，无 JAN），请核对后导入"
+            ),
+        }
+
+    # EDITH ONLINE 注文履歴（一覧ページ）：商品金額 / 数量、画像あり、リンク・JAN なし.
+    from app.scrapers.edith import is_edith_order_html, parse_edith_order_html
+
+    if is_edith_order_html(html):
+        parsed = parse_edith_order_html(html)
+        products = parsed.get("products") or []
+        if not products:
+            raise ValueError("检测到 EDITH ONLINE 注文履歴，但未能解析出商品。请确认复制的是整页源代码。")
+        for product in products:
+            if not product.get("ip"):
+                product["ip"] = _guess_ip(product.get("name") or "")
+        qty_sum = sum(int(p.get("qty") or 1) for p in products)
+        return {
+            "kind": "list",
+            "products": products,
+            "order_ref": parsed.get("order_ref") or "",
+            "shipping_fee": parsed.get("shipping_fee"),
+            "message": (
+                f"已从 EDITH ONLINE 注文番号 {parsed.get('order_ref') or '?'} 解析 {len(products)} 种"
+                f"（合计数量 {qty_sum}，商品合计 ¥{int(parsed.get('items_total') or 0)}，注文合计 ¥{int(parsed.get('order_total') or 0)}；"
+                "特典（抽选特典）未计入；订单页无 JAN 和商品链接）请核对后导入"
+            ),
+        }
+
+    # camos store（Shopify）注文詳細：数量 / 単価 / 小計 / 送料.
+    from app.scrapers.camos import is_camos_order_html, parse_camos_order_html
+
+    if is_camos_order_html(html):
+        parsed = parse_camos_order_html(html)
+        products = parsed.get("products") or []
+        if not products:
+            raise ValueError("检测到 camos store 注文详情，但未能解析出商品。请确认复制的是整页源代码。")
+        for product in products:
+            if not product.get("ip"):
+                product["ip"] = _guess_ip(product.get("name") or "")
+        qty_sum = sum(int(p.get("qty") or 1) for p in products)
+        return {
+            "kind": "list",
+            "products": products,
+            "order_ref": parsed.get("order_ref") or "",
+            "shipping_fee": parsed.get("shipping_fee"),
+            "message": (
+                f"已从 camos store 注文 #{parsed.get('order_ref') or '?'} 解析 {len(products)} 种"
+                f"（合计数量 {qty_sum}，小计 ¥{int(parsed.get('items_total') or 0)}，送料 ¥{int(parsed.get('shipping_fee') or 0)}；单价为税込，订单页无 JAN）"
+                "，请核对后导入"
+            ),
+        }
+
+    # HMV&BOOKS online ご注文のまとめ / ご注文内容詳細（配送料・合計は页面に無い）.
+    from app.scrapers.hmv_order import is_hmv_order_summary_html, parse_hmv_order_summary_html
+
+    if is_hmv_order_summary_html(html):
+        parsed = parse_hmv_order_summary_html(html)
+        products = parsed.get("products") or []
+        if not products:
+            raise ValueError("检测到 HMV&BOOKS 注文内容，但未能解析出商品。请确认复制的是整页源代码。")
+        for product in products:
+            if not product.get("ip"):
+                product["ip"] = _guess_ip(product.get("name") or "")
+        qty_sum = sum(int(p.get("qty") or 1) for p in products)
+        ref_text = f"注文番号 {parsed['order_ref']} " if parsed.get("order_ref") else ""
+        return {
+            "kind": "list",
+            "products": products,
+            "order_ref": parsed.get("order_ref") or "",
+            "message": (
+                f"已从 HMV&BOOKS {ref_text}解析 {len(products)} 种（合计数量 {qty_sum}；"
+                "单价取「金額」一列，页面没有运费和合计，请自行核对；订单页无 JAN），请核对后导入"
+            ),
+        }
+
+    # ホビーストック 注文内容（注文ID / 数量 / 価格（税込）、画像と商品リンク付き）.
+    from app.scrapers.hobbystock import is_hobbystock_order_html, parse_hobbystock_order_html
+
+    if is_hobbystock_order_html(html):
+        parsed = parse_hobbystock_order_html(html)
+        products = parsed.get("products") or []
+        if not products:
+            raise ValueError("检测到 ホビーストック 注文内容，但未能解析出商品。请确认复制的是整页源代码。")
+        for product in products:
+            if not product.get("ip"):
+                product["ip"] = _guess_ip(product.get("name") or "")
+        qty_sum = sum(int(p.get("qty") or 1) for p in products)
+        ref_text = f"注文ID {parsed['order_ref']} " if parsed.get("order_ref") else ""
+        status_text = f"（页面状态：{parsed['status']}）" if parsed.get("status") else ""
+        return {
+            "kind": "list",
+            "products": products,
+            "order_ref": parsed.get("order_ref") or "",
+            "shipping_fee": parsed.get("shipping_fee"),
+            "message": (
+                f"已从 ホビーストック {ref_text}解析 {len(products)} 种"
+                f"（合计数量 {qty_sum}，配送料 ¥{int(parsed.get('shipping_fee') or 0)}，"
+                f"商品合计 ¥{int(parsed.get('items_total') or 0)}；单价为价格（税込），订单页无 JAN）{status_text}，请核对后导入"
+            ),
+        }
+
+    # WEGO ONLINE STORE 注文詳細（Shopify テーマ、日文ラベル）.
+    from app.scrapers.wego import is_wego_order_html, parse_wego_order_html
+
+    if is_wego_order_html(html):
+        parsed = parse_wego_order_html(html)
+        products = parsed.get("products") or []
+        if not products:
+            raise ValueError("检测到 WEGO ONLINE STORE 注文详情，但未能解析出商品。请确认复制的是整页源代码。")
+        for product in products:
+            if not product.get("ip"):
+                product["ip"] = _guess_ip(product.get("name") or "")
+        qty_sum = sum(int(p.get("qty") or 1) for p in products)
+        refund_text = (
+            f"；⚠ 此订单已退款（返金済み ¥{int(parsed.get('refunded_total') or 0)}），注文合计显示 ¥{int(parsed.get('order_total') or 0)}，请确认是否还要入库"
+            if parsed.get("refunded")
+            else ""
+        )
+        ref_text = f"注文 #{parsed['order_ref']} " if parsed.get("order_ref") else ""
+        return {
+            "kind": "list",
+            "products": products,
+            "order_ref": parsed.get("order_ref") or "",
+            "shipping_fee": parsed.get("shipping_fee"),
+            "message": (
+                f"已从 WEGO ONLINE STORE {ref_text}解析 {len(products)} 种"
+                f"（合计数量 {qty_sum}，商品金额 ¥{int(parsed.get('items_total') or 0)}，单价为页面显示的税込价，订单页无 JAN）{refund_text}，请核对后导入"
+            ),
+        }
+
     # Shopify new customer accounts: rendered 注文アイテム rows. View-source has no lines.
     from app.scrapers.shopify_account import (
         is_shopify_customer_order_html,
         parse_shopify_customer_order_html,
     )
+
+    from app.scrapers.shopify_theme_order import (
+        is_shopify_theme_order_html,
+        parse_shopify_theme_order_html,
+    )
+
+    from app.scrapers.pbandai_order import is_pbandai_order_html, parse_pbandai_order_html
+
+    if is_pbandai_order_html(html):
+        parsed = parse_pbandai_order_html(html)
+        products = parsed.get("products") or []
+        if products:
+            for product in products:
+                if not product.get("ip"):
+                    product["ip"] = _guess_ip(product.get("name") or "")
+            fee = parsed.get("shipping_fee")
+            total = parsed.get("order_total")
+            return {
+                "kind": "list",
+                "products": products,
+                "message": (
+                    f"已从プレミアムバンダイ 注文番号 {parsed.get('order_ref') or '?'} 解析 {len(products)} 种"
+                    f"（合计数量 {sum(int(p.get('qty') or 1) for p in products)}"
+                    + (f"，运费 ¥{int(fee)}" if fee is not None else "")
+                    + (f"，合计 ¥{int(total)}" if total is not None else "")
+                    + "，单价为税込）"
+                    + ("。注意：这页被浏览器翻译过，品名是机翻中文，建议关掉翻译重新保存，或导入后改回日文名" if parsed.get("translated") else "")
+                    + "。请核对后导入"
+                ),
+                "order_ref": parsed.get("order_ref") or "",
+                "shipping_fee": fee,
+                "order_total": total,
+            }
+
+    if is_shopify_theme_order_html(html):
+        parsed = parse_shopify_theme_order_html(html)
+        products = parsed.get("products") or []
+        if products:
+            for product in products:
+                if not product.get("ip"):
+                    product["ip"] = _guess_ip(product.get("name") or "")
+            qty_sum = sum(int(p.get("qty") or 1) for p in products)
+            fee = parsed.get("shipping_fee")
+            total = parsed.get("order_total")
+            shop = products[0].get("shop") or "Shopify"
+            tax_note = "，单价已按消費税折成税込" if parsed.get("tax_factor", 1.0) != 1.0 else ""
+            return {
+                "kind": "list",
+                "products": products,
+                "message": (
+                    f"已从 {shop} 注文 #{parsed.get('order_ref') or '?'} 解析 {len(products)} 种（合计数量 {qty_sum}"
+                    + (f"，运费 ¥{int(fee)}" if fee is not None else "")
+                    + (f"，合计 ¥{int(total)}" if total is not None else "")
+                    + (f"，追跡番号 {parsed['tracking_no']}" if parsed.get("tracking_no") else "")
+                    + f"{tax_note}），请核对后导入"
+                ),
+                "order_ref": parsed.get("order_ref") or "",
+                "shipping_fee": fee,
+                "order_total": total,
+            }
 
     if is_shopify_customer_order_html(html):
         parsed = parse_shopify_customer_order_html(html)
@@ -1717,6 +2030,8 @@ async def scrape_html_document(html: str, source_url: str = "") -> dict[str, Any
         return {
             "kind": "list",
             "products": products,
+            "order_ref": order_ref,
+            "shipping_fee": fee,
             "message": (
                 f"已从 Shopify 顾客订单 {shop_text}{ref_text}解析 {len(products)} 种"
                 f"（合计数量 {qty_sum}{fee_text}{total_text}；单价为税込{shop_hint}），请核对后导入"
@@ -1887,7 +2202,27 @@ async def scrape_url(url: str) -> dict[str, Any]:
             "1999.co.jp 抓取失败（可能被 Cloudflare 拦截）。可改用 curl 可访问的网络环境后重试。"
         )
 
+    from app.scrapers.movic import (
+        is_movic_goods_url,
+        is_movic_waiting_room,
+        parse_movic_goods_html,
+    )
+
     async with httpx.AsyncClient(headers=HEADERS) as client:
+        if is_movic_goods_url(url):
+            try:
+                resp = await _fetch(client, url)
+            except httpx.HTTPError as exc:
+                raise ValueError(f"movic 商品页打不开：{exc}") from exc
+            if resp.status_code == 200 and not is_movic_waiting_room(resp.text):
+                goods = parse_movic_goods_html(resp.text, str(resp.url))
+                if goods:
+                    return _movic_goods_result(goods)
+            if is_movic_waiting_room(resp.text) or resp.status_code == 503:
+                raise ValueError(
+                    "movic 网站现在在排队（ただいま大変混みあっております），程序拿不到商品页。"
+                    "请稍后再试，或在浏览器打开商品页 → 查看网页源代码 → 整页粘贴到抓取框。"
+                )
         if is_futureshop_product_url(url):
             try:
                 resp = await _fetch(client, url)

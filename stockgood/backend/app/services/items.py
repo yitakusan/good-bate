@@ -9,7 +9,7 @@ from app.database import get_conn
 from app.models import ItemCreate, ItemUpdate, LineCreate, OrderCreate
 from app.services import action_log
 from app.services import orders as orders_svc
-from app.services.order_status import sync_order_status
+from app.services.order_status import outbound_quantities, sync_order_status
 from app.warehouse_scope import ensure_visible, stamp_warehouse_id, warehouse_and
 from app.services.orders import (
     _attach_line_shipments,
@@ -307,6 +307,7 @@ def update_item(item_id: int, payload: ItemUpdate) -> dict[str, Any]:
 
     params.append(item_id)
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         exists = conn.execute(
             "SELECT id, status, name, order_id FROM items WHERE id = ?",
             (item_id,),
@@ -314,6 +315,8 @@ def update_item(item_id: int, payload: ItemUpdate) -> dict[str, Any]:
         if not exists:
             raise HTTPException(status_code=404, detail="item not found")
         prev_status = exists["status"]
+        if ("qty" in data or data.get("status") == "cancelled") and outbound_quantities(conn, item_id)["packed"]:
+            raise HTTPException(status_code=409, detail="此明细已有出库记录，请在出库批次内调整装箱数量")
         conn.execute(f"UPDATE items SET {', '.join(fields)} WHERE id = ?", params)
         if data.get("status") == "cancelled" and prev_status != "cancelled":
             action_log.record(
@@ -338,6 +341,48 @@ def update_item(item_id: int, payload: ItemUpdate) -> dict[str, Any]:
             (item_id,),
         ).fetchone()
         return _attach_line_shipments(conn, dict(row))
+
+
+def split_item(item_id: int, keep_qty: int) -> dict[str, Any]:
+    """到货扫码台：实收少于订单数量时，把一行拆成「实收 keep_qty 件」和「未到的剩余件数」两行。
+
+    只拆还没进任何运单的「已下单」明细，剩余行保持已下单，之后到货再入库。
+    """
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT i.*, o.warehouse_id AS warehouse_id FROM items i "
+            "LEFT JOIN orders o ON o.id = i.order_id WHERE i.id = ?",
+            (item_id,),
+        ).fetchone()
+        ensure_visible(row, "item not found")
+        if row["status"] != "ordered":
+            raise HTTPException(status_code=400, detail="只能拆分「已下单」且未进库的明细")
+        if conn.execute("SELECT 1 FROM shipment_items WHERE item_id = ?", (item_id,)).fetchone():
+            raise HTTPException(status_code=400, detail="此明细已有运单记录，不能拆分")
+        total = int(row["qty"])
+        if not (1 <= keep_qty < total):
+            raise HTTPException(status_code=400, detail=f"拆分件数须在 1 到 {total - 1} 之间")
+        cols = [
+            r[1] for r in conn.execute("PRAGMA table_info(items)").fetchall()
+            if r[1] not in ("id", "qty")
+        ]
+        conn.execute("UPDATE items SET qty = ? WHERE id = ?", (keep_qty, item_id))
+        cur = conn.execute(
+            f"INSERT INTO items ({', '.join(cols)}, qty) "
+            f"SELECT {', '.join(cols)}, ? FROM items WHERE id = ?",
+            (total - keep_qty, item_id),
+        )
+        rest_id = int(cur.lastrowid)
+        action_log.record(
+            conn,
+            "split_item",
+            f"拆分明细「{row['name']}」：实收 {keep_qty} 件，未到 {total - keep_qty} 件",
+            {"item_id": item_id, "rest_item_id": rest_id, "keep_qty": keep_qty, "total_qty": total},
+        )
+        if row["order_id"] is not None:
+            sync_order_status(conn, int(row["order_id"]))
+    return {"kept": get_item(item_id), "rest": get_item(rest_id)}
 
 
 def list_shops() -> list[str]:

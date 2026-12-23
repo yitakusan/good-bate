@@ -197,6 +197,11 @@ export function scrapeProductMatchKey(product: {
           ? `zozo:goods:${zozoGoods[1]}:did:${did}`
           : `zozo:goods:${zozoGoods[1]}`;
       }
+      // WEGO: 同一商品页里柄1～柄4是不同 SKU（链接相同），名字要进 key，否则会合并成一行。
+      if (host.includes("wego.jp") && /\/products\//i.test(path)) {
+        const name = (product.name || "").trim().toLowerCase();
+        return name ? `wego:${path.toLowerCase()}:${name}` : `wego:${path.toLowerCase()}`;
+      }
       return `${host}${path}`.toLowerCase();
     } catch {
       return rawUrl

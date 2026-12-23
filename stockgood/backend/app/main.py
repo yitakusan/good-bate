@@ -5,11 +5,13 @@ import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator, Optional
+from urllib.parse import quote
 
 from fastapi import Cookie, Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 from app.auth import (
     SESSION_COOKIE,
@@ -58,6 +60,9 @@ from app.models import (
     OutboundBatchOut,
     OutboundBatchUpdate,
     OutboundInvPreview,
+    PackingListRequest,
+    GroceryDraftRequest,
+    RecipientIn,
     RegisterCustomerIn,
     RetailerCartAddRequest,
     RetailerCartAddResult,
@@ -79,6 +84,7 @@ from app.models import (
 )
 from app.rate_limit import rate_limit
 from app.scrapers.preview import scrape_html_document, scrape_url
+from app.services.product_catalog import apply_catalog
 from app.services import action_log as action_log_svc
 from app.services import apply_stats as apply_stats_svc
 from app.services import finance as finance_svc
@@ -87,13 +93,14 @@ from app.services import order_requests as order_requests_svc
 from app.services import orders as orders_svc
 from app.services import warehouses as warehouses_svc
 from app.services import outbound_batches as outbound_svc
+from app.services import outbound_draft as outbound_draft_svc
 from app.services import shipments as shipments_svc
 from app.services import stock_boxes as stock_boxes_svc
 from app.settings import get_settings
 from app.tunnel_status import get_tunnel_status, start_tunnel, stop_tunnel
 
 ITEM_IMAGES_DIR = DATA_DIR / "item_images"
-APP_VERSION = "0.13.1"
+APP_VERSION = "0.16.0"
 
 # ============================================================
 # SHARED MODULE
@@ -399,12 +406,16 @@ def tunnel_status(_: dict = Depends(require_staff)) -> dict[str, object]:
 @app.post("/api/tunnel/start", tags=["系统"], summary="开启隧道")
 def tunnel_start(_: dict = Depends(require_admin_role)) -> dict[str, object]:
     """启动 Cloudflare 快速隧道（需管理员）。"""
+    if get_settings().is_shadow:
+        raise HTTPException(status_code=403, detail="影子库仅供本机试用")
     return start_tunnel()
 
 
 @app.post("/api/tunnel/stop", tags=["系统"], summary="关闭隧道")
 def tunnel_stop(_: dict = Depends(require_admin_role)) -> dict[str, object]:
     """停止本机 cloudflared 隧道进程。"""
+    if get_settings().is_shadow:
+        raise HTTPException(status_code=403, detail="影子库仅供本机试用")
     return stop_tunnel()
 
 
@@ -431,8 +442,8 @@ async def public_scrape(payload: ScrapeRequest, request: Request) -> dict:
     rate_limit(request, limit=15, window=60.0)
     try:
         if (payload.html or "").strip():
-            return await scrape_html_document(payload.html or "", payload.url or "")
-        return await scrape_url(payload.url)
+            return apply_catalog(await scrape_html_document(payload.html or "", payload.url or ""))
+        return apply_catalog(await scrape_url(payload.url))
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
@@ -817,8 +828,8 @@ async def scrape(
     """员工抓取：传商品 `url`，或整页 `html`（zozo.jp 等被 Akamai 拦截时）。"""
     try:
         if (payload.html or "").strip():
-            return await scrape_html_document(payload.html or "", payload.url or "")
-        return await scrape_url(payload.url)
+            return apply_catalog(await scrape_html_document(payload.html or "", payload.url or ""))
+        return apply_catalog(await scrape_url(payload.url))
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
@@ -908,6 +919,18 @@ def add_retailer_cart(
 def get_item(item_id: int, _: dict = Depends(require_staff)) -> dict:
     """按 ID 获取单条货品。"""
     return items_svc.get_item(item_id)
+
+
+class ItemSplit(BaseModel):
+    keep_qty: int
+
+
+@app.post("/api/items/{item_id}/split", tags=["货品"], summary="按实收件数拆分明细")
+def split_item(
+    item_id: int, payload: ItemSplit, _: dict = Depends(require_warehouse)
+) -> dict:
+    """到货扫码台用：实收少于订单数量时拆成两行，剩余行保持已下单。"""
+    return items_svc.split_item(item_id, payload.keep_qty)
 
 
 @app.patch(
@@ -1164,6 +1187,49 @@ def list_outbound_batches(
     return outbound_svc.list_batches(limit=limit)
 
 
+class OutboundDraftSave(BaseModel):
+    data: Optional[dict] = None
+    base_rev: Optional[int] = None
+
+
+@app.get("/api/outbound-draft", tags=["出库"], summary="读取分包草稿")
+def get_outbound_draft(_: dict = Depends(require_warehouse)) -> dict:
+    """分包工作台的草稿小包。存在库里，换浏览器也能看到。"""
+    return outbound_draft_svc.get_draft()
+
+
+@app.put("/api/outbound-draft", tags=["出库"], summary="保存分包草稿")
+def put_outbound_draft(
+    payload: OutboundDraftSave, _: dict = Depends(require_warehouse)
+) -> dict:
+    """data 为空表示清空。base_rev 与库里不一致时返回 409。"""
+    return outbound_draft_svc.save_draft(payload.data, payload.base_rev)
+
+
+@app.post("/api/forwarder-import/preview", tags=["出库"], summary="回单导入：预览匹配")
+async def forwarder_import_preview(
+    file: UploadFile = File(...), _: dict = Depends(require_warehouse)
+) -> dict:
+    """上传转运公司发货表，按条码+件数对上分包草稿里的小包（只预览，不写库）。"""
+    from app.services import forwarder_import
+
+    raw = await file.read()
+    return await asyncio.to_thread(forwarder_import.preview, raw, file.filename or "")
+
+
+@app.post("/api/forwarder-import/apply", tags=["出库"], summary="回单导入：标记发出")
+async def forwarder_import_apply(
+    file: UploadFile = File(...),
+    draft_rev: Optional[int] = Query(default=None),
+    _: dict = Depends(require_warehouse),
+) -> dict:
+    """重新匹配后按主单号建出库批次，并把发出的小包移出草稿。"""
+    from app.services import forwarder_import
+
+    raw = await file.read()
+    return await asyncio.to_thread(forwarder_import.apply, raw, file.filename or "", draft_rev)
+
+
 @app.post(
     "/api/outbound-batches",
     response_model=OutboundBatchOut,
@@ -1297,6 +1363,117 @@ def export_outbound_inv(
         ),
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@app.post("/api/outbound-batches/preview-packing.xlsx", tags=["出库"])
+def export_draft_packing(payload: PackingListRequest, _: dict = Depends(require_warehouse)) -> Response:
+    content = outbound_svc.export_packing_xlsx(boxes=[box.model_dump() for box in payload.boxes])
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="packing-draft.xlsx"'},
+    )
+
+
+@app.get("/api/outbound-batches/{batch_id}/packing.xlsx", tags=["出库"])
+def export_batch_packing(batch_id: int, _: dict = Depends(require_warehouse)) -> Response:
+    content = outbound_svc.export_packing_xlsx(batch_id=batch_id)
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="packing-{batch_id}.xlsx"'},
+    )
+
+
+# FEATURE: RECIPIENTS  发货收件人（保存地址，2026-12-12 用户同意）
+@app.get("/api/recipients", tags=["收件人"], summary="收件人列表")
+def list_recipients(_: dict = Depends(require_warehouse)) -> list[dict]:
+    from app.services import recipients as recipients_svc
+
+    return recipients_svc.list_recipients()
+
+
+@app.post("/api/recipients", tags=["收件人"], summary="新增收件人")
+def create_recipient(payload: RecipientIn, _: dict = Depends(require_warehouse)) -> dict:
+    from app.services import recipients as recipients_svc
+
+    return recipients_svc.create(payload.model_dump())
+
+
+@app.put("/api/recipients/{recipient_id}", tags=["收件人"], summary="修改收件人")
+def update_recipient(
+    recipient_id: int, payload: RecipientIn, _: dict = Depends(require_warehouse)
+) -> dict:
+    from app.services import recipients as recipients_svc
+
+    return recipients_svc.update(recipient_id, payload.model_dump())
+
+
+@app.delete("/api/recipients/{recipient_id}", status_code=204, tags=["收件人"], summary="删除收件人")
+def delete_recipient(recipient_id: int, _: dict = Depends(require_warehouse)) -> Response:
+    from app.services import recipients as recipients_svc
+
+    recipients_svc.delete(recipient_id)
+    return Response(status_code=204)
+
+
+@app.post("/api/recipients/import", tags=["收件人"], summary="从发货模板导入收件人")
+async def import_recipients(
+    file: UploadFile = File(...), _: dict = Depends(require_warehouse)
+) -> list[dict]:
+    """按表里出现的顺序返回收件人；相同姓名+电话+地址不重复保存。"""
+    from app.services import recipients as recipients_svc
+
+    raw = await file.read()
+    return await asyncio.to_thread(recipients_svc.import_sheet, raw, file.filename or "")
+
+
+# FEATURE: GROCERY_EXPORT
+def _grocery_attachment(content: bytes, filename: str) -> Response:
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+    )
+
+
+@app.post("/api/outbound-batches/preview-grocery.xlsx", tags=["出库"], summary="导出草稿杂货模板")
+def export_draft_grocery(
+    payload: GroceryDraftRequest,
+    shipping_route: str = Query(default="", max_length=120),
+    _: dict = Depends(require_warehouse),
+) -> Response:
+    content = outbound_svc.export_grocery_xlsx(
+        boxes=[box.model_dump() for box in payload.boxes],
+        shipping_route=shipping_route,
+        recipient_ids=payload.recipients,
+        ship_method=payload.ship_method,
+        value_added=payload.value_added,
+    )
+    return _grocery_attachment(content, "杂货发货模板.xlsx")
+
+
+@app.get("/api/outbound-batches/{batch_id}/grocery.xlsx", tags=["出库"], summary="导出批次杂货模板")
+def export_batch_grocery(
+    batch_id: int,
+    box_no: list[int] | None = Query(default=None),
+    shipping_route: str = Query(default="", max_length=120),
+    recipient: list[str] | None = Query(default=None, description="箱号:收件人id"),
+    ship_method: str = Query(default="", max_length=40),
+    value_added: str = Query(default="", max_length=120),
+    _: dict = Depends(require_warehouse),
+) -> Response:
+    pairs: dict[int, int] = {}
+    for item in recipient or []:
+        box_text, _sep, rid_text = item.partition(":")
+        if not (box_text.isdigit() and rid_text.isdigit()):
+            raise HTTPException(status_code=400, detail="recipient 格式应为 箱号:收件人id")
+        pairs[int(box_text)] = int(rid_text)
+    content = outbound_svc.export_grocery_xlsx(
+        batch_id=batch_id, box_nos=box_no, shipping_route=shipping_route,
+        recipient_ids=pairs, ship_method=ship_method, value_added=value_added,
+    )
+    return _grocery_attachment(content, f"杂货发货模板-批次{batch_id}.xlsx")
 
 
 @app.post(
@@ -1502,7 +1679,8 @@ def _mount_spa() -> None:
         index = root / "index.html"
         if not index.is_file():
             raise HTTPException(status_code=404, detail="SPA not built")
-        return FileResponse(index)
+        # 页面入口不让浏览器缓存，重新打包后刷新即可拿到新版本（assets 文件名带哈希，可缓存）。
+        return FileResponse(index, headers={"Cache-Control": "no-cache"})
 
 
 # Late import path for SPA (backend parent = stockgood root)

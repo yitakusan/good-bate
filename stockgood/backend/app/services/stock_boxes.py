@@ -25,9 +25,13 @@ def _now() -> str:
 def _order_in_stock_lines(conn, order_id: int) -> list[dict[str, Any]]:
     rows = conn.execute(
         """
-        SELECT id, order_id, name, shop, order_ref, qty, status, image_url,
+        SELECT i.id, i.order_id, i.name, i.shop, i.order_ref,
+               MAX(0, i.qty - COALESCE((
+                   SELECT SUM(si.qty) FROM shipment_items si JOIN shipments s ON s.id = si.shipment_id
+                   WHERE si.item_id = i.id AND s.direction = 'outbound'
+               ), 0)) AS qty, i.status, i.image_url,
                barcode, ip, product_kind, note, source_url
-        FROM items
+        FROM items i
         WHERE order_id = ? AND status = 'in_stock'
         ORDER BY id
         """,
@@ -476,8 +480,20 @@ def combine_orders(order_ids: list[int], note: str = "") -> dict[str, Any]:
 
 
 def release_orders(conn, order_ids: set[int] | list[int]) -> None:
-    """Drop orders from stock boxes after outbound; prune empty boxes."""
+    """Release orders with no stock remaining, then prune empty boxes."""
     ids = [int(oid) for oid in order_ids]
+    if not ids:
+        return
+    placeholders = ",".join("?" * len(ids))
+    ids = [
+        row["id"] for row in conn.execute(
+            f"""
+            SELECT o.id FROM orders o WHERE o.id IN ({placeholders})
+            AND NOT EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id AND i.status = 'in_stock')
+            """,
+            ids,
+        )
+    ]
     if not ids:
         return
     placeholders = ",".join("?" * len(ids))

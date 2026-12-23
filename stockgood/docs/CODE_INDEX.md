@@ -27,6 +27,7 @@
 - [FEATURE: OUTBOUND_BATCH](#feature-outbound_batch)
 - [FEATURE: INV_EXPORT](#feature-inv_export)
 - [FEATURE: SF_EXPORT](#feature-sf_export)
+- [FEATURE: GROCERY_EXPORT](#feature-grocery_export)
 - [FEATURE: FEE_DETAIL](#feature-fee_detail)
 - [FEATURE: FINANCE](#feature-finance)
 - [FEATURE: APPLY_STATS](#feature-apply_stats)
@@ -561,7 +562,14 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 
 ### 功能说明
 
-出库批次：草稿分箱、每箱独立运单号与运费 JPY、包装尺寸、创建锁定货款应收、未签收前编辑、整批签收。
+分包工作台 /packing 独立列在库存 /inventory 和出库 /outbound 之间；出库页包含核对及已有批次。工作台按库存来源显示待装商品，可连续扫码、逐件装入、完成或重新打开小包。草稿按件分箱，同一订单或同一明细可拆到多个小包或批次。每箱独立运单号、运费和包装信息；支持未签收编辑与整批签收。
+实际装箱量存于 shipment_items.qty，商品总量仍在 items.qty。在库数量由订单和商品 API 的 stock_qty 返回。装箱明细通过 POST /api/outbound-batches/preview-packing.xlsx 和 GET /api/outbound-batches/{id}/packing.xlsx 导出。分箱方案 JSON 在前端导入为可核对的草稿。
+
+分包工作台的「按金额重新拆分」按原包规划, 默认每包 ¥45,000、毛绒另放。预览与应用都从在库接口校验原草稿, 应用只更新当前浏览器的草稿。
+
+「库存来源」可选已装货的草稿小包, 左侧使用原包实际分配的数量。扫码、点选或按订单将数量从原包转到目标包。选定原包时, 金额预览默认使用它。
+
+草稿小包通过 `parcelTransfer.ts` 按件记录来源，`App.tsx` 的 `returnParcelItems` 在移出或减量时退回原包并记录流转。来源随分箱方案保留。
 
 ### 用户入口
 
@@ -578,7 +586,9 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 
 ### 前端
 
-- `frontend/src/App.tsx`（`tab === "outbound"`；草稿 `localStorage` key `stockgood.outboundDraft.v1`）
+- `frontend/src/App.tsx`（`tab === "packing"` 为独立工作台，`tab === "outbound"` 为出库；共用草稿 `localStorage` key `stockgood.outboundDraft.v1`）
+- `frontend/src/parcelRepack.ts`：`planParcelRepack` 校验草稿商品的数量、单价及每包金额, 保留原包来源。
+- `frontend/src/parcelTransfer.ts`：`transferParcelItems` 校验数量并生成源包和目标包的新明细。
 - `frontend/src/api.ts`：`fetchOutboundBatches`、`createOutboundBatch`、`updateOutboundBatch`、`confirmOutboundBatch`、`updateOutboundBatchFinance`
 
 ### 后端接口
@@ -608,6 +618,8 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 ### 测试
 
 - `backend/tests/test_order_flow.py`（创建批次锁定 `goods_receivable_cny`，撤回批次；编辑批次改数量后重算货款）
+- `frontend/tests/parcelRepack.test.mjs`（按原包核对数量、限额和毛绒处理；Node.js 24 下运行 `node --test tests/parcelRepack.test.mjs`）
+- `frontend/tests/parcelTransfer.test.mjs`（核对按件转移、移空以及无效转移前后数量）
 
 ### 调用链
 
@@ -708,6 +720,17 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 ### 测试
 
 - `backend/tests/test_exports.py`（表头、首行收件人、次行无运单号、预览 `FIT0`、模板不被写回）
+
+---
+
+## FEATURE: GROCERY_EXPORT
+
+「导出杂货模板」位于分包工作台、出库草稿与已有批次。默认选择全部有货小包，可单点或拖动选择一段箱号。
+
+- 前端: `App.tsx` 的 `openGroceryExport` / `onExportGrocery` → `api.ts` 的 `downloadDraftGrocery` / `downloadOutboundGrocery`。
+- 接口: `POST /api/outbound-batches/preview-grocery.xlsx` 接收已选草稿箱；`GET /api/outbound-batches/{batch_id}/grocery.xlsx` 可传多个 `box_no`。两个接口均可选填 `shipping_route`。
+- 后端: `outbound_batches.export_grocery_xlsx` 取实际分配量 → `grocery_template.build_grocery_xlsx` 填入 `backend/data/templates/grocery_export.xlsx`。草稿校验在库和数量，已有批次读 `shipment_items.qty`。
+- 测试: `backend/tests/test_exports.py` 中的 `GroceryExportTests`。
 
 ---
 
@@ -839,6 +862,8 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 ### 用户入口
 
 主界面顶部撤回条；Tab「日志」。
+
+`/logs` 的「流转」栏显示有依据的库存流转。后端日志用原 payload 推导可空的 `flow_from` / `flow_to`；由 `App.tsx` 的 `recordPackingFlow` 记录的草稿流转按仓库保存在本浏览器。
 
 ### 前端
 

@@ -6,10 +6,13 @@ from datetime import date
 from io import BytesIO
 from pathlib import Path
 
+from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 
 from app.database import DATA_DIR, get_conn
+from app.main import app
 from app.services import outbound_batches as outbound_svc
+from app.services.grocery_template import TEMPLATE_PATH as GROCERY_TEMPLATE
 from app.services.inv_template import (
     CONSIGNEE_EN,
     INV_SHEET,
@@ -17,7 +20,7 @@ from app.services.inv_template import (
     TEMPLATE_PATH,
     format_inv_no,
 )
-from factories import make_packed_outbound_batch, make_priced_in_stock_order
+from factories import BOX_PACKING, make_packed_outbound_batch, make_priced_in_stock_order
 from harness import IsolatedDbTestCase
 
 FEE_TEMPLATE = DATA_DIR / "templates" / "fee_detail.xlsx"
@@ -27,6 +30,66 @@ FEE_ORDERS_SHEET = "对应订单"
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class GroceryExportTests(IsolatedDbTestCase):
+    def test_draft_uses_template_and_per_box_quantities(self) -> None:
+        order = make_priced_in_stock_order()
+        first, second = [line["id"] for line in order["lines"]]
+        with get_conn() as conn:
+            conn.execute(
+                "UPDATE items SET name = ?, barcode = ?, product_kind = ?, ip = ? WHERE id = ?",
+                ("=商品A", "000111", "立牌", "测试IP", first),
+            )
+        checksum = _sha256(GROCERY_TEMPLATE)
+        template = load_workbook(GROCERY_TEMPLATE).active
+
+        response = TestClient(app).post("/api/outbound-batches/preview-grocery.xlsx", json={
+            "boxes": [
+                {"box_no": 13, "items": [{"item_id": first, "qty": 1}], **BOX_PACKING},
+                {"box_no": 7, "items": [{"item_id": first, "qty": 1}, {"item_id": second, "qty": 1}]},
+            ],
+        })
+        self.assertEqual(response.status_code, 200, response.text[:200] if not response.is_success else "")
+        self.assertIn("filename*=UTF-8''", response.headers["Content-Disposition"])
+
+        sheet = load_workbook(BytesIO(response.content)).active
+        rows = list(sheet.values)
+        self.assertEqual(sheet.title, "批量模板")
+        self.assertEqual(rows[0], tuple(cell.value for cell in template[1]))
+        self.assertEqual([row[:5] for row in rows[1:]], [
+            ("07", 1, None, None, None),
+            (None, None, None, None, None),
+            ("13", 1.2, 10, 8, 6),
+        ])
+        self.assertEqual(rows[1][5:12], ("000111", "=商品A", "亚克力立牌", "测试IP", "件", 1, 1000))
+        self.assertEqual(rows[3][5:12], rows[1][5:12])
+        self.assertEqual(rows[2][10:12], (1, 2000))
+        self.assertEqual(sheet["G2"].data_type, "s")
+        self.assertEqual(sheet["A2"].number_format, template["A2"].number_format)
+        for row in rows[1:]:
+            self.assertEqual(row[12:], (None,) * 13)
+        self.assertEqual(_sha256(GROCERY_TEMPLATE), checksum)
+        self.assertEqual(outbound_svc.list_batches(), [])
+
+    def test_saved_batch_exports_only_selected_box_with_route(self) -> None:
+        order = make_priced_in_stock_order()
+        item = order["lines"][0]["id"]
+        batch = outbound_svc.create_batch(boxes=[
+            {"box_no": 12, "tracking_no": "TEST-OUT-12", "items": [{"item_id": item, "qty": 1}]},
+            {"box_no": 16, "tracking_no": "TEST-OUT-16", "items": [{"item_id": item, "qty": 1}]},
+        ])
+        client = TestClient(app)
+        path = f"/api/outbound-batches/{batch['id']}/grocery.xlsx"
+        response = client.get(path, params={"box_no": 16, "shipping_route": " 顺丰光速线 "})
+        self.assertEqual(response.status_code, 200, response.text[:200] if not response.is_success else "")
+        sheet = load_workbook(BytesIO(response.content)).active
+        self.assertEqual(sheet.max_row, 2)
+        self.assertEqual(sheet["A2"].value, "16")
+        self.assertEqual(sheet["K2"].value, 1)
+        self.assertEqual(sheet["L2"].value, 1000)
+        self.assertEqual(sheet["U2"].value, "顺丰光速线")
+        self.assertEqual(client.get(path, params={"box_no": 999}).status_code, 404)
 
 
 class ExportTemplateContractTests(IsolatedDbTestCase):

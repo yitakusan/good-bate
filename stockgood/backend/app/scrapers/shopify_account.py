@@ -14,10 +14,13 @@ from typing import Any, Optional
 
 from bs4 import BeautifulSoup, Tag  # type: ignore[import-untyped]
 
+from app.scrapers.jan import canonicalize_jan
+
 _YEN_RE = re.compile(r"[¥￥]\s*([\d,]+)")
 _UNIT_RE = re.compile(r"[¥￥]\s*([\d,]+)\s*/\s*ユニット")
 _QTY_RE = re.compile(r"数量\s*([\d,]+)")
-_ORDER_PAREN_RE = re.compile(r"注文\s*[（(]\s*(\d+)\s*[）)]")
+_ORDER_PAREN_RE = re.compile(r"注文\s*[（(]\s*([A-Za-z0-9-]+)\s*[）)]")
+_ARIA_QTY_RE = re.compile(r"の数量[：:].*$")
 _ORDER_HASH_RE = re.compile(r"注文\s*#\s*(\d+)")
 _HOST_RE = re.compile(r"https?://([a-z0-9.-]+)", re.I)
 
@@ -48,7 +51,15 @@ def _parse_yen(text: str) -> Optional[float]:
         return None
 
 
+_SHOP_LINK_RE = re.compile(r'href="https?://(?:www\.)?([a-z0-9.-]+)/products/', re.I)
+_SKIP_HOST_SUFFIXES = _SKIP_HOST_SUFFIXES + ("googletagmanager.com", "google.com", "googleapis.com", "gstatic.com")
+
+
 def _shop_host(html: str) -> str:
+    # 商品链接（/products/）所在的域名最可靠；其次才是页面里第一个非统计域名
+    link = _SHOP_LINK_RE.search(html or "")
+    if link and "." in link.group(1):
+        return link.group(1).lower()
     for match in _HOST_RE.finditer(html or ""):
         host = match.group(1).lower()
         if host.startswith("www."):
@@ -93,6 +104,21 @@ def _line_from_row(row: Tag, shop: str) -> Optional[dict[str, Any]]:
     if isinstance(img, Tag):
         name = str(img.get("alt") or "").strip()
         image_url = str(img.get("src") or "").strip()
+    # 图片 alt 常被截断（如 "…5."）；商品链接的 aria-label 是完整品名 + 「の数量：N」
+    source_url = ""
+    barcode = ""
+    link = row.select_one("a[href*='/products/']")
+    if isinstance(link, Tag):
+        aria = str(link.get("aria-label") or "").strip()
+        full = _ARIA_QTY_RE.sub("", aria).strip()
+        if full and (not name or len(full) > len(name)):
+            name = full
+        href = str(link.get("href") or "").strip()
+        if href.startswith("http"):
+            source_url = href.split("?")[0]
+        handle = re.search(r"/products/(\d{13})(?:[/?#]|$)", href)
+        if handle:
+            barcode = canonicalize_jan(handle.group(1)) or ""
     qty = 1
     qty_match = _QTY_RE.search(row.get_text(" ", strip=True))
     if qty_match:
@@ -118,6 +144,21 @@ def _line_from_row(row: Tag, shop: str) -> Optional[dict[str, Any]]:
             variant = text
     if not name:
         return None
+    if unit_cost is None:
+        # 数量 1 的行只显示行金额（没有「/ユニット」），用行金额 ÷ 数量 当单价
+        line_total = None
+        for cell in row.find_all(attrs={"role": "cell"}):
+            if cell.find("img") is not None:
+                continue
+            for span in cell.find_all(["span", "p"]):
+                text = span.get_text(" ", strip=True)
+                if _UNIT_RE.search(text):
+                    continue
+                value = _parse_yen(text)
+                if value is not None and re.fullmatch(r"[¥￥]\s*[\d,]+", text):
+                    line_total = value
+        if line_total is not None:
+            unit_cost = round(line_total / qty, 2)
     if variant and variant not in name:
         name = f"{name} ({variant})"
     return {
@@ -125,9 +166,9 @@ def _line_from_row(row: Tag, shop: str) -> Optional[dict[str, Any]]:
         "shop": shop,
         "unit_cost": unit_cost,
         "image_url": image_url,
-        "source_url": "",
+        "source_url": source_url,
         "ip": "",
-        "barcode": "",
+        "barcode": barcode,
         "expected_ship_at": None,
         "expected_ship_period": None,
         "release_date": None,

@@ -48,6 +48,7 @@ class LineCreate(BaseModel):
 
 
 class LineOut(BaseModel):
+    stock_qty: Optional[int] = None
     id: int
     order_id: int
     name: str
@@ -323,12 +324,18 @@ class ShipmentOut(BaseModel):
 # ============================================================
 # FEATURE: OUTBOUND_BATCH
 # ============================================================
+class OutboundBoxItemUpdate(BaseModel):
+    item_id: int = Field(ge=1)
+    qty: Optional[int] = Field(default=None, ge=1, strict=True)
+
+
 class OutboundBoxCreate(BaseModel):
     box_no: Optional[int] = Field(default=None, ge=1)
     carrier: Carrier = "other"
     tracking_no: str = Field(min_length=1)
     note: str = ""
-    item_ids: list[int] = Field(min_length=1)
+    item_ids: list[int] = Field(default_factory=list)
+    items: list[OutboundBoxItemUpdate] = Field(default_factory=list)
     freight_jpy: Optional[float] = Field(default=None, ge=0)
     net_weight: Optional[float] = Field(default=None, ge=0)
     gross_weight: Optional[float] = Field(default=None, ge=0)
@@ -358,11 +365,6 @@ class OutboundBatchFinanceUpdate(BaseModel):
     amount_received_cny: Optional[float] = Field(default=None, ge=0)
     payment_note: Optional[str] = None
     invoice_ship_date: Optional[str] = None
-
-
-class OutboundBoxItemUpdate(BaseModel):
-    item_id: int = Field(ge=1)
-    qty: Optional[int] = Field(default=None, ge=1)
 
 
 class OutboundBoxUpdate(BaseModel):
@@ -397,6 +399,34 @@ class OutboundInvPreview(BaseModel):
     freight_unit_price_jpy: Optional[float] = Field(default=None, ge=0)
     chargeable_weight: Optional[float] = Field(default=None, ge=0)
     invoice_ship_date: Optional[str] = None
+
+
+class PackingListBox(OutboundBoxCreate):
+    tracking_no: str = ""
+
+
+class PackingListRequest(BaseModel):
+    boxes: list[PackingListBox] = Field(min_length=1)
+
+
+class GroceryDraftRequest(PackingListRequest):
+    # 小包箱号 → 收件人 id
+    recipients: dict[int, int] = Field(default_factory=dict)
+    ship_method: str = ""
+    value_added: str = ""
+
+
+class RecipientIn(BaseModel):
+    name: str
+    phone: str = ""
+    country: str = "中国"
+    postcode: str = ""
+    province: str = ""
+    city: str = ""
+    district: str = ""
+    address: str = ""
+    id_number: str = ""
+    note: str = ""
 
 
 class OutboundBoxOut(BaseModel):
@@ -573,6 +603,8 @@ class ActionLogOut(BaseModel):
     undone_at: Optional[str] = None
     undoable: bool = False
     actor_user_id: Optional[int] = None
+    flow_from: Optional[str] = None
+    flow_to: Optional[str] = None
 
 
 # --- Auth ---

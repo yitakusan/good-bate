@@ -22,7 +22,7 @@ from app.scrapers.jan import canonicalize_jan
 SHOP = "movic.jp"
 BASE = "https://www.movic.jp"
 
-_YEN_RE = re.compile(r"([\d,]+)\s*円")
+_YEN_RE = re.compile(r"(?:[¥￥]\s*([\d,]+)|([\d,]+)\s*(?:円|日元))")
 _DATE_RE = re.compile(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日")
 _GOODS_HREF_RE = re.compile(r"/shop/g/g([^/?#]+)/?", re.I)
 
@@ -49,10 +49,16 @@ def is_movic_order_detail_html(html: str) -> bool:
     return False
 
 
+TOHO_SHOP = "tohoentertainmentonline.com"
+TOHO_BASE = "https://tohoentertainmentonline.com"
+
+
 def _shop_and_base(html: str) -> tuple[str, str]:
     lower = (html or "").lower()
     if "kadokawa.co.jp" in lower or "カドスト" in (html or ""):
         return "store.kadokawa.co.jp", "https://store.kadokawa.co.jp"
+    if "tohoentertainmentonline.com" in lower:
+        return TOHO_SHOP, TOHO_BASE
     return SHOP, BASE
 
 
@@ -67,7 +73,7 @@ def _parse_yen(text: str) -> Optional[float]:
     if not match:
         return None
     try:
-        return float(match.group(1).replace(",", ""))
+        return float((match.group(1) or match.group(2)).replace(",", ""))
     except ValueError:
         return None
 
@@ -221,11 +227,15 @@ def _line_from_row(row: Tag, shop: str, base: str) -> Optional[dict[str, Any]]:
     unit_cost = None
     if line_total is not None and qty > 0:
         unit_cost = round(line_total / qty, 2)
+    # TOHO 商品页返回 202 空页，但缩略图 /img/goods/S/<商品番号>.jpg 可直接取到
+    image_url = ""
+    if shop == TOHO_SHOP and code:
+        image_url = f"{base}/img/goods/S/{code}.jpg"
     return {
         "name": name,
         "shop": shop,
         "unit_cost": unit_cost,
-        "image_url": "",
+        "image_url": image_url,
         "source_url": _goods_url(code, href, base),
         "ip": "",
         "barcode": _barcode_from_code(code),
@@ -306,4 +316,63 @@ def parse_movic_order_detail_html(html: str) -> dict[str, Any]:
         "order_total": _payment_yen(soup, ("支払金額合計", "注文金額合計")),
         "handling_fee": _payment_yen(soup, ("手数料",)),
         "raw_line_count": len(lines),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 商品详情页（/shop/g/g<商品番号>/）：品名、税込价格、JAN、主图、发售日
+# ---------------------------------------------------------------------------
+_GOODS_URL_RE = re.compile(r"https?://(?:www\.)?movic\.jp/shop/g/g[^/?#]+", re.I)
+_JAN_TEXT_RE = re.compile(r"JANコード\s*[：:]\s*([0-9]{8,14})")
+
+
+def is_movic_goods_url(url: str) -> bool:
+    return bool(_GOODS_URL_RE.match((url or "").strip()))
+
+
+def is_movic_waiting_room(html: str) -> bool:
+    """movic 高峰时对普通浏览器返回 503 排队页（ただいま大変混みあっております）。"""
+    text = html or ""
+    return "大変混みあっております" in text or "/img/sorrypage/" in text
+
+
+def is_movic_goods_html(html: str) -> bool:
+    text = html or ""
+    return "block-goods-name--text" in text and "movic" in text.lower() and "/img/goods/" in text
+
+
+def parse_movic_goods_html(html: str, page_url: str = "") -> Optional[dict[str, Any]]:
+    soup = BeautifulSoup(html or "", "html.parser")
+    title = soup.select_one("h1.block-goods-name--text")
+    name = _text(title)
+    if not name:
+        return None
+    if not page_url:
+        og_url = soup.find("meta", attrs={"property": "og:url"})
+        page_url = str(og_url.get("content") or "") if og_url else BASE
+    price: Optional[float] = None
+    meta_price = soup.find("meta", attrs={"property": "product:price:amount"})
+    if meta_price is not None:
+        try:
+            price = float(str(meta_price.get("content") or "").replace(",", ""))
+        except ValueError:
+            price = None
+    if price is None:
+        price = _parse_yen(_text(soup.select_one(".block-goods-price--price")))
+    jan_match = _JAN_TEXT_RE.search(soup.get_text(" ", strip=True))
+    barcode = canonicalize_jan(jan_match.group(1)) if jan_match else ""
+    release: Optional[str] = None
+    detail = soup.find("meta", attrs={"property": "metatag:goods_detail"})
+    if detail is not None:
+        match = re.search(r'"release_dt"\s*:\s*"(\d{4})/(\d{1,2})/(\d{1,2})"', str(detail.get("content") or ""))
+        if match:
+            release = f"{match.group(1)}-{int(match.group(2)):02d}-{int(match.group(3)):02d}"
+    return {
+        "name": name,
+        "shop": SHOP,
+        "unit_cost": price,
+        "image_url": image_url_from_goods_page(html, page_url or BASE),
+        "source_url": page_url,
+        "barcode": barcode or "",
+        "release_date": release,
     }

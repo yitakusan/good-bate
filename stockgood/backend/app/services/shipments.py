@@ -8,7 +8,7 @@ from fastapi import HTTPException
 
 from app.database import get_conn
 from app.services import action_log
-from app.services.order_status import group_items_by_order, sync_order_status
+from app.services.order_status import group_items_by_order, sync_order_status, sync_outbound_item_status
 from app.tracking_links import tracking_url
 from app.warehouse_scope import ensure_visible, shipment_scope_sql
 
@@ -68,6 +68,10 @@ def _shipment_with_items(conn, shipment_id: int) -> dict[str, Any]:
         (shipment_id,),
     ).fetchall()
     item_dicts = [dict(r) for r in items]
+    if ship["direction"] == "outbound":
+        for item in item_dicts:
+            if item["status"] != "cancelled":
+                item["status"] = "delivered" if ship["status"] == "delivered" else "outbound_shipped"
     result = dict(ship)
     result["tracking_no"] = _display_tracking_no(result["tracking_no"] or "")
     result["tracking_url"] = tracking_url(result["carrier"], result["tracking_no"])
@@ -271,11 +275,13 @@ def create_shipment(
 
 def confirm_shipment(shipment_id: int) -> dict[str, Any]:
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         ship = conn.execute(
             "SELECT * FROM shipments WHERE id = ?", (shipment_id,)
         ).fetchone()
         if not ship:
             raise HTTPException(status_code=404, detail="shipment not found")
+        _shipment_with_items(conn, shipment_id)
         if ship["status"] == "delivered":
             return _shipment_with_items(conn, shipment_id)
 
@@ -297,19 +303,16 @@ def confirm_shipment(shipment_id: int) -> dict[str, Any]:
             }
             for r in item_rows
         ]
-        next_status = "in_stock" if ship["direction"] == "inbound" else "delivered"
+        outbound = ship["direction"] == "outbound"
         order_ids: set[int] = set()
         for r in item_rows:
             if r["status"] == "cancelled":
                 continue
-            conn.execute(
-                """
-                UPDATE items
-                SET status = ?, arrived_at = ?
-                WHERE id = ?
-                """,
-                (next_status, now, r["id"]),
-            )
+            if not outbound:
+                conn.execute(
+                    "UPDATE items SET status = 'in_stock', arrived_at = ? WHERE id = ?",
+                    (now, r["id"]),
+                )
             if r["order_id"] is not None:
                 order_ids.add(int(r["order_id"]))
 
@@ -321,6 +324,9 @@ def confirm_shipment(shipment_id: int) -> dict[str, Any]:
             """,
             (now, shipment_id),
         )
+        if outbound:
+            for row in item_rows:
+                sync_outbound_item_status(conn, row["id"])
         for oid in order_ids:
             sync_order_status(conn, oid)
 
@@ -333,6 +339,7 @@ def confirm_shipment(shipment_id: int) -> dict[str, Any]:
             {
                 "shipment_id": shipment_id,
                 "direction": ship["direction"],
+                "quantity_allocations": outbound,
                 "item_restores": item_restores,
                 "order_ids": list(order_ids),
             },

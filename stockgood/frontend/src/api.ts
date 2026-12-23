@@ -128,6 +128,12 @@ export function setWarehouseId(id: number | null) {
   }
 }
 
+export function getStaffHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {};
+  applyStaffHeaders(headers);
+  return headers;
+}
+
 function applyStaffHeaders(headers: Record<string, string>) {
   const adminToken = getAdminToken();
   if (adminToken) headers["X-Admin-Token"] = adminToken;
@@ -733,7 +739,8 @@ export function createOutboundBatch(payload: {
     carrier: Carrier;
     tracking_no: string;
     note?: string;
-    item_ids: number[];
+    item_ids?: number[];
+    items?: Array<{ item_id: number; qty: number }>;
     freight_jpy?: number | null;
     net_weight?: number | null;
     gross_weight?: number | null;
@@ -940,7 +947,8 @@ export function downloadOutboundInvPreview(payload: {
     carrier: Carrier;
     tracking_no: string;
     note?: string;
-    item_ids: number[];
+    item_ids?: number[];
+    items?: Array<{ item_id: number; qty: number }>;
     freight_jpy?: number | null;
     net_weight?: number | null;
     gross_weight?: number | null;
@@ -985,7 +993,8 @@ export function downloadOutboundSfPreview(payload: {
     carrier: Carrier;
     tracking_no: string;
     note?: string;
-    item_ids: number[];
+    item_ids?: number[];
+    items?: Array<{ item_id: number; qty: number }>;
     freight_jpy?: number | null;
     net_weight?: number | null;
     gross_weight?: number | null;
@@ -1079,10 +1088,152 @@ export function fetchActionLogs(limit = 50) {
   return request<ActionLog[]>(`/api/action-logs?limit=${limit}`);
 }
 
+// ============================================================
+// FEATURE: OUTBOUND DRAFT（分包工作台草稿存库，换浏览器也能看到）
+// [后端接口] GET /api/outbound-draft  PUT /api/outbound-draft
+// ============================================================
+export interface OutboundDraftRemote {
+  data: Record<string, unknown> | null;
+  rev: number;
+  updated_at: string | null;
+}
+
+export const OUTBOUND_DRAFT_CONFLICT = "草稿已在别的页面更新";
+
+export function fetchOutboundDraftRemote() {
+  return request<OutboundDraftRemote>("/api/outbound-draft");
+}
+
+export function saveOutboundDraftRemote(data: unknown | null, baseRev: number | null) {
+  return request<{ rev: number; updated_at: string }>("/api/outbound-draft", {
+    method: "PUT",
+    body: JSON.stringify({ data, base_rev: baseRev }),
+  });
+}
+
 export async function fetchLatestActionLog() {
   return request<ActionLog | null>("/api/action-logs/latest");
 }
 
 export function undoActionLog(id: number) {
   return request<ActionLog>(`/api/action-logs/${id}/undo`, { method: "POST" });
+}
+
+
+export function downloadOutboundPacking(batchId: number) {
+  return downloadXlsxBlob(
+    "/api/outbound-batches/" + batchId + "/packing.xlsx",
+    "packing-" + batchId + ".xlsx",
+  );
+}
+
+export function downloadDraftPacking(payload: Parameters<typeof downloadOutboundInvPreview>[0]) {
+  return downloadXlsxBlob("/api/outbound-batches/preview-packing.xlsx", "packing-draft.xlsx", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+// FEATURE: GROCERY_EXPORT
+export type GroceryExtras = {
+  recipients: Record<number, number>; // 箱号 → 收件人 id
+  shipMethod: string;
+  valueAdded: string;
+};
+
+export function downloadDraftGrocery(
+  payload: Parameters<typeof downloadDraftPacking>[0],
+  shippingRoute: string,
+  extras: GroceryExtras = { recipients: {}, shipMethod: "", valueAdded: "" },
+) {
+  const query = new URLSearchParams({ shipping_route: shippingRoute });
+  return downloadXlsxBlob(`/api/outbound-batches/preview-grocery.xlsx?${query}`, "杂货发货模板.xlsx", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      ...payload,
+      recipients: extras.recipients,
+      ship_method: extras.shipMethod,
+      value_added: extras.valueAdded,
+    }),
+  });
+}
+
+export function downloadOutboundGrocery(
+  batchId: number,
+  boxNos: number[],
+  shippingRoute: string,
+  extras: GroceryExtras = { recipients: {}, shipMethod: "", valueAdded: "" },
+) {
+  const query = new URLSearchParams({
+    shipping_route: shippingRoute,
+    ship_method: extras.shipMethod,
+    value_added: extras.valueAdded,
+  });
+  for (const number of boxNos) {
+    query.append("box_no", String(number));
+    const rid = extras.recipients[number];
+    if (rid) query.append("recipient", `${number}:${rid}`);
+  }
+  return downloadXlsxBlob(
+    `/api/outbound-batches/${batchId}/grocery.xlsx?${query}`,
+    `杂货发货模板-批次${batchId}.xlsx`,
+  );
+}
+
+// ============================================================
+// FEATURE: RECIPIENTS（发货收件人，保存地址）
+// [后端接口] GET/POST /api/recipients  POST /api/recipients/import
+// ============================================================
+export type Recipient = {
+  id: number;
+  name: string;
+  phone: string;
+  country: string;
+  postcode: string;
+  province: string;
+  city: string;
+  district: string;
+  address: string;
+  id_number: string;
+  note: string;
+};
+
+export function fetchRecipients() {
+  return request<Recipient[]>("/api/recipients");
+}
+
+export async function importRecipients(file: File): Promise<Recipient[]> {
+  const form = new FormData();
+  form.append("file", file);
+  const res = await fetch("/api/recipients/import", {
+    method: "POST",
+    body: form,
+    credentials: "include",
+    headers: getStaffHeaders(),
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    let detail = text || res.statusText;
+    try {
+      const body = JSON.parse(text);
+      detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
+    } catch {
+      /* plain text */
+    }
+    throw new Error(detail);
+  }
+  return JSON.parse(text) as Recipient[];
+}
+
+// ============================================================
+// FEATURE: ARRIVAL DESK（到货扫码台）
+// [后端接口] POST /api/items/{id}/split
+// ============================================================
+export function splitItem(itemId: number, keepQty: number) {
+  return request<{ kept: Item; rest: Item }>(`/api/items/${itemId}/split`, {
+    method: "POST",
+    body: JSON.stringify({ keep_qty: keepQty }),
+  });
 }

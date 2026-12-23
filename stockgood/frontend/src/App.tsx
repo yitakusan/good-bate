@@ -9,7 +9,7 @@
 //
 // 各 Tab 用 FEATURE: 注释跳转（搜索 FEATURE: OUTBOUND_BATCH 等）
 // ============================================================
-import { FormEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, type PointerEvent as ReactPointerEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import AuthPanel from "./AuthPanel";
 import {
@@ -56,6 +56,13 @@ import {
   detachStockBoxChild,
   downloadOutboundFeeDetail,
   downloadOutboundInv,
+  downloadOutboundPacking,
+  downloadDraftPacking,
+  downloadOutboundGrocery,
+  downloadDraftGrocery,
+  fetchRecipients,
+  importRecipients,
+  type Recipient,
   downloadOutboundInvPreview,
   downloadOutboundSf,
   downloadOutboundSfPreview,
@@ -85,6 +92,9 @@ import {
   stopTunnel,
   getAdminToken,
   getWarehouseId,
+  fetchOutboundDraftRemote,
+  saveOutboundDraftRemote,
+  OUTBOUND_DRAFT_CONFLICT,
   setWarehouseId,
   logout,
   mergeStockBoxChild,
@@ -101,8 +111,14 @@ import {
   updateOutboundBatchFinance,
   updateStockBox,
 } from "./api";
+import { DEFAULT_PARCEL_LIMIT_JPY, planParcelRepack, type ParcelRepackPlan } from "./parcelRepack";
+import {
+  moveParcelOrigins, takeParcelLots, transferParcelItems, validateParcelOrigins,
+  type ParcelOrigin, type ParcelOrigins,
+} from "./parcelTransfer";
 import { batchScrapeDelayMs, waitForBatchScrape } from "./scrapeDelay";
-import "./staff-ui.css";
+import ArrivalDesk from "./ArrivalDesk";
+import ForwarderImport from "./ForwarderImport";
 
 type Tab =
   | "orders"
@@ -112,10 +128,26 @@ type Tab =
   | "scrape"
   | "retailer-cart"
   | "inbound"
+  | "arrival"
   | "inventory"
+  | "packing"
   | "outbound"
   | "logs"
   | "users";
+
+const STAFF_PAGE_PATHS: Partial<Record<Tab, string>> = {
+  arrival: "/arrival",
+  inventory: "/inventory",
+  packing: "/packing",
+  outbound: "/outbound",
+  logs: "/logs",
+};
+
+function staffTabFromLocation(): Tab {
+  const path = window.location.pathname.replace(/\/+$/, "") || "/";
+  const page = (Object.keys(STAFF_PAGE_PATHS) as Tab[]).find((key) => STAFF_PAGE_PATHS[key] === path);
+  return page ?? "orders";
+}
 
 const NAV_SECTIONS: {
   id: string;
@@ -126,13 +158,15 @@ const NAV_SECTIONS: {
   {
     id: "flow",
     label: "库存",
-    hint: "先进货、进库，再登记订单。在库后再出库。模板加购只打开对方购物车。",
+    hint: "库存箱里的商品可先分包，再去出库核对。",
     items: [
       ["scrape", "抓取导入"],
       ["retailer-cart", "模板加购"],
+      ["arrival", "到货扫码"],
       ["inbound", "进库"],
       ["orders", "订单"],
       ["inventory", "库存"],
+      ["packing", "分包工作台"],
       ["outbound", "出库"],
     ],
   },
@@ -166,8 +200,10 @@ const NAV_ICONS: Record<Tab, string> = {
   scrape: "⌕",
   "retailer-cart": "▣",
   inbound: "⇥",
+  arrival: "⌸",
   orders: "▤",
   inventory: "▧",
+  packing: "▦",
   outbound: "⇤",
   requests: "♧",
   finance: "◫",
@@ -186,7 +222,9 @@ function tabAllowed(key: Tab, role: string | undefined): boolean {
     (key === "scrape" ||
       key === "retailer-cart" ||
       key === "inbound" ||
+      key === "arrival" ||
       key === "inventory" ||
+      key === "packing" ||
       key === "outbound")
   ) {
     return false;
@@ -315,11 +353,27 @@ type DraftBox = {
   freight_jpy: string;
   note: string;
   item_ids: number[];
+  quantities?: Record<number, number>;
+  origins?: ParcelOrigins;
+  packed?: boolean;
   net_weight: string;
   gross_weight: string;
   length_cm: string;
   width_cm: string;
   height_cm: string;
+};
+
+type GroceryExport = {
+  batchId: number | null;
+  boxes: { boxNo: number; units: number }[];
+};
+
+type GroceryDrag = {
+  pointerId: number;
+  start: number;
+  end: number;
+  checked: boolean;
+  before: Set<number>;
 };
 
 type BatchEditItem = {
@@ -378,6 +432,33 @@ function newDraftBoxUid() {
 }
 
 const OUTBOUND_DRAFT_KEY = "stockgood.outboundDraft.v1";
+const PACKING_PARCEL_SOURCE = "parcel:";
+const PACKING_LOG_KEY = "stockgood.packingLog.v1:";
+
+type PackingLog = {
+  id: string;
+  created_at: string;
+  summary: string;
+  flow_from: string;
+  flow_to: string;
+};
+
+function readPackingLogs(warehouseId: string): PackingLog[] {
+  try {
+    const logs = JSON.parse(localStorage.getItem(PACKING_LOG_KEY + warehouseId) || "[]");
+    return Array.isArray(logs) ? logs : [];
+  } catch {
+    return [];
+  }
+}
+
+type ParcelRepackBackup = {
+  warehouseId: string;
+  originalBoxes: DraftBox[];
+  originalActiveUid: string;
+  appliedBoxesKey: string;
+  moveSourceUid?: string;
+};
 
 type OutboundDraftPersisted = {
   draftBoxes: DraftBox[];
@@ -389,7 +470,41 @@ type OutboundDraftPersisted = {
   outboundAllowMissingBarcode: boolean;
   outboundMissingBarcodeNote: string;
   showAssignedOutboundPick: boolean;
+  activeParcelUid?: string;
+  repackBackup?: ParcelRepackBackup;
 };
+
+function draftBoxesKey(boxes: readonly DraftBox[]) {
+  return JSON.stringify(boxes.map((box) => [
+    box.uid, box.box_no, box.carrier, box.tracking_no, box.freight_jpy, box.note,
+    box.item_ids.map((id) => [id, box.quantities?.[id] ?? null]), box.packed === true,
+    box.net_weight, box.gross_weight, box.length_cm, box.width_cm, box.height_cm,
+    ...(box.origins && Object.keys(box.origins).length ? [box.origins] : []),
+  ]));
+}
+
+function draftHeaderKey(draft: OutboundDraftPersisted) {
+  return JSON.stringify([
+    draft.batchNote, draft.freightExchangeRate, draft.freightUnitPrice, draft.chargeableWeight,
+    draft.invoiceShipDate, draft.outboundAllowMissingBarcode, draft.outboundMissingBarcodeNote,
+    draft.showAssignedOutboundPick,
+  ]);
+}
+
+function repackYen(cents: number) {
+  return "¥" + (cents / 100).toLocaleString("ja-JP", { maximumFractionDigits: 2 });
+}
+
+type ParcelPlan = {
+  format: "stockgood-parcels-v1";
+  warehouseId: string;
+  draft: OutboundDraftPersisted;
+  lines: Array<Pick<Line, "id" | "order_id" | "order_ref" | "name" | "barcode">>;
+};
+
+function lineIdentity(line: ParcelPlan["lines"][number]) {
+  return { id: line.id, order_id: line.order_id, order_ref: line.order_ref, name: line.name, barcode: line.barcode };
+}
 
 function emptyPackingFields() {
   return {
@@ -398,6 +513,18 @@ function emptyPackingFields() {
     length_cm: "",
     width_cm: "",
     height_cm: "",
+  };
+}
+
+function repackedContents(box: DraftBox, items: readonly { item_id: number; qty: number }[]): DraftBox {
+  return {
+    ...box,
+    item_ids: items.map((item) => item.item_id),
+    quantities: Object.fromEntries(items.map((item) => [item.item_id, item.qty])),
+    packed: false,
+    tracking_no: "",
+    freight_jpy: "",
+    ...emptyPackingFields(),
   };
 }
 
@@ -457,10 +584,19 @@ function loadOutboundDraft(): OutboundDraftPersisted | null {
   try {
     const raw = localStorage.getItem(OUTBOUND_DRAFT_KEY);
     if (!raw) return null;
-    const data = JSON.parse(raw) as Partial<OutboundDraftPersisted>;
+    return parseOutboundDraft(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+function parseOutboundDraft(input: unknown): OutboundDraftPersisted | null {
+  try {
+    if (!input || typeof input !== "object") return null;
+    const data = input as Partial<OutboundDraftPersisted>;
     if (!Array.isArray(data.draftBoxes)) return null;
-    const draftBoxes: DraftBox[] = data.draftBoxes
-      .map((box) => ({
+    const readBoxes = (boxes: DraftBox[]): DraftBox[] =>
+      boxes.map((box) => ({
         uid: String(box?.uid || newDraftBoxUid()),
         box_no: Number(box?.box_no) || 1,
         carrier:
@@ -473,15 +609,18 @@ function loadOutboundDraft(): OutboundDraftPersisted | null {
         item_ids: Array.isArray(box?.item_ids)
           ? box.item_ids.map((id) => Number(id)).filter((id) => id > 0)
           : [],
+        quantities: box?.quantities,
+        origins: box?.origins,
+        packed: box?.packed === true,
         net_weight: String(box?.net_weight || ""),
         gross_weight: String(box?.gross_weight || ""),
         length_cm: String(box?.length_cm || ""),
         width_cm: String(box?.width_cm || ""),
         height_cm: String(box?.height_cm || ""),
-      }))
-      .filter((box) => box.item_ids.length > 0);
+      }));
+    const backup = data.repackBackup;
     return {
-      draftBoxes,
+      draftBoxes: readBoxes(data.draftBoxes),
       batchNote: String(data.batchNote || ""),
       freightExchangeRate: String(data.freightExchangeRate || ""),
       freightUnitPrice: String(data.freightUnitPrice || ""),
@@ -490,18 +629,32 @@ function loadOutboundDraft(): OutboundDraftPersisted | null {
       outboundAllowMissingBarcode: !!data.outboundAllowMissingBarcode,
       outboundMissingBarcodeNote: String(data.outboundMissingBarcodeNote || ""),
       showAssignedOutboundPick: !!data.showAssignedOutboundPick,
+      activeParcelUid: String(data.activeParcelUid || ""),
+      repackBackup: backup && Array.isArray(backup.originalBoxes) &&
+        typeof backup.warehouseId === "string" && typeof backup.originalActiveUid === "string" &&
+        typeof backup.appliedBoxesKey === "string" ? {
+          ...backup,
+          originalBoxes: readBoxes(backup.originalBoxes),
+        } : undefined,
     };
   } catch {
     return null;
   }
 }
 
-function saveOutboundDraft(draft: OutboundDraftPersisted) {
+function writeLocalOutboundDraft(draft: OutboundDraftPersisted) {
   try {
     localStorage.setItem(OUTBOUND_DRAFT_KEY, JSON.stringify(draft));
+    return true;
   } catch {
-    /* ignore quota / private mode */
+    return false;
   }
+}
+
+function saveOutboundDraft(draft: OutboundDraftPersisted) {
+  const ok = writeLocalOutboundDraft(draft);
+  scheduleServerDraftPush(draft);
+  return ok;
 }
 
 function clearOutboundDraft() {
@@ -510,6 +663,73 @@ function clearOutboundDraft() {
   } catch {
     /* ignore */
   }
+  scheduleServerDraftPush(null);
+}
+
+function outboundDraftHasContent(draft: OutboundDraftPersisted | null) {
+  return !!draft && draft.draftBoxes.length > 0;
+}
+
+// ---- 分包草稿同步到服务器 ----
+// 浏览器 localStorage 仍是本页的即时缓存；数据库里的那份是各浏览器共享的正本。
+// 本页打开时先拉库里的草稿；库里没有而本浏览器有旧草稿时，把旧草稿传上去。
+const serverDraft = {
+  ready: false,
+  rev: 0,
+  syncedJson: "",
+  pending: undefined as OutboundDraftPersisted | null | undefined,
+  timer: undefined as number | undefined,
+  inFlight: null as Promise<void> | null,
+  onConflict: null as (() => void) | null,
+  onError: null as ((message: string) => void) | null,
+};
+
+function outboundDraftJson(draft: OutboundDraftPersisted | null) {
+  return draft ? JSON.stringify(draft) : "";
+}
+
+function scheduleServerDraftPush(draft: OutboundDraftPersisted | null) {
+  serverDraft.pending = draft;
+  if (!serverDraft.ready) return;
+  window.clearTimeout(serverDraft.timer);
+  serverDraft.timer = window.setTimeout(() => void flushServerDraft(), 500);
+}
+
+async function flushServerDraft(): Promise<void> {
+  if (serverDraft.inFlight) {
+    await serverDraft.inFlight;
+  }
+  if (serverDraft.pending === undefined) return;
+  const draft = serverDraft.pending;
+  serverDraft.pending = undefined;
+  const json = outboundDraftJson(draft);
+  if (json === serverDraft.syncedJson) return;
+  let succeeded = false;
+  const run = (async () => {
+    try {
+      const saved = await saveOutboundDraftRemote(draft, serverDraft.rev);
+      serverDraft.rev = saved.rev;
+      serverDraft.syncedJson = json;
+      succeeded = true;
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err);
+      if (text.includes(OUTBOUND_DRAFT_CONFLICT)) {
+        serverDraft.onConflict?.();
+      } else {
+        if (serverDraft.pending === undefined) serverDraft.pending = draft;
+        serverDraft.onError?.("分包草稿没能存到服务器（本浏览器里还在）：" + text);
+        window.clearTimeout(serverDraft.timer);
+        serverDraft.timer = window.setTimeout(() => void flushServerDraft(), 5000);
+      }
+    }
+  })();
+  serverDraft.inFlight = run;
+  try {
+    await run;
+  } finally {
+    serverDraft.inFlight = null;
+  }
+  if (succeeded && serverDraft.pending !== undefined) await flushServerDraft();
 }
 const STATUS_LABEL: Record<ItemStatus, string> = {
   ordered: "已下单",
@@ -629,7 +849,7 @@ function groupLines(lines: Line[]) {
 }
 
 export default function App() {
-  const [tab, setTab] = useState<Tab>("orders");
+  const [tab, setTab] = useState<Tab>(staffTabFromLocation);
   const [meta, setMeta] = useState<AppMeta | null>(null);
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [users, setUsers] = useState<AuthUser[]>([]);
@@ -740,12 +960,6 @@ export default function App() {
   const [expandedOutboundStockBoxIds, setExpandedOutboundStockBoxIds] = useState<
     number[]
   >([]);
-  const [expandedDraftBoxUids, setExpandedDraftBoxUids] = useState<string[]>(
-    [],
-  );
-  const [expandedDraftOrderKeys, setExpandedDraftOrderKeys] = useState<
-    string[]
-  >([]);
   const [stockBoxes, setStockBoxes] = useState<StockBox[]>([]);
   const [inventoryBoxFilter, setInventoryBoxFilter] = useState<string>("all");
   const [inventoryQ, setInventoryQ] = useState("");
@@ -801,9 +1015,81 @@ export default function App() {
       ),
     [orders],
   );
-  const assignedIds = useMemo(
-    () => new Set(draftBoxes.flatMap((box) => box.item_ids)),
+  const [packingQuery, setPackingQuery] = useState("");
+  const [packingSourceBox, setPackingSourceBox] = useState("");
+  const [packingItemId, setPackingItemId] = useState("");
+  const [packingQty, setPackingQty] = useState("");
+  const [packingBoxUid, setPackingBoxUid] = useState(() => outboundDraftBoot?.activeParcelUid || "");
+  const [outboundView, setOutboundView] = useState<"review" | "history">(
+    () => outboundDraftBoot?.draftBoxes.length ? "review" : "history",
+  );
+  const [packingListView, setPackingListView] = useState<"products" | "orders">("products");
+  const [packingPageSize, setPackingPageSize] = useState(24);
+  const [packFeedback, setPackFeedback] = useState("");
+  const [lastPack, setLastPack] = useState<{ boxUid: string; lineId: number; qty: number; previous: number } | null>(null);
+  const [repackScope, setRepackScope] = useState<"all" | "current" | "source">("all");
+  const [repackLimit, setRepackLimit] = useState(String(DEFAULT_PARCEL_LIMIT_JPY));
+  const [repackExcludePlush, setRepackExcludePlush] = useState(true);
+  const [repackPreview, setRepackPreview] = useState<ParcelRepackPlan | null>(null);
+  const [repackError, setRepackError] = useState("");
+  const [repackBusy, setRepackBusy] = useState(false);
+  const [repackBackup, setRepackBackup] = useState(() => outboundDraftBoot?.repackBackup);
+  const repackDialog = useRef<HTMLDialogElement>(null);
+  const repackRequest = useRef(0);
+  const groceryDialog = useRef<HTMLDialogElement>(null);
+  const groceryDrag = useRef<GroceryDrag | null>(null);
+  const [groceryExport, setGroceryExport] = useState<GroceryExport | null>(null);
+  const [grocerySelection, setGrocerySelection] = useState<Set<number>>(() => new Set());
+  const [groceryRoute, setGroceryRoute] = useState("");
+  const [groceryError, setGroceryError] = useState("");
+  const [recipients, setRecipients] = useState<Recipient[]>([]);
+  const [groceryRecipients, setGroceryRecipients] = useState<Record<number, number>>(() => {
+    try { return JSON.parse(localStorage.getItem("stockgood.groceryRecipients.v1") || "{}"); } catch { return {}; }
+  });
+  const [groceryShipMethod, setGroceryShipMethod] = useState(() => localStorage.getItem("stockgood.groceryShipMethod") ?? "1");
+  const [groceryValueAdded, setGroceryValueAdded] = useState(() => localStorage.getItem("stockgood.groceryValueAdded") ?? "包月");
+  const recipientImportRef = useRef<HTMLInputElement>(null);
+  const [groceryBusy, setGroceryBusy] = useState(false);
+  const orderedDraftBoxes = useMemo(
+    () => draftBoxes.map((box, index) => ({ box, index })).sort((a, b) => a.box.box_no - b.box.box_no),
     [draftBoxes],
+  );
+  const currentBoxesKey = useMemo(() => draftBoxesKey(draftBoxes), [draftBoxes]);
+  const savedRepackBackup = repackBackup?.appliedBoxesKey === currentBoxesKey ? repackBackup : undefined;
+  const canUndoRepack = savedRepackBackup?.warehouseId === warehouseId;
+  const [outboundSubmitting, setOutboundSubmitting] = useState(false);
+  const packingSearchRef = useRef<HTMLInputElement>(null);
+  const parcelImportRef = useRef<HTMLInputElement>(null);
+  const [productPreview, setProductPreview] = useState<{ src: string; name: string } | null>(null);
+  const productPreviewDialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = productPreviewDialog.current;
+    if (dialog && productPreview && !dialog.open) dialog.showModal();
+  }, [productPreview]);
+
+  function showProductImage(line: Pick<Line, "image_url" | "name">) {
+    if (line.image_url) setProductPreview({ src: line.image_url, name: line.name });
+  }
+  const stockById = useMemo(() => new Map(stockLines.map((line) => [line.id, line])), [stockLines]);
+  function draftLineQty(box: DraftBox, id: number) {
+    const line = stockById.get(id);
+    return box.quantities?.[id] ?? line?.stock_qty ?? line?.qty ?? 0;
+  }
+  const assignedQuantities = useMemo(() => {
+    const quantities = new Map<number, number>();
+    for (const box of draftBoxes) {
+      for (const id of box.item_ids) {
+        quantities.set(id, (quantities.get(id) ?? 0) + draftLineQty(box, id));
+      }
+    }
+    return quantities;
+  }, [stockById, draftBoxes]);
+  function remaining(line: Line) {
+    return (line.stock_qty ?? line.qty) - (assignedQuantities.get(line.id) ?? 0);
+  }
+  const assignedIds = useMemo(
+    () => new Set(stockLines.filter((line) => remaining(line) <= 0).map((line) => line.id)),
+    [stockLines, assignedQuantities],
   );
   const stockBoxByOrderId = useMemo(() => {
     const map = new Map<number, StockBox>();
@@ -852,6 +1138,7 @@ export default function App() {
     stockBoxByOrderId,
     assignedIds,
     showAssignedOutboundPick,
+    packingBoxUid,
   ]);
 
   async function loadChrome() {
@@ -887,6 +1174,7 @@ export default function App() {
     setStats(nextStats);
     setLatestLog(nextLog);
     setProductKinds(kinds.labels || []);
+    return nextMeta;
   }
 
   async function loadOrders() {
@@ -960,17 +1248,50 @@ export default function App() {
     );
   }
 
+  function goToTab(next: Tab) {
+    if (next === tab) return;
+    const path = STAFF_PAGE_PATHS[next] ?? "/";
+    if (path !== window.location.pathname) window.history.pushState(null, "", path);
+    setTab(next);
+    setError("");
+    setMessage("");
+    window.scrollTo(0, 0);
+  }
+
+  function goToOutboundReview() {
+    setOutboundView("review");
+    goToTab("outbound");
+  }
+
+  useEffect(() => {
+    const onPopState = () => {
+      // Preserve whichever internal tab was already showing at this path.
+      const page = STAFF_PAGE_PATHS[tab];
+      const path = window.location.pathname.replace(/\/+$/, "") || "/";
+      if ((page ?? "/") === path) return;
+      setTab(staffTabFromLocation());
+      setError("");
+      setMessage("");
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [tab]);
+
   async function refresh() {
     setLoading(true);
     setError("");
     try {
-      await loadChrome();
+      const chrome = await loadChrome();
+      if (chrome && !tabAllowed(tab, chrome.user?.role)) {
+        goToTab("orders");
+        return;
+      }
       if (tab === "orders") await loadOrders();
       if (tab === "finance") await loadFinance();
       if (tab === "reports") await loadApplyReport();
       if (tab === "requests") await loadOrderRequests();
       if (tab === "inbound") await loadInbound();
-      if (tab === "inventory") await loadInventory();
+      if (tab === "inventory" || tab === "packing") await loadInventory();
       if (tab === "outbound") await loadOutbound();
       if (tab === "logs") setLogs(await fetchActionLogs(80));
       if (tab === "users" && authUser?.role === "admin") {
@@ -1028,8 +1349,8 @@ export default function App() {
     setPreferredInboundOrderIds([]);
   }, [tab, preferredInboundOrderIds, inboundLines]);
 
-  useEffect(() => {
-    saveOutboundDraft({
+  function currentOutboundDraft(): OutboundDraftPersisted {
+    return {
       draftBoxes,
       batchNote,
       freightExchangeRate,
@@ -1039,7 +1360,13 @@ export default function App() {
       outboundAllowMissingBarcode,
       outboundMissingBarcodeNote,
       showAssignedOutboundPick,
-    });
+      activeParcelUid: packingBoxUid,
+      repackBackup: savedRepackBackup,
+    };
+  }
+
+  useEffect(() => {
+    saveOutboundDraft(currentOutboundDraft());
   }, [
     draftBoxes,
     batchNote,
@@ -1050,28 +1377,91 @@ export default function App() {
     outboundAllowMissingBarcode,
     outboundMissingBarcodeNote,
     showAssignedOutboundPick,
+    savedRepackBackup,
   ]);
 
-  useEffect(() => {
-    if (!draftBoxes.length || !stockLines.length) return;
-    const inStock = new Set(stockLines.map((line) => line.id));
-    let changed = false;
-    const next = draftBoxes
-      .map((box) => {
-        const item_ids = box.item_ids.filter((id) => inStock.has(id));
-        if (item_ids.length !== box.item_ids.length) changed = true;
-        return { ...box, item_ids };
-      })
-      .filter((box) => box.item_ids.length > 0);
-    if (changed || next.length !== draftBoxes.length) {
-      setDraftBoxes(next);
-      const keep = new Set(next.map((box) => box.uid));
-      setExpandedDraftBoxUids((uids) => uids.filter((uid) => keep.has(uid)));
-      setExpandedDraftOrderKeys((keys) =>
-        keys.filter((key) => keep.has(key.split(":")[0] || "")),
-      );
+  function applyOutboundDraft(draft: OutboundDraftPersisted | null) {
+    if (draft) writeLocalOutboundDraft(draft);
+    else {
+      try {
+        localStorage.removeItem(OUTBOUND_DRAFT_KEY);
+      } catch {
+        /* ignore */
+      }
     }
-  }, [stockLines, draftBoxes]);
+    setDraftBoxes(draft?.draftBoxes || []);
+    setBatchNote(draft?.batchNote || "");
+    setFreightExchangeRate(draft?.freightExchangeRate || "");
+    setFreightUnitPrice(draft?.freightUnitPrice || "");
+    setChargeableWeight(draft?.chargeableWeight || "");
+    setInvoiceShipDate(draft?.invoiceShipDate || "");
+    setOutboundAllowMissingBarcode(draft?.outboundAllowMissingBarcode || false);
+    setOutboundMissingBarcodeNote(draft?.outboundMissingBarcodeNote || "");
+    setShowAssignedOutboundPick(draft?.showAssignedOutboundPick || false);
+    setPackingBoxUid(draft?.activeParcelUid || "");
+    setRepackBackup(draft?.repackBackup);
+    if (outboundDraftHasContent(draft)) setOutboundView("review");
+  }
+
+  // 分包草稿：打开页面、切回本页时从服务器拉取；其他浏览器改过就载入最新的。
+  useEffect(() => {
+    let alive = true;
+    async function pull(force: boolean) {
+      if (!force && serverDraft.ready && (serverDraft.pending !== undefined || serverDraft.inFlight)) return;
+      let remote;
+      try {
+        remote = await fetchOutboundDraftRemote();
+      } catch {
+        return; // 拉不到时先只用本浏览器里的草稿，下次切回页面再试
+      }
+      if (!alive) return;
+      const firstPull = !serverDraft.ready;
+      const changed = remote.rev !== serverDraft.rev;
+      serverDraft.rev = remote.rev;
+      serverDraft.ready = true;
+      const parsed = parseOutboundDraft(remote.data);
+      serverDraft.syncedJson = remote.data ? JSON.stringify(remote.data) : "";
+      if (firstPull && !parsed) {
+        const local = loadOutboundDraft();
+        serverDraft.pending = outboundDraftHasContent(local) ? local : undefined;
+        if (serverDraft.pending !== undefined) await flushServerDraft();
+        return;
+      }
+      if (firstPull || changed || force) {
+        // 本浏览器里有和库里不同的草稿时，先另存一份再载入库里的，避免被覆盖后找不回。
+        const local = loadOutboundDraft();
+        if (outboundDraftHasContent(local) && outboundDraftJson(local) !== outboundDraftJson(parsed)) {
+          try {
+            localStorage.setItem(OUTBOUND_DRAFT_KEY + ".backup." + new Date().toISOString(), JSON.stringify(local));
+          } catch {
+            /* ignore */
+          }
+        }
+        serverDraft.pending = undefined;
+        window.clearTimeout(serverDraft.timer);
+        applyOutboundDraft(parsed);
+      }
+    }
+    serverDraft.onConflict = () => {
+      serverDraft.pending = undefined;
+      setError("分包草稿已在别的页面或浏览器改过，已载入最新的草稿，请再确认一遍。");
+      void pull(true);
+    };
+    serverDraft.onError = (text) => setError(text);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void pull(false);
+    };
+    void pull(false);
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onVisible);
+    return () => {
+      alive = false;
+      serverDraft.onConflict = null;
+      serverDraft.onError = null;
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onVisible);
+    };
+  }, []);
 
   async function onSearch(event: FormEvent) {
     event.preventDefault();
@@ -1210,7 +1600,7 @@ export default function App() {
       return;
     }
     setPreferredInboundOrderIds(targets.map((order) => order.id));
-    setTab("inbound");
+    goToTab("inbound");
     setMessage(
       targets.length === 1
         ? `已带入订单 ${targets[0].order_ref || `#${targets[0].id}`} 到进库`
@@ -1503,7 +1893,7 @@ export default function App() {
       setBatchExpectedShip("");
       setBatchExpectedPeriod("");
       setMessage(`已导入 1 笔订单「${sharedRef}」，含 ${picked.length} 行明细`);
-      setTab("orders");
+      goToTab("orders");
       await refresh();
     } catch (err) {
       setError(errorText(err));
@@ -1710,7 +2100,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
         `已生成库存订单「${created.order_ref || orderRef}」#${created.id}（${created.shop || shop}），含 ${created.line_count || items.length} 行明细`,
       );
       if (!remain.length) {
-        setTab("orders");
+        goToTab("orders");
       }
       await refresh();
     } catch (err) {
@@ -1796,7 +2186,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
     return stockLines
       .filter((line) => line.order_id === orderId)
       .map((line) => line.id)
-      .filter((id) => showAssignedOutboundPick || !assignedIds.has(id));
+      .filter((id) => !assignedIds.has(id));
   }
 
   function selectableLineIdsForStockBox(box: StockBox): number[] {
@@ -1804,7 +2194,14 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
     return stockLines
       .filter((line) => orderIds.has(line.order_id))
       .map((line) => line.id)
-      .filter((id) => showAssignedOutboundPick || !assignedIds.has(id));
+      .filter((id) => !assignedIds.has(id));
+  }
+
+  function toggleStockLine(id: number) {
+    if (assignedIds.has(id)) return;
+    setSelectedStockIds((current) =>
+      current.includes(id) ? current.filter((value) => value !== id) : [...current, id],
+    );
   }
 
   function toggleStockOrder(line: Line) {
@@ -1837,19 +2234,6 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
   function toggleOutboundStockBoxExpanded(boxId: number) {
     setExpandedOutboundStockBoxIds((ids) =>
       ids.includes(boxId) ? ids.filter((id) => id !== boxId) : [...ids, boxId],
-    );
-  }
-
-  function toggleDraftBoxExpanded(uid: string) {
-    setExpandedDraftBoxUids((uids) =>
-      uids.includes(uid) ? uids.filter((id) => id !== uid) : [...uids, uid],
-    );
-  }
-
-  function toggleDraftOrderExpanded(boxUid: string, orderId: number) {
-    const key = `${boxUid}:${orderId}`;
-    setExpandedDraftOrderKeys((keys) =>
-      keys.includes(key) ? keys.filter((k) => k !== key) : [...keys, key],
     );
   }
 
@@ -2040,9 +2424,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
       }
       groups.get(key)!.push(line.id);
     }
-    const startNo = draftBoxes.length
-      ? Math.max(...draftBoxes.map((box) => box.box_no)) + 1
-      : 1;
+    const startNo = highestDraftBoxNumber() + 1;
     const suggested: DraftBox[] = orderKeys.map((key, index) => ({
       uid: newDraftBoxUid(),
       box_no: startNo + index,
@@ -2051,13 +2433,12 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
       freight_jpy: "",
       note: "",
       item_ids: groups.get(key) || [],
+      quantities: Object.fromEntries((groups.get(key) || []).map((id) => [id, remaining(stockById.get(id)!)])),
       ...emptyPackingFields(),
     }));
     setDraftBoxes((current) => [...current, ...suggested]);
-    setExpandedDraftBoxUids((uids) => [
-      ...uids,
-      ...suggested.map((box) => box.uid),
-    ]);
+    setPackingBoxUid(suggested[0].uid);
+    setLastPack(null);
     setSelectedStockIds([]);
     setMessage(
       `已按库存合箱建议生成 ${suggested.length} 箱（可再改分箱/运单号）`,
@@ -2065,71 +2446,547 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
     setError("");
   }
 
+  function highestDraftBoxNumber() {
+    let highest = 0;
+    for (const box of draftBoxes) {
+      highest = Math.max(highest, box.box_no);
+      for (const lots of Object.values(box.origins ?? {})) {
+        for (const lot of lots) {
+          for (const origin of lot.trail) highest = Math.max(highest, origin.boxNo);
+        }
+      }
+    }
+    return highest;
+  }
+
+  function newParcel(): DraftBox {
+    return {
+      uid: newDraftBoxUid(),
+      box_no: highestDraftBoxNumber() + 1,
+      carrier: "other",
+      tracking_no: "",
+      freight_jpy: "",
+      note: "",
+      item_ids: [],
+      quantities: {},
+      ...emptyPackingFields(),
+    };
+  }
+
+  function putIntoBox(box: DraftBox, additions: Array<[number, number]>) {
+    const quantities = Object.fromEntries(box.item_ids.map((id) => [id, draftLineQty(box, id)]));
+    for (const [id, qty] of additions) {
+      quantities[id] = (quantities[id] ?? 0) + qty;
+    }
+    return { ...box, item_ids: Object.keys(quantities).map(Number), quantities };
+  }
+
+  function selectedAdditions(): Array<[number, number]> {
+    return stockLines.filter((line) => selectedStockIds.includes(line.id) && remaining(line) > 0)
+      .map((line) => [line.id, remaining(line)]);
+  }
+
   function addDraftBox() {
-    if (!selectedStockIds.length) {
-      setError("请先选择至少一个完整订单的在库行");
+    const additions = selectedAdditions();
+    if (!additions.length) {
+      setError("请先勾选有待装数量的商品");
       return;
     }
-    const uid = newDraftBoxUid();
-    const ids = [...selectedStockIds];
-    setDraftBoxes((current) => [
-      ...current
-        .map((box) => ({
-          ...box,
-          item_ids: box.item_ids.filter((id) => !ids.includes(id)),
-        }))
-        .filter((box) => box.item_ids.length > 0),
-      {
-        uid,
-        box_no: current.length
-          ? Math.max(...current.map((box) => box.box_no)) + 1
-          : 1,
-        carrier: "other" as Carrier,
-        tracking_no: "",
-        freight_jpy: "",
-        note: "",
-        item_ids: ids,
-        ...emptyPackingFields(),
-      },
-    ]);
-    setExpandedDraftBoxUids((uids) =>
-      uids.includes(uid) ? uids : [...uids, uid],
-    );
+    const box = putIntoBox(newParcel(), additions);
+    setDraftBoxes([...draftBoxes, box]);
+    setPackingBoxUid(box.uid);
+    setLastPack(null);
     setSelectedStockIds([]);
     setError("");
   }
 
   function addSelectedToDraftBox(targetIndex: number) {
-    if (!selectedStockIds.length) {
-      setError("请先在上方勾选要并入的订单");
+    const additions = selectedAdditions();
+    if (!additions.length) {
+      setError("请先勾选有待装数量的商品");
       return;
     }
-    const target = draftBoxes[targetIndex];
-    if (!target) return;
-    const ids = [...selectedStockIds];
-    const next = draftBoxes
-      .map((box, index) => {
-        if (index === targetIndex) {
-          return {
-            ...box,
-            item_ids: [...new Set([...box.item_ids, ...ids])],
-          };
-        }
-        return {
-          ...box,
-          item_ids: box.item_ids.filter((id) => !ids.includes(id)),
-        };
-      })
-      .filter((box) => box.item_ids.length > 0);
-    const keep = new Set(next.map((box) => box.uid));
-    setDraftBoxes(next);
-    setExpandedDraftBoxUids((uids) => uids.filter((uid) => keep.has(uid)));
-    setExpandedDraftOrderKeys((keys) =>
-      keys.filter((key) => keep.has(key.split(":")[0] || "")),
-    );
+    const box = draftBoxes[targetIndex];
+    if (box.packed) {
+      setError("请先重新打开这个小包");
+      return;
+    }
+    updateDraftBox(targetIndex, putIntoBox(box, additions));
+    setLastPack(null);
     setSelectedStockIds([]);
-    setMessage(`已并入箱 ${target.box_no}（${ids.length} 行）`);
     setError("");
+  }
+
+
+  const activeParcelIndex = Math.max(0, draftBoxes.findIndex((box) => box.uid === packingBoxUid));
+  const packingBox = draftBoxes[activeParcelIndex];
+  const packingTerm = packingQuery.trim().toLowerCase();
+  const isParcelSource = packingSourceBox.startsWith(PACKING_PARCEL_SOURCE);
+  const parcelSourceOptions = orderedDraftBoxes.map(({ box }) => box)
+    .filter((box) => box.item_ids.some((id) => stockById.has(id)));
+  const sourceParcel = isParcelSource
+    ? parcelSourceOptions.find((box) => PACKING_PARCEL_SOURCE + box.uid === packingSourceBox)
+    : undefined;
+  const sourceQuantities = new Map(sourceParcel
+    ? draftItems(sourceParcel).map(({ item_id, qty }) => [item_id, qty])
+    : []);
+  const transferTarget = packingBox && !packingBox.packed && packingBox.uid !== sourceParcel?.uid ? packingBox : undefined;
+  const packingAction = isParcelSource
+    ? "移入" + (transferTarget ? "小包 " + transferTarget.box_no : "新小包")
+    : "加入当前小包";
+  const canPack = isParcelSource ? !!sourceParcel && !loading : !packingBox?.packed;
+  const sourceLines = stockLines.filter((line) => {
+    if (isParcelSource) return sourceQuantities.has(line.id);
+    const source = stockBoxByOrderId.get(line.order_id);
+    if (packingSourceBox === "") return true;
+    if (packingSourceBox === "unboxed") return !source;
+    return String(source?.id) === packingSourceBox || String(source?.parent_id) === packingSourceBox;
+  });
+  function availableFromPackingSource(line: Line) {
+    return isParcelSource ? sourceQuantities.get(line.id) ?? 0 : remaining(line);
+  }
+
+  const openStockLines = sourceLines.filter((line) => availableFromPackingSource(line) > 0);
+  const packingMatches = openStockLines.filter((line) =>
+    !packingTerm || [line.name, line.barcode, line.order_ref, line.shop, line.ip, line.product_kind]
+      .some((value) => value?.toLowerCase().includes(packingTerm)),
+  );
+  const exactBarcode = packingTerm
+    ? packingMatches.filter((line) => line.barcode?.trim().toLowerCase() === packingTerm)
+    : [];
+  const packingLine = openStockLines.find((line) => String(line.id) === packingItemId)
+    ?? (exactBarcode.length === 1 ? exactBarcode[0] : packingTerm && packingMatches.length === 1 ? packingMatches[0] : undefined);
+  const packedBoxes = draftBoxes.filter((box) => box.packed).length;
+  const draftUnits = Array.from(assignedQuantities.values()).reduce((sum, qty) => sum + qty, 0);
+  const sourceRemaining = openStockLines.reduce((sum, line) => sum + availableFromPackingSource(line), 0);
+  const scanMatches = exactBarcode.length > 0 && !packingItemId ? exactBarcode : packingMatches;
+  const visibleMatches = packingLine && !scanMatches.slice(0, packingPageSize).includes(packingLine)
+    ? [packingLine, ...scanMatches.slice(0, packingPageSize)]
+    : scanMatches.slice(0, packingPageSize);
+  const matchingOrderIds = new Set(sourceLines.filter((line) =>
+    !packingTerm || [line.order_ref, line.name, line.barcode, line.shop, line.ip, line.product_kind]
+      .some((field) => field?.toLowerCase().includes(packingTerm)),
+  ).map((line) => line.order_id));
+  const packingOrderGroups = groupLines(sourceLines.filter((line) => matchingOrderIds.has(line.order_id)));
+
+  function draftParcelCents(box: DraftBox): number | null {
+    let total = 0;
+    for (const { item_id, qty } of draftItems(box)) {
+      const price = stockById.get(item_id)?.unit_cost;
+      if (price == null || !Number.isFinite(price) || price < 0) return null;
+      total += price * qty;
+    }
+    const cents = Math.round(total * 100);
+    return Number.isSafeInteger(cents) ? cents : null;
+  }
+
+  function draftParcelAmount(box: DraftBox) {
+    const cents = draftParcelCents(box);
+    return cents == null ? "金额待核对" : repackYen(cents);
+  }
+
+  // 装入前预估：目标小包现有商品金额 + 选中商品单价 × 填写件数。
+  function packingEstimate() {
+    if (!packingLine) return null;
+    const qty = effectivePackingQty(packingLine);
+    if (!Number.isInteger(qty) || qty < 1) return null;
+    const target = isParcelSource ? transferTarget : packingBox;
+    const before = target ? draftParcelCents(target) : 0;
+    const price = packingLine.unit_cost;
+    if (before == null || price == null || !Number.isFinite(price) || price < 0) {
+      return { text: "预估金额待核对（有商品缺单价）", over: false, limitText: "", recommend: null, recommendAfter: "", freshRecommend: 0 };
+    }
+    const after = before + Math.round(price * qty * 100);
+    const limit = Number(repackLimit) > 0 ? Number(repackLimit) : DEFAULT_PARCEL_LIMIT_JPY;
+    const label = target ? "小包 " + target.box_no : "新小包";
+    const over = after > limit * 100;
+    // 推荐件数：不超过上限的最多件数，且不超过可装件数。
+    const priceCents = Math.round(price * 100);
+    const available = Math.max(0, availableFromPackingSource(packingLine));
+    const room = limit * 100 - before;
+    const recommend = priceCents > 0 ? Math.max(0, Math.min(available, Math.floor(room / priceCents))) : available;
+    return {
+      text: `${isParcelSource ? "移入" : "装入"}后 ${label}：${repackYen(before)} + ${repackYen(priceCents)} × ${qty} = ${repackYen(after)}`,
+      over,
+      limitText: repackYen(limit * 100),
+      recommend: over || recommend !== qty ? recommend : null,
+      recommendAfter: repackYen(before + priceCents * recommend),
+      freshRecommend: priceCents > 0 ? Math.min(available, Math.floor((limit * 100) / priceCents)) : available,
+    };
+  }
+
+  function renderPackingPickRow(line: Line, orderDetail = false) {
+    const source = stockBoxByOrderId.get(line.order_id);
+    const stockQty = line.stock_qty ?? line.qty;
+    const available = Math.max(0, availableFromPackingSource(line));
+    const boxes = orderDetail && !isParcelSource ? draftBoxes.filter((box) => box.item_ids.includes(line.id)) : [];
+    return (
+      <div className="parcel-pick-row" key={line.id}>
+        <ProductThumb src={line.image_url} name={line.name} onPreview={() => showProductImage(line)} />
+        <button className="parcel-choice" type="button" aria-pressed={packingLine?.id === line.id}
+          disabled={!available}
+          onClick={() => { setPackingItemId(String(line.id)); setError(""); }}>
+          <span className="parcel-product">
+            <strong>{line.name}{orderDetail && !isParcelSource && <span className="item-quantity"> × {stockQty} 件</span>}</strong>
+            {!orderDetail && <small>{line.order_ref || "订单 #" + line.order_id} · {sourceParcel
+              ? "小包 " + sourceParcel.box_no : source ? "箱 #" + source.box_no : "未合箱"}</small>}
+            {orderDetail && !isParcelSource && stockQty !== line.qty && <small>下单 {line.qty} 件 · 在库 {stockQty} 件</small>}
+            <small className="mono">{line.barcode || "未录条码"}</small>
+            {boxes.length > 0 && <small className="parcel-line-allocation">
+              {boxes.map((box) => "小包 " + box.box_no + " × " + draftLineQty(box, line.id)).join(" · ")}
+            </small>}
+          </span>
+          <span className="parcel-qty-tag">{orderDetail ? (isParcelSource ? "可移 " : "待装 ") : ""}{available} 件</span>
+        </button>
+        <button className="btn parcel-add-one" type="button" disabled={!available || !canPack}
+          aria-label={(isParcelSource ? "移入 1 件 " : "装入 1 件 ") + line.name}
+          title={isParcelSource ? packingAction : "装入 1 件"} onClick={() => packQuantity(line, 1)}>＋1</button>
+      </div>
+    );
+  }
+
+  function openNewParcel() {
+    const box = newParcel();
+    setDraftBoxes([...draftBoxes, box]);
+    setPackingBoxUid(box.uid);
+    setPackFeedback("小包 " + box.box_no + " 可以装箱");
+    setError("");
+    packingSearchRef.current?.focus();
+  }
+
+  function packQuantity(line: Line, qty: number) {
+    if (isParcelSource) {
+      moveFromParcelSource([{ item_id: line.id, qty }]);
+      return;
+    }
+    if (packingBox?.packed) {
+      setError("当前小包已完成，请切换到待装小包或重新打开");
+      return;
+    }
+    const available = remaining(line);
+    if (!Number.isSafeInteger(qty) || qty < 1 || qty > available) {
+      setError(available > 0 ? "装入数量须为 1 到 " + available + " 的整数" : "这条明细已全部装入");
+      return;
+    }
+    const target = packingBox ?? newParcel();
+    const previous = target.item_ids.includes(line.id) ? draftLineQty(target, line.id) : 0;
+    const next = putIntoBox(target, [[line.id, qty]]);
+    setDraftBoxes(packingBox ? draftBoxes.map((box) => box.uid === next.uid ? next : box) : [...draftBoxes, next]);
+    setPackingBoxUid(next.uid);
+    setLastPack({ boxUid: next.uid, lineId: line.id, qty, previous });
+    setPackFeedback(line.name + " ×" + qty + " 已装入小包 " + next.box_no + "，还可装 " + (available - qty) + " 件");
+    setError("");
+    resetPackingScan();
+    packingSearchRef.current?.focus();
+    recordPackingQuantity(target, line.id, qty, "装入小包");
+  }
+
+  // FEATURE: ACTION_LOG (this browser's packing draft)
+  function recordPackingFlow(summary: string, flow_from: string, flow_to: string) {
+    const entry = {
+      id: newDraftBoxUid(),
+      created_at: new Date().toISOString(),
+      summary,
+      flow_from,
+      flow_to,
+    };
+    try {
+      const id = getWarehouseId();
+      const recent = [entry, ...readPackingLogs(id)].slice(0, 80);
+      localStorage.setItem(PACKING_LOG_KEY + id, JSON.stringify(recent));
+    } catch {
+      setError("小包已调整，浏览器无法保存这条操作日志。");
+    }
+  }
+
+  function recordPackingQuantity(box: DraftBox, itemId: number, change: number, action: string) {
+    if (!change) return;
+    const line = stockById.get(itemId);
+    const stockBox = line ? stockBoxByOrderId.get(line.order_id) : undefined;
+    const stock = stockBox ? "待装库存（库存箱 #" + stockBox.box_no + "）" : "待装库存";
+    const parcel = "小包 " + box.box_no;
+    recordPackingFlow(
+      action + " · " + (line?.name || "明细 #" + itemId) + " × " + Math.abs(change) + " 件",
+      change > 0 ? stock : parcel,
+      change > 0 ? parcel : stock,
+    );
+  }
+
+  function resetPackingScan() {
+    setPackingQty("");
+    setPackingQuery("");
+    setPackingItemId("");
+    setPackingPageSize(24);
+  }
+
+  function choosePackingSource(value: string) {
+    setPackingSourceBox(value);
+    resetPackingScan();
+    setError("");
+  }
+
+  function moveFromParcelSource(items: { item_id: number; qty: number }[]) {
+    if (!sourceParcel || loading) return;
+    try {
+      requireCurrentPackingDraft();
+      for (const { item_id } of items) {
+        const line = stockById.get(item_id);
+        if (!line || remaining(line) < 0) throw new Error("商品在库数量已变化, 请先核对。");
+      }
+      const target = transferTarget ?? newParcel();
+      const moved = transferParcelItems(
+        { uid: sourceParcel.uid, items: draftItems(sourceParcel) },
+        { uid: target.uid, packed: target.packed, items: draftItems(target) },
+        items,
+      );
+      const sourceOrigins = { ...sourceParcel.origins };
+      const targetOrigins = { ...target.origins };
+      moveParcelOrigins(sourceOrigins, targetOrigins, items, { uid: sourceParcel.uid, boxNo: sourceParcel.box_no });
+      const nextTarget = { ...repackedContents(target, moved.target), origins: targetOrigins };
+      const nextBoxes = draftBoxes.flatMap((box) => {
+        if (box.uid === sourceParcel.uid) return moved.source.length
+          ? [{ ...repackedContents(box, moved.source), origins: sourceOrigins }] : [];
+        return [box.uid === target.uid ? nextTarget : box];
+      });
+      if (!transferTarget) nextBoxes.push(nextTarget);
+      saveRepackedBoxes(nextBoxes, nextTarget.uid, {
+        warehouseId,
+        originalBoxes: draftBoxes,
+        originalActiveUid: packingBox?.uid ?? "",
+        appliedBoxesKey: draftBoxesKey(nextBoxes),
+        moveSourceUid: sourceParcel.uid,
+      });
+      const qty = items.reduce((sum, item) => sum + item.qty, 0);
+      setMessage("");
+      setPackFeedback("已从小包 " + sourceParcel.box_no + " 移入小包 " + nextTarget.box_no + " 共 " + qty + " 件" +
+        (moved.source.length ? "。" : ", 原包已分完。"));
+      const goods = items.length === 1 ? stockById.get(items[0].item_id)?.name : undefined;
+      recordPackingFlow(
+        "移入小包 · " + (goods ? goods + " × " : items.length + " 条明细 / ") + qty + " 件",
+        "小包 " + sourceParcel.box_no,
+        "小包 " + nextTarget.box_no,
+      );
+      resetPackingScan();
+      packingSearchRef.current?.focus();
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }
+
+  // 件数留空 = 这条明细当前可装（可移）的全部件数。
+  function effectivePackingQty(line: Line) {
+    return packingQty.trim() === "" ? availableFromPackingSource(line) : Number(packingQty);
+  }
+
+  function submitPacking(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!packingLine) {
+      setError(exactBarcode.length > 1 ? "此条码对应多条订单明细，请先选中其中一条" : "请扫码或从待装清单选择商品");
+      return;
+    }
+    packQuantity(packingLine, effectivePackingQty(packingLine));
+  }
+
+  function undoPackedQuantity() {
+    if (!lastPack) return;
+    const index = draftBoxes.findIndex((box) => box.uid === lastPack.boxUid);
+    const box = draftBoxes[index];
+    const line = stockById.get(lastPack.lineId);
+    if (!line || !box || box.packed || draftLineQty(box, line.id) !== lastPack.previous + lastPack.qty) {
+      setLastPack(null);
+      setError("该小包或明细已经调整，请在本包明细里核对数量");
+      return;
+    }
+    if (lastPack.previous) updateDraftQuantity(index, line, lastPack.previous, "撤销装入", false);
+    else removeDraftLine(index, line.id, "撤销装入", false);
+    setLastPack(null);
+    setPackingBoxUid(box.uid);
+    setPackFeedback("已撤销小包 " + box.box_no + " 上一次装入的 " + lastPack.qty + " 件");
+    packingSearchRef.current?.focus();
+  }
+
+  function updateDraftQuantity(index: number, line: Line, qty: number, action = "调整小包数量", returnToOrigin = true) {
+    const box = draftBoxes[index];
+    if (box.packed) return false;
+    if (!Number.isSafeInteger(qty) || qty < 1) {
+      setError("装入数量须为正整数");
+      return false;
+    }
+    const current = draftLineQty(box, line.id);
+    if (returnToOrigin && qty < current && box.origins?.[line.id]?.length) {
+      return returnParcelItems(box, [{ item_id: line.id, qty: current - qty }], false, action);
+    }
+    if (qty > current && qty - current > remaining(line)) {
+      setError("「" + line.name + "」可再装 " + Math.max(0, remaining(line)) + " 件");
+      return false;
+    }
+    const quantities = Object.fromEntries(box.item_ids.map((id) => [id, draftLineQty(box, id)]));
+    updateDraftBox(index, { quantities: { ...quantities, [line.id]: qty } });
+    setLastPack(null);
+    setError("");
+    recordPackingQuantity(box, line.id, qty - current, action);
+    return true;
+  }
+
+  function draftItems(box: DraftBox) {
+    return box.item_ids.map((item_id) => ({ item_id, qty: draftLineQty(box, item_id) }));
+  }
+
+  // FEATURE: OUTBOUND_BATCH (repack draft parcels by merchandise value)
+  function resetRepackPreview() {
+    setRepackPreview(null);
+    setRepackError("");
+  }
+
+  function resetRepackDialog() {
+    repackRequest.current += 1;
+    setRepackBusy(false);
+    resetRepackPreview();
+  }
+
+  function openParcelRepack() {
+    resetRepackDialog();
+    if (sourceParcel) setRepackScope("source");
+    else if (repackScope === "source" || !packingBox?.item_ids.length) setRepackScope("all");
+    repackDialog.current?.showModal();
+  }
+
+  function requireCurrentPackingDraft() {
+    const stored = loadOutboundDraft();
+    if (getWarehouseId() !== warehouseId || !stored || draftBoxesKey(stored.draftBoxes) !== currentBoxesKey ||
+        draftHeaderKey(stored) !== draftHeaderKey(currentOutboundDraft())) {
+      throw new Error("仓库或浏览器草稿已变化, 请刷新后再操作。");
+    }
+  }
+
+  function saveRepackedBoxes(nextBoxes: DraftBox[], activeUid: string, backup?: ParcelRepackBackup) {
+    const saved = saveOutboundDraft({
+      ...currentOutboundDraft(),
+      draftBoxes: nextBoxes,
+      activeParcelUid: activeUid,
+      repackBackup: backup,
+    });
+    if (!saved) throw new Error("浏览器无法保存分包草稿, 请检查浏览器存储后重试。");
+    setDraftBoxes(nextBoxes);
+    setPackingBoxUid(activeUid);
+    setRepackBackup(backup);
+    setLastPack(null);
+    setPackFeedback("");
+    setError("");
+  }
+
+  async function runRepack(apply: boolean) {
+    const dialog = repackDialog.current;
+    if (!dialog?.open || repackBusy || (apply && !repackPreview?.groups.length)) return;
+    const request = ++repackRequest.current;
+    const stillOpen = () => request === repackRequest.current && dialog.isConnected && dialog.open;
+    setRepackBusy(true);
+    setRepackError("");
+    if (!apply) setRepackPreview(null);
+    try {
+      const sourceUid = repackScope === "source" ? sourceParcel?.uid : packingBox?.uid;
+      if (repackScope !== "all" && !sourceUid) throw new Error("请选择一个有商品的小包。");
+      requireCurrentPackingDraft();
+      const latestLines = await fetchItems({ status: "in_stock" });
+      if (!stillOpen()) return;
+      requireCurrentPackingDraft();
+      const nextPlan = planParcelRepack(draftBoxes, new Map(latestLines.map((line) => [line.id, line])), {
+        limitJpy: Number(repackLimit),
+        excludePlush: repackExcludePlush,
+        sourceUid: repackScope === "all" ? undefined : sourceUid,
+        reservedBoxNo: highestDraftBoxNumber(),
+      });
+      setRepackPreview(nextPlan);
+      if (!apply) return;
+      if (JSON.stringify(nextPlan) !== JSON.stringify(repackPreview)) {
+        setRepackError("在库商品或金额有变化, 已更新预览, 请再次核对。");
+        return;
+      }
+      const groups = new Map(nextPlan.groups.map((group) => [group.sourceUid, group]));
+      const nextBoxes = draftBoxes.flatMap((box) => {
+        const group = groups.get(box.uid);
+        if (!group) return [box];
+        const sourceOrigins = { ...box.origins };
+        return group.parcels.map((parcel, index) => {
+          const items = parcel.items.map((item) => ({ item_id: item.id, qty: item.qty }));
+          const origins: ParcelOrigins = {};
+          moveParcelOrigins(sourceOrigins, origins, items, index ? { uid: box.uid, boxNo: box.box_no } : undefined);
+          return repackedContents({
+            ...box,
+            uid: index === 0 ? box.uid : newDraftBoxUid(),
+            box_no: parcel.boxNo,
+            note: index === 0 ? box.note : "拆自小包 " + box.box_no,
+            origins,
+          }, items);
+        });
+      });
+      const activeUid = nextBoxes.find((box) => box.uid === packingBox?.uid)?.uid ?? nextBoxes[0]?.uid ?? "";
+      saveRepackedBoxes(nextBoxes, activeUid, {
+        warehouseId,
+        originalBoxes: draftBoxes,
+        originalActiveUid: packingBox?.uid ?? "",
+        appliedBoxesKey: draftBoxesKey(nextBoxes),
+      });
+      setStockLines(latestLines);
+      setMessage(
+        "已应用重新拆分, 草稿现有 " + nextPlan.afterCount + " 包" +
+        (nextPlan.returnedPieces ? ", " + nextPlan.returnedPieces + " 件毛绒已退回待装。" : "。"),
+      );
+      dialog.close();
+    } catch (err) {
+      if (stillOpen()) {
+        setRepackPreview(null);
+        setRepackError(errorText(err));
+      }
+    } finally {
+      if (request === repackRequest.current) setRepackBusy(false);
+    }
+  }
+
+  function undoParcelRepack() {
+    if (!canUndoRepack || !savedRepackBackup) return;
+    try {
+      requireCurrentPackingDraft();
+      saveRepackedBoxes(savedRepackBackup.originalBoxes, savedRepackBackup.originalActiveUid);
+      const originalSourceUid = savedRepackBackup.moveSourceUid;
+      if (originalSourceUid) {
+        choosePackingSource(PACKING_PARCEL_SOURCE + originalSourceUid);
+        setMessage("已撤销上次移入, 恢复原包和目标包。");
+        const original = new Map(savedRepackBackup.originalBoxes.map((box) => [box.uid, box]));
+        const source = original.get(originalSourceUid);
+        const units = (box?: DraftBox) => box ? draftItems(box).reduce((sum, item) => sum + item.qty, 0) : 0;
+        const target = draftBoxes.find((box) => box.uid !== originalSourceUid && units(box) > units(original.get(box.uid)));
+        if (source && target) {
+          const qty = units(target) - units(original.get(target.uid));
+          recordPackingFlow("撤销小包移入 · " + qty + " 件", "小包 " + target.box_no, "小包 " + source.box_no);
+        }
+      } else {
+        setMessage("已恢复重新拆分前的草稿。");
+      }
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }
+
+  function validateDraft() {
+    if (!draftBoxes.length || draftBoxes.some((box) => !box.item_ids.length)) {
+      setError("请至少装好一个小包，并移除空包");
+      return false;
+    }
+    if (new Set(draftBoxes.map((box) => box.box_no)).size !== draftBoxes.length) {
+      setError("小包编号重复，请先调整");
+      return false;
+    }
+    for (const [id, qty] of assignedQuantities) {
+      const line = stockById.get(id);
+      const invalid = draftBoxes.some((box) => box.item_ids.includes(id) &&
+        (!Number.isSafeInteger(draftLineQty(box, id)) || draftLineQty(box, id) < 1));
+      if (!line || invalid || qty < 1 || remaining(line) < 0) {
+        setError("在库数量已变化，请核对明细 " + (line?.name ?? "#" + id));
+        return false;
+      }
+    }
+    return true;
   }
 
   function updateDraftBox(index: number, patch: Partial<DraftBox>) {
@@ -2140,41 +2997,146 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
     );
   }
 
-  function removeDraftLine(boxIndex: number, id: number) {
-    const next = draftBoxes
-      .map((box, index) =>
-        index === boxIndex
-          ? { ...box, item_ids: box.item_ids.filter((itemId) => itemId !== id) }
-          : box,
-      )
-      .filter((box) => box.item_ids.length);
-    const keep = new Set(next.map((box) => box.uid));
-    setDraftBoxes(next);
-    setExpandedDraftBoxUids((uids) => uids.filter((uid) => keep.has(uid)));
-    setExpandedDraftOrderKeys((keys) =>
-      keys.filter((key) => keep.has(key.split(":")[0] || "")),
+  function renderParcelFields(box: DraftBox, index: number, includeGross: boolean) {
+    const measurements: Array<[keyof ReturnType<typeof emptyPackingFields>, string, string]> = [
+      ["net_weight", "净重 (kg)", "0.001"],
+      ["length_cm", "长 (cm)", "0.1"],
+      ["width_cm", "宽 (cm)", "0.1"],
+      ["height_cm", "高 (cm)", "0.1"],
+    ];
+    if (includeGross) measurements.unshift(["gross_weight", "毛重 (kg)", "0.001"]);
+    return (
+      <div className="form-grid parcel-fields">
+        <label>小包编号
+          <input type="number" min={1} step={1} value={box.box_no}
+            onChange={(e) => {
+              const value = Number(e.target.value);
+              if (Number.isSafeInteger(value) && value > 0) updateDraftBox(index, { box_no: value });
+            }} />
+        </label>
+        <CarrierSelect value={box.carrier} onChange={(carrier) => updateDraftBox(index, { carrier })} />
+        <label>快递单号
+          <input value={box.tracking_no} onChange={(e) => updateDraftBox(index, { tracking_no: e.target.value })} />
+        </label>
+        <label>运费 (JPY)
+          <input type="number" min={0} step={1} value={box.freight_jpy}
+            onChange={(e) => updateDraftBox(index, { freight_jpy: e.target.value })} />
+        </label>
+        {measurements.map(([key, label, step]) => (
+          <label key={key}>{label}
+            <input type="number" min={0} step={step} value={box[key]}
+              onChange={(e) => updateDraftBox(index, { [key]: e.target.value })} />
+          </label>
+        ))}
+        <label className="full">本包备注
+          <textarea rows={2} value={box.note} onChange={(e) => updateDraftBox(index, { note: e.target.value })} />
+        </label>
+      </div>
     );
-    setSelectedStockIds((current) => [...new Set([...current, id])]);
+  }
+
+  function removeDraftLine(boxIndex: number, id: number, action = "移出小包", returnToOrigin = true) {
+    const box = draftBoxes[boxIndex];
+    if (box.packed) return;
+    if (returnToOrigin && box.origins?.[id]?.length) {
+      returnParcelItems(box, [{ item_id: id, qty: draftLineQty(box, id) }], false, action);
+      return;
+    }
+    const quantities = { ...box.quantities };
+    delete quantities[id];
+    updateDraftBox(boxIndex, { item_ids: box.item_ids.filter((itemId) => itemId !== id), quantities });
+    setLastPack(null);
+    setError("");
+    recordPackingQuantity(box, id, -draftLineQty(box, id), action);
+  }
+
+  function returnParcelItems(
+    box: DraftBox,
+    removals: { item_id: number; qty: number }[],
+    removeBox: boolean,
+    action: string,
+  ) {
+    try {
+      requireCurrentPackingDraft();
+      const origins = { ...box.origins };
+      const quantities = Object.fromEntries(draftItems(box).map(({ item_id, qty }) => [item_id, qty]));
+      const returns = new Map<string, {
+        origin: ParcelOrigin;
+        units: number;
+        counts: Map<number, number>;
+        origins: ParcelOrigins;
+      }>();
+      const pending: typeof removals = [];
+      for (const { item_id, qty } of removals) {
+        if (!Number.isSafeInteger(qty) || qty < 0 || !(qty <= quantities[item_id])) throw new Error("小包件数已变化，请核对。");
+        quantities[item_id] -= qty;
+        if (!quantities[item_id]) delete quantities[item_id];
+        for (const lot of takeParcelLots(origins, item_id, qty)) {
+          const origin = lot.trail[lot.trail.length - 1];
+          if (!origin) {
+            pending.push({ item_id, qty: lot.qty });
+            continue;
+          }
+          if (origin.uid === box.uid) throw new Error("小包来源与当前箱重复，请核对分箱方案。");
+          let destination = returns.get(origin.uid);
+          if (!destination) {
+            destination = { origin, units: 0, counts: new Map(), origins: {} };
+            returns.set(origin.uid, destination);
+          }
+          destination.units += lot.qty;
+          destination.counts.set(item_id, (destination.counts.get(item_id) ?? 0) + lot.qty);
+          const trail = lot.trail.slice(0, -1);
+          if (trail.length) {
+            (destination.origins[item_id] ??= []).push({ qty: lot.qty, trail });
+          }
+        }
+      }
+      const nextBoxes = draftBoxes.flatMap((candidate) => candidate.uid !== box.uid ? [candidate] : removeBox ? [] : [
+        { ...box, origins, quantities, item_ids: box.item_ids.filter((id) => quantities[id] > 0) },
+      ]);
+      const notes: { boxNo: number; units: number }[] = [];
+      for (const { origin, units, counts, origins: returnedOrigins } of returns.values()) {
+        const index = nextBoxes.findIndex((candidate) => candidate.uid === origin.uid);
+        const original = nextBoxes[index];
+        const used = nextBoxes.some((candidate) => candidate.box_no === origin.boxNo);
+        const restoredNo = used ? Math.max(highestDraftBoxNumber(), ...nextBoxes.map((candidate) => candidate.box_no)) + 1 : origin.boxNo;
+        const destination = original ?? {
+          ...newParcel(),
+          uid: origin.uid,
+          box_no: restoredNo,
+          note: used ? "恢复原小包 " + origin.boxNo : "",
+        };
+        const next = putIntoBox(destination, Array.from(counts));
+        const merged = { ...destination.origins };
+        for (const id of counts.keys()) {
+          if (returnedOrigins[id]?.length) merged[id] = [...(merged[id] ?? []), ...returnedOrigins[id]];
+        }
+        const restored = { ...repackedContents(next, draftItems(next)), origins: merged };
+        if (original) nextBoxes[index] = restored;
+        else nextBoxes.push(restored);
+        notes.push({ boxNo: restored.box_no, units });
+      }
+      const active = removeBox ? nextBoxes.find((candidate) => candidate.uid === packingBoxUid)?.uid ?? nextBoxes[0]?.uid ?? "" : box.uid;
+      saveRepackedBoxes(nextBoxes, active);
+      for (const { boxNo, units } of notes) {
+        recordPackingFlow(action + " · 退回 " + units + " 件", "小包 " + box.box_no, "小包 " + boxNo);
+      }
+      for (const { item_id, qty } of pending) recordPackingQuantity(box, item_id, -qty, action);
+      setPackFeedback([
+        ...(removeBox ? ["已移除小包 " + box.box_no] : []),
+        ...notes.map(({ boxNo, units }) => units + " 件退回小包 " + boxNo),
+        ...(pending.length ? [pending.reduce((sum, item) => sum + item.qty, 0) + " 件退回待装"] : []),
+      ].join("，"));
+      return true;
+    } catch (err) {
+      setError(errorText(err));
+      return false;
+    }
   }
 
   async function onCreateOutbound() {
+    if (outboundSubmitting || !validateDraft()) return;
     const included = new Set(draftBoxes.flatMap((box) => box.item_ids));
-    const includedOrderIds = new Set(
-      stockLines
-        .filter((line) => included.has(line.id))
-        .map((line) => line.order_id),
-    );
-    const missing = stockLines.filter(
-      (line) => includedOrderIds.has(line.order_id) && !included.has(line.id),
-    );
-    if (!draftBoxes.length || missing.length) {
-      setError(
-        missing.length
-          ? "出库批次不能部分出库：请把所选订单的全部在库行分配到箱子。"
-          : "请至少创建一个箱子",
-      );
-      return;
-    }
     if (draftBoxes.some((box) => !box.tracking_no.trim())) {
       setError("请为每一箱填写运单号");
       return;
@@ -2213,6 +3175,8 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
       setError("计费重量无效");
       return;
     }
+    setOutboundSubmitting(true);
+    setError("");
     try {
       await createOutboundBatch({
         note: batchNote.trim(),
@@ -2222,7 +3186,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
           tracking_no: box.tracking_no.trim(),
           freight_jpy: parseOptionalNonNeg(box.freight_jpy),
           note: box.note.trim(),
-          item_ids: box.item_ids,
+          items: draftItems(box),
           ...packingPayloadFromStrings(box),
         })),
         allow_missing_barcode: outboundAllowMissingBarcode && noBarcode.length > 0,
@@ -2236,8 +3200,10 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
         invoice_ship_date: invoiceShipDate.trim() || null,
       });
       setDraftBoxes([]);
-      setExpandedDraftBoxUids([]);
-      setExpandedDraftOrderKeys([]);
+      setPackingBoxUid("");
+      setLastPack(null);
+      setPackFeedback("");
+      setOutboundView("history");
       setSelectedStockIds([]);
       setBatchNote("");
       setFreightExchangeRate("");
@@ -2251,6 +3217,8 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
       await refresh();
     } catch (err) {
       setError(errorText(err));
+    } finally {
+      setOutboundSubmitting(false);
     }
   }
 
@@ -2456,8 +3424,11 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
     setBatchEditBusy(true);
     setError("");
     try {
+      const barcodeException = batchEditNote.match(/(?:^| \| )【无条码特批】([^|]+)/);
       await updateOutboundBatch(editingBatchId, {
-        note: batchEditNote,
+        note: batchEditNote.replace(/(?:^| \| )【无条码特批】[^|]+/, "").trim(),
+        allow_missing_barcode: Boolean(barcodeException?.[1].trim()),
+        missing_barcode_note: barcodeException?.[1].trim(),
         invoice_ship_date: batchEditInvoiceShipDate.trim() || null,
         boxes: batchEditBoxes.map((box) => ({
           box_no: box.box_no,
@@ -2479,6 +3450,287 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
       setError(errorText(err));
     } finally {
       setBatchEditBusy(false);
+    }
+  }
+
+  function exportParcelPlan(batch?: OutboundBatch) {
+    if (!batch && !validateDraft()) return;
+    const barcodeException = batch?.note.match(/(?:^| \| )【无条码特批】([^|]+)/);
+    const draft: OutboundDraftPersisted = {
+      draftBoxes: batch ? batch.boxes.map((box) => ({
+        uid: newDraftBoxUid(),
+        box_no: box.box_no,
+        carrier: box.carrier,
+        tracking_no: box.tracking_no,
+        freight_jpy: numOrEmpty(box.freight_jpy),
+        note: box.note || "",
+        item_ids: box.items.map((item) => item.id),
+        quantities: Object.fromEntries(box.items.map((item) => [item.id, item.qty])),
+        packed: true,
+        net_weight: numOrEmpty(box.net_weight),
+        gross_weight: numOrEmpty(box.gross_weight),
+        length_cm: numOrEmpty(box.length_cm),
+        width_cm: numOrEmpty(box.width_cm),
+        height_cm: numOrEmpty(box.height_cm),
+      })) : draftBoxes.map((box) => ({
+        ...box,
+        quantities: Object.fromEntries(draftItems(box).map((item) => [item.item_id, item.qty])),
+      })),
+      batchNote: batch ? batch.note.replace(/(?:^| \| )【无条码特批】[^|]+/, "").trim() : batchNote,
+      freightExchangeRate: batch ? numOrEmpty(batch.freight_exchange_rate) : freightExchangeRate,
+      freightUnitPrice: batch ? numOrEmpty(batch.freight_unit_price_jpy) : freightUnitPrice,
+      chargeableWeight: batch ? numOrEmpty(batch.chargeable_weight) : chargeableWeight,
+      invoiceShipDate: batch ? batch.invoice_ship_date || "" : invoiceShipDate,
+      outboundAllowMissingBarcode: batch ? Boolean(barcodeException) : outboundAllowMissingBarcode,
+      outboundMissingBarcodeNote: batch ? barcodeException?.[1].trim() || "" : outboundMissingBarcodeNote,
+      showAssignedOutboundPick: false,
+    };
+    const ids = new Set(draft.draftBoxes.flatMap((box) => box.item_ids));
+    const lines = batch ? batch.boxes.flatMap((box) => box.items) : stockLines.filter((line) => ids.has(line.id));
+    const plan: ParcelPlan = {
+      format: "stockgood-parcels-v1",
+      warehouseId,
+      draft,
+      lines: Array.from(new Map(lines.map((line) => [
+        line.id, lineIdentity({ ...line, order_id: line.order_id ?? 0, barcode: line.barcode || "" }),
+      ])).values()),
+    };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(plan, null, 2)], { type: "application/json" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = batch ? "stockgood-parcels-" + batch.id + ".json" : "stockgood-parcels-draft.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  async function importParcelPlan(file: File) {
+    try {
+      const plan = JSON.parse(await file.text()) as ParcelPlan;
+      if (!plan || plan.format !== "stockgood-parcels-v1" || !Array.isArray(plan.lines) ||
+          !Array.isArray(plan.draft?.draftBoxes) || !plan.draft.draftBoxes.length) {
+        throw new Error("请选择 Stockgood 导出的分箱方案");
+      }
+      if (plan.warehouseId !== warehouseId) throw new Error("请先切换到分箱方案所属仓库");
+      const latest = new Map((await fetchItems({ status: "in_stock" })).map((line) => [line.id, line]));
+      const identities = new Map(plan.lines.map((line) => [line.id, line]));
+      const totals = new Map<number, number>();
+      const boxNumbers = new Set<number>();
+      const boxUids = new Set<string>();
+      const imported = plan.draft.draftBoxes.map((box) => {
+        if (!Number.isSafeInteger(box.box_no) || box.box_no < 1 || boxNumbers.has(box.box_no) ||
+            !Array.isArray(box.item_ids) || !box.item_ids.length || new Set(box.item_ids).size !== box.item_ids.length ||
+            !(box.carrier in CARRIER_LABEL)) {
+          throw new Error("方案含无效或重复箱号或明细");
+        }
+        boxNumbers.add(box.box_no);
+        for (const id of box.item_ids) {
+          const qty = box.quantities?.[id];
+          const line = latest.get(id);
+          const identity = identities.get(id);
+          if (!line || !identity || line.order_id !== identity.order_id || line.name !== identity.name ||
+              line.order_ref !== identity.order_ref ||
+              (line.barcode && identity.barcode && line.barcode !== identity.barcode)) {
+            throw new Error("明细 #" + id + " 已不在库或与方案不符，请核对");
+          }
+          if (qty == null || !Number.isSafeInteger(qty) || qty < 1) throw new Error("分箱数量无效");
+          const total = (totals.get(id) ?? 0) + qty;
+          if (total > (line.stock_qty ?? line.qty)) throw new Error("库存不足：" + line.name);
+          totals.set(id, total);
+        }
+        const text = (value: unknown) => typeof value === "string" ? value : "";
+        const uid = text(box.uid) || newDraftBoxUid();
+        if (boxUids.has(uid)) throw new Error("方案含重复的小包标识");
+        boxUids.add(uid);
+        if (box.origins != null) {
+          if (typeof box.origins !== "object" || Array.isArray(box.origins)) throw new Error("方案的小包来源格式无效");
+          validateParcelOrigins(box.origins, uid, box.item_ids.map((id) => ({ item_id: id, qty: box.quantities![id] })));
+        }
+        return {
+          uid, box_no: box.box_no, carrier: box.carrier,
+          item_ids: box.item_ids, quantities: box.quantities, origins: box.origins, packed: box.packed === true,
+          tracking_no: text(box.tracking_no), note: text(box.note), freight_jpy: text(box.freight_jpy),
+          net_weight: text(box.net_weight), gross_weight: text(box.gross_weight),
+          length_cm: text(box.length_cm), width_cm: text(box.width_cm), height_cm: text(box.height_cm),
+        };
+      });
+      if (getWarehouseId() !== plan.warehouseId) throw new Error("导入时仓库已切换，请重试");
+      if (draftBoxes.length && !confirm("导入会替换当前分箱草稿，继续吗？")) return;
+      setStockLines(Array.from(latest.values()));
+      setDraftBoxes(imported);
+      setRepackBackup(undefined);
+      setBatchNote(String(plan.draft.batchNote || ""));
+      setFreightExchangeRate(String(plan.draft.freightExchangeRate || ""));
+      setFreightUnitPrice(String(plan.draft.freightUnitPrice || ""));
+      setChargeableWeight(String(plan.draft.chargeableWeight || ""));
+      setInvoiceShipDate(String(plan.draft.invoiceShipDate || ""));
+      setOutboundAllowMissingBarcode(plan.draft.outboundAllowMissingBarcode === true);
+      setOutboundMissingBarcodeNote(String(plan.draft.outboundMissingBarcodeNote || ""));
+      setSelectedStockIds([]);
+      setPackingBoxUid(imported[0].uid);
+      setLastPack(null);
+      setPackFeedback("");
+      goToTab("packing");
+      setError("");
+      setMessage("已导入 " + imported.length + " 个小包。核对后点「创建出库批次」。");
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }
+
+  async function onExportDraftPacking() {
+    if (!validateDraft()) return;
+    try {
+      await downloadDraftPacking({
+        boxes: draftBoxes.map((box) => ({
+          box_no: box.box_no,
+          carrier: box.carrier,
+          tracking_no: box.tracking_no.trim(),
+          note: box.note,
+          items: draftItems(box),
+          ...packingPayloadFromStrings(box),
+        })),
+      });
+      setError("");
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }
+
+  // FEATURE: GROCERY_EXPORT
+  function openGroceryExport(batch?: OutboundBatch) {
+    const boxes = batch
+      ? batch.boxes.map((box) => ({ boxNo: box.box_no, units: box.items.reduce((sum, item) => sum + item.qty, 0) }))
+      : draftBoxes.map((box) => ({ boxNo: box.box_no, units: draftItems(box).reduce((sum, item) => sum + item.qty, 0) }));
+    const options = boxes.filter((box) => box.units > 0).sort((a, b) => a.boxNo - b.boxNo);
+    if (!options.length || new Set(options.map((box) => box.boxNo)).size !== options.length) {
+      setError("请确认至少有一个装货小包，且箱号各不相同");
+      return;
+    }
+    setGroceryExport({ batchId: batch?.id ?? null, boxes: options });
+    setGrocerySelection(new Set(options.map((box) => box.boxNo)));
+    setGroceryRoute(localStorage.getItem("stockgood.groceryRoute") ?? "");
+    setGroceryError("");
+    fetchRecipients().then(setRecipients).catch(() => setRecipients([]));
+    groceryDialog.current?.showModal();
+  }
+
+  function toggleGroceryBox(boxNo: number) {
+    setGrocerySelection((current) => {
+      const next = new Set(current);
+      if (next.has(boxNo)) next.delete(boxNo);
+      else next.add(boxNo);
+      return next;
+    });
+  }
+
+  function selectGroceryBoxRange(end: number) {
+    const drag = groceryDrag.current;
+    if (!groceryExport || !drag || drag.end === end) return;
+    drag.end = end;
+    const next = new Set(drag.before);
+    for (let index = Math.min(drag.start, end); index <= Math.max(drag.start, end); index++) {
+      const boxNo = groceryExport.boxes[index].boxNo;
+      if (drag.checked) next.add(boxNo);
+      else next.delete(boxNo);
+    }
+    setGrocerySelection(next);
+  }
+
+  function startGroceryDrag(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.pointerType !== "mouse" || event.button !== 0 || !groceryExport || groceryBusy) return;
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-grocery-index]");
+    if (!button) return;
+    event.preventDefault();
+    button.focus({ preventScroll: true });
+    const index = Number(button.dataset.groceryIndex);
+    groceryDrag.current = {
+      pointerId: event.pointerId, start: index, end: -1, before: grocerySelection,
+      checked: !grocerySelection.has(groceryExport.boxes[index].boxNo),
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+    selectGroceryBoxRange(index);
+  }
+
+  function moveGroceryDrag(event: ReactPointerEvent<HTMLDivElement>) {
+    if (groceryDrag.current?.pointerId !== event.pointerId) return;
+    const button = document.elementFromPoint(event.clientX, event.clientY)
+      ?.closest<HTMLButtonElement>("button[data-grocery-index]");
+    if (button && event.currentTarget.contains(button)) selectGroceryBoxRange(Number(button.dataset.groceryIndex));
+  }
+
+  function assignGroceryRecipient(boxNo: number, recipientId: number | null) {
+    setGroceryRecipients((current) => {
+      const next = { ...current };
+      if (recipientId) next[boxNo] = recipientId;
+      else delete next[boxNo];
+      localStorage.setItem("stockgood.groceryRecipients.v1", JSON.stringify(next));
+      return next;
+    });
+  }
+
+  async function onImportGroceryRecipients(file: File) {
+    if (!groceryExport) return;
+    setGroceryBusy(true);
+    setGroceryError("");
+    try {
+      const people = await importRecipients(file);
+      setRecipients(await fetchRecipients());
+      // 按表里收件人的顺序，依次分给已选小包（箱号从小到大）
+      const boxes = groceryExport.boxes.map((box) => box.boxNo).filter((no) => grocerySelection.has(no));
+      setGroceryRecipients((current) => {
+        const next = { ...current };
+        boxes.forEach((boxNo, index) => { if (people[index]) next[boxNo] = people[index].id; });
+        localStorage.setItem("stockgood.groceryRecipients.v1", JSON.stringify(next));
+        return next;
+      });
+      if (people.length !== boxes.length) {
+        setGroceryError(`表里有 ${people.length} 位收件人，已选 ${boxes.length} 个小包，已按顺序分配前 ${Math.min(people.length, boxes.length)} 个，请核对`);
+      }
+    } catch (err) {
+      setGroceryError(errorText(err));
+    } finally {
+      setGroceryBusy(false);
+    }
+  }
+
+  async function onExportGrocery() {
+    if (!groceryExport || !grocerySelection.size || groceryBusy) return;
+    setGroceryBusy(true);
+    setGroceryError("");
+    try {
+      const shippingRoute = groceryRoute.trim();
+      localStorage.setItem("stockgood.groceryRoute", shippingRoute);
+      localStorage.setItem("stockgood.groceryShipMethod", groceryShipMethod.trim());
+      localStorage.setItem("stockgood.groceryValueAdded", groceryValueAdded.trim());
+      const known = new Set(recipients.map((person) => person.id));
+      const extras = {
+        recipients: Object.fromEntries(
+          [...grocerySelection].filter((no) => known.has(groceryRecipients[no])).map((no) => [no, groceryRecipients[no]]),
+        ),
+        shipMethod: groceryShipMethod.trim(),
+        valueAdded: groceryValueAdded.trim(),
+      };
+      if (groceryExport.batchId === null) {
+        const boxes = draftBoxes.filter((box) => grocerySelection.has(box.box_no) && box.item_ids.length)
+          .map((box) => ({
+            box_no: box.box_no,
+            carrier: box.carrier,
+            tracking_no: "",
+            items: draftItems(box),
+            ...packingPayloadFromStrings(box),
+          }));
+        if (boxes.length !== grocerySelection.size) throw new Error("所选小包已变化，请重新打开导出窗口");
+        await downloadDraftGrocery({ boxes }, shippingRoute, extras);
+      } else {
+        await downloadOutboundGrocery(groceryExport.batchId, [...grocerySelection], shippingRoute, extras);
+      }
+      groceryDialog.current?.close();
+      setError("");
+      setMessage("已导出 " + grocerySelection.size + " 个小包的杂货模板");
+    } catch (err) {
+      setGroceryError(errorText(err));
+    } finally {
+      setGroceryBusy(false);
     }
   }
 
@@ -2510,7 +3762,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
           tracking_no: box.tracking_no.trim(),
           freight_jpy: parseOptionalNonNeg(box.freight_jpy),
           note: box.note.trim(),
-          item_ids: box.item_ids,
+          items: draftItems(box),
           ...packingPayloadFromStrings(box),
         })),
         freight_exchange_rate: freightRate,
@@ -2538,7 +3790,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
           carrier: box.carrier,
           tracking_no: box.tracking_no.trim() || "-",
           note: box.note.trim(),
-          item_ids: box.item_ids,
+          items: draftItems(box),
           ...packingPayloadFromStrings(box),
         })),
         invoice_ship_date: invoiceShipDate.trim() || todayIsoDate(),
@@ -2776,8 +4028,110 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
     );
   }, [draftBoxes, stockLines]);
 
+  const visibleLogs = tab === "logs" ? [
+    ...logs.map((log) => ({ ...log, draft: false as const })),
+    ...(tabAllowed("packing", authUser?.role) ? readPackingLogs(warehouseId) : [])
+      .map((log) => ({ ...log, draft: true as const })),
+  ].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)).slice(0, 80) : [];
+
   return (
-    <div className="app">
+    <div className={tab === "packing" ? "app parcel-mode" : "app"}>
+      <dialog ref={groceryDialog} className="grocery-dialog" aria-labelledby="grocery-export-title"
+        onClose={() => { groceryDrag.current = null; setGroceryExport(null); }}
+        onCancel={(event) => { if (groceryBusy) event.preventDefault(); }}>
+        {groceryExport && (
+          <form onSubmit={(event) => { event.preventDefault(); void onExportGrocery(); }}>
+            <div className="parcel-card-heading">
+              <h2 id="grocery-export-title">导出杂货模板</h2>
+              <button className="btn" type="button" disabled={groceryBusy} onClick={() => groceryDialog.current?.close()}>关闭</button>
+            </div>
+            <div className="parcel-card-heading grocery-selection-head">
+              <strong>小包 <span className="muted" aria-live="polite">已选 {grocerySelection.size} / {groceryExport.boxes.length}</span></strong>
+              <div className="toolbar">
+                <button className="btn" type="button" disabled={groceryBusy || grocerySelection.size === groceryExport.boxes.length}
+                  onClick={() => setGrocerySelection(new Set(groceryExport.boxes.map((box) => box.boxNo)))}>全选</button>
+                <button className="btn" type="button" disabled={groceryBusy || !grocerySelection.size}
+                  onClick={() => setGrocerySelection(new Set())}>清空</button>
+              </div>
+            </div>
+            <p id="grocery-drag-help" className="muted">单点切换，或按住鼠标拖过箱号来勾选或取消一段小包。</p>
+            <div className="grocery-box-picker" role="group" aria-label="选择导出的小包" aria-describedby="grocery-drag-help"
+              onPointerDown={startGroceryDrag} onPointerMove={moveGroceryDrag} onPointerUp={moveGroceryDrag}
+              onLostPointerCapture={() => { groceryDrag.current = null; }}>
+              {groceryExport.boxes.map(({ boxNo, units }, index) => (
+                <button className="grocery-box" key={boxNo} type="button" role="checkbox" aria-checked={grocerySelection.has(boxNo)}
+                  data-grocery-index={index} disabled={groceryBusy} onClick={(event) => {
+                    if (event.detail === 0 || (event.nativeEvent instanceof PointerEvent && event.nativeEvent.pointerType !== "mouse")) {
+                      toggleGroceryBox(boxNo);
+                    }
+                  }}>
+                  <span className="grocery-box-check" aria-hidden="true">{grocerySelection.has(boxNo) ? "✓" : ""}</span>
+                  <strong>小包 {String(boxNo).padStart(2, "0")}</strong>
+                  <small>{units} 件</small>
+                </button>
+              ))}
+            </div>
+            <label className="grocery-route">发货线路（选填）
+              <input list="grocery-route-options" value={groceryRoute} maxLength={120} placeholder="选填或输入线路" disabled={groceryBusy}
+                onChange={(event) => setGroceryRoute(event.target.value)} />
+            </label>
+            <datalist id="grocery-route-options"><option value="顺丰光速线" /></datalist>
+            <div className="grocery-recipients">
+              <div className="parcel-card-heading">
+                <strong>收件人</strong>
+                <div className="toolbar">
+                  <input ref={recipientImportRef} type="file" hidden accept=".xlsx" onChange={(event) => {
+                    const file = event.currentTarget.files?.[0];
+                    event.currentTarget.value = "";
+                    if (file) void onImportGroceryRecipients(file);
+                  }} />
+                  <button className="btn" type="button" disabled={groceryBusy || !grocerySelection.size}
+                    onClick={() => recipientImportRef.current?.click()}>从发货表导入并按顺序分配</button>
+                </div>
+              </div>
+              {groceryExport.boxes.filter(({ boxNo }) => grocerySelection.has(boxNo)).map(({ boxNo }) => {
+                const assigned = recipients.some((person) => person.id === groceryRecipients[boxNo]) ? groceryRecipients[boxNo] : 0;
+                return (
+                  <label key={boxNo} className="grocery-recipient-row">
+                    <span>小包 {String(boxNo).padStart(2, "0")}</span>
+                    <select value={assigned} disabled={groceryBusy}
+                      onChange={(event) => assignGroceryRecipient(boxNo, Number(event.target.value) || null)}>
+                      <option value={0}>（不填收件人）</option>
+                      {recipients.map((person) => (
+                        <option key={person.id} value={person.id}>
+                          {person.name} · {person.phone.slice(-4)} · {person.province}{person.city !== person.province ? person.city : ""}{person.district} {person.address.slice(0, 12)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                );
+              })}
+              <div className="grocery-recipient-extra">
+                <label>寄件方式<input value={groceryShipMethod} maxLength={40} disabled={groceryBusy} onChange={(event) => setGroceryShipMethod(event.target.value)} /></label>
+                <label>增值服务<input value={groceryValueAdded} maxLength={120} disabled={groceryBusy} onChange={(event) => setGroceryValueAdded(event.target.value)} /></label>
+              </div>
+            </div>
+            <p className="muted">未录毛重填 1 kg。收件人会保存在系统里，下次可直接选。</p>
+            {groceryError && <div className="error" role="alert">{groceryError}</div>}
+            <div className="grocery-export-actions">
+              <button className="btn btn-primary" type="submit" disabled={groceryBusy || !grocerySelection.size}>
+                {groceryBusy ? "正在导出…" : "下载 Excel"}
+              </button>
+            </div>
+          </form>
+        )}
+      </dialog>
+      {productPreview && (
+        <dialog ref={productPreviewDialog} className="product-preview" aria-labelledby="product-preview-title"
+          onClose={() => setProductPreview(null)}
+          onClick={(event) => { if (event.target === event.currentTarget) event.currentTarget.close(); }}>
+          <header>
+            <strong id="product-preview-title">{productPreview.name}</strong>
+            <button className="btn" type="button" onClick={() => productPreviewDialog.current?.close()}>关闭</button>
+          </header>
+          <img src={productPreview.src} alt={productPreview.name} referrerPolicy="no-referrer" />
+        </dialog>
+      )}
       {meta?.is_shadow && (
         <div className="shadow-banner">
           测试影子库 · 不参与实际库存
@@ -2857,6 +4211,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
               )}
             </div>
           )}
+          {meta && !meta.is_shadow && (
           <div className="tunnel-panel">
             {/* FEATURE: TUNNEL — 页头 Cloudflare 临时隧道开关；docs/CODE_INDEX.md#feature-tunnel */}
             <div className="tunnel-controls" aria-label="隧道开关">
@@ -2946,17 +4301,20 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
               </div>
             </div>
           </div>
+          )}
         </div>
-        <div className="workspace-heading">
-          <p className="workspace-kicker">工作空间</p>
-          <h2>
-            {NAV_SECTIONS.flatMap((section) => section.items).find(([key]) => key === tab)?.[1] || "库存"}
-          </h2>
-          <p>
-            {NAV_SECTIONS.find((section) => section.items.some(([key]) => key === tab))?.hint}
-          </p>
-        </div>
-        {stats &&
+        {tab !== "packing" && tab !== "outbound" && (
+          <div className="workspace-heading">
+            <p className="workspace-kicker">工作空间</p>
+            <h2>
+              {NAV_SECTIONS.flatMap((section) => section.items).find(([key]) => key === tab)?.[1] || "库存"}
+            </h2>
+            <p>
+              {NAV_SECTIONS.find((section) => section.items.some(([key]) => key === tab))?.hint}
+            </p>
+          </div>
+        )}
+        {tab !== "packing" && tab !== "outbound" && stats &&
         NAV_SECTIONS.find((section) =>
           section.items.some(([key]) => key === tab),
         )?.id === "flow" && (
@@ -3058,7 +4416,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
           <span className="staff-nav-mark" aria-hidden="true">S</span>
           <span>
             <strong>stockgood</strong>
-            <small>INVENTORY WORKSPACE</small>
+            <small>INVENTORY WORKSPACE{meta?.version ? ` · v${meta.version}` : ""}</small>
           </span>
         </div>
         {(() => {
@@ -3071,7 +4429,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
             sections.find((section) => section.items.some(([key]) => key === tab)) ||
             sections[0];
           const switchTab = (key: Tab) => {
-            const apply = () => setTab(key);
+            const apply = () => goToTab(key);
             const doc = document as Document & {
               startViewTransition?: (cb: () => void) => void;
             };
@@ -3121,7 +4479,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
         })()}
       </nav>
 
-      {latestLog?.undoable && (
+      {latestLog?.undoable && tab !== "packing" && (tab !== "outbound" || outboundView === "history") && (
         <div className="undo-banner">
           <span>
             最近操作：{latestLog.summary}
@@ -3699,7 +5057,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
                       <div className="request-main">
                         {req.image_url ? (
                           <img
-                            className="thumb"
+                            className="thumb zoomable" title="点击放大" onClick={() => showProductImage({ image_url: req.image_url, name: String(req.name ?? "") })}
                             src={req.image_url}
                             alt=""
                             referrerPolicy="no-referrer"
@@ -3944,7 +5302,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
                   <div className="collection-row" key={`${product.source_url}-${index}`}>
                     <label className="collection-main">
                       <input type="checkbox" checked={collectionPick.includes(index)} onChange={() => setCollectionPick((current) => current.includes(index) ? current.filter((value) => value !== index) : [...current, index])} />
-                      {product.image_url ? <img className="thumb" src={product.image_url} alt="" referrerPolicy="no-referrer" /> : <span className="thumb placeholder" />}
+                      {product.image_url ? <img className="thumb zoomable" src={product.image_url} alt="" referrerPolicy="no-referrer" title="点击放大" onClick={(event) => { event.preventDefault(); event.stopPropagation(); showProductImage({ image_url: product.image_url, name: product.name }); }} /> : <span className="thumb placeholder" />}
                       <span>
                         <strong>{product.name}</strong>
                         <span className="muted">
@@ -4117,7 +5475,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
                               <div className="collection-main">
                                 {row.image_url ? (
                                   <img
-                                    className="thumb"
+                                    className="thumb zoomable" title="点击放大" onClick={() => showProductImage({ image_url: row.image_url ?? "", name: String(row.name || row.product_id) })}
                                     src={row.image_url}
                                     alt=""
                                     referrerPolicy="no-referrer"
@@ -4247,6 +5605,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
           [后端] POST /api/orders/{id}/inbound  POST /api/shipments/{id}/confirm
           [代码索引] docs/CODE_INDEX.md#feature-inbound
           ============================================================ */}
+      {tab === "arrival" && <ArrivalDesk onDone={() => void loadChrome()} />}
       {tab === "inbound" && (
         <section className="panel">
           <p className="muted">
@@ -4519,6 +5878,13 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
                 解散当前箱
               </button>
             )}
+            <button type="button" className="btn" onClick={() => {
+              setPackingSourceBox(inventoryBoxFilter === "all" ? "" : inventoryBoxFilter);
+              setPackingQuery("");
+              setPackingItemId("");
+              setPackingPageSize(24);
+              goToTab("packing");
+            }}>去分包</button>
             <span className="muted">
               显示 {filteredInventoryGroups.length} 单
               {inventoryQ.trim() ? ` · 搜索「${inventoryQ.trim()}」` : ""}
@@ -4713,7 +6079,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
                         >
                           {group.orderRef}
                         </button>
-                        <span className="muted"> · {group.lines.length} 行</span>
+                        <span className="muted"> · {group.lines.length} 款 / {group.lines.reduce((sum, line) => sum + (line.stock_qty ?? line.qty), 0)} 件</span>
                         {shopSummary.length > 0 && (
                           <span
                             className="muted ellipsis inventory-meta"
@@ -4774,19 +6140,10 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
                     {expanded &&
                       group.lines.map((line) => (
                         <div
-                          className={`order-line-compact${!(line.barcode || "").trim() ? " missing-barcode" : ""}`}
+                          className={`order-line-compact inventory-detail-line${!(line.barcode || "").trim() ? " missing-barcode" : ""}`}
                           key={line.id}
                         >
-                          {line.image_url ? (
-                            <img
-                              src={line.image_url}
-                              className="thumb-sm"
-                              alt=""
-                              referrerPolicy="no-referrer"
-                            />
-                          ) : (
-                            <span className="thumb-sm placeholder" />
-                          )}
+                          <ProductThumb src={line.image_url} name={line.name} onPreview={() => showProductImage(line)} />
                           <span
                             className="line-name-cell"
                             title={
@@ -4802,9 +6159,11 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
                                 void onUpdateLine(line.id, { product_kind })
                               }
                             />
-                            <span className="ellipsis">{line.name}</span>
+                            <span className="inventory-detail-product">
+                              <strong>{line.name}<span className="item-quantity"> × {line.stock_qty ?? line.qty} 件</span></strong>
+                              {line.stock_qty != null && line.stock_qty !== line.qty && <small className="muted">下单 {line.qty} 件 · 在库 {line.stock_qty} 件</small>}
+                            </span>
                           </span>
-                          <span className="muted">x{line.qty}</span>
                           <BarcodeInput
                             value={line.barcode || ""}
                             onSave={(barcode) =>
@@ -4823,1073 +6182,1228 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
 
       {/* ============================================================
           FEATURE: OUTBOUND_BATCH
-          [功能] 批次出库：分箱、每箱独立运单、包装、创建/编辑/签收
-          同页按钮：
-            「导出 INV」→ FEATURE: INV_EXPORT；「导出 SF」→ FEATURE: SF_EXPORT
-            「费用明细 Excel」→ FEATURE: FEE_DETAIL
-          [前端 API] createOutboundBatch / updateOutboundBatch / confirmOutboundBatch
-          [后端] /api/outbound-batches*
-          [数据库] outbound_batches, shipments, shipment_items
+          [分包工作台] /packing：逐件装箱、按订单查看数量、草稿和 Excel
+          [出库] /outbound：核对、创建、编辑、签收和历史批次
           [代码索引] docs/CODE_INDEX.md#feature-outbound_batch
           ============================================================ */}
-      {tab === "outbound" && (
-        <section className="panel">
-          <p className="muted">勾选任一行会自动选择该订单全部在库行。一个批次可有多个箱子，每箱可混装多个订单。出库必须登记条形码；特殊情况可勾选并备注。</p>
-          {missingBarcodeLines.length > 0 && (
-            <div className="warn-banner">
-              在库中有 {missingBarcodeLines.length} 件未登记条形码；装箱出库前请补齐，或使用下方特殊情况放行。
-            </div>
-          )}
-          <h2>1. 选择完整订单</h2>
-          <p className="muted">
-            已合箱的订单按库存箱分组；勾选箱头可选中该箱全部在库行；点「展开」可再按单勾选。
-          </p>
-          <div className="item-pick">
-            {stockLines.length === 0 ? (
-              <div className="empty">没有可出库的在库货品</div>
-            ) : outboundPickSections.boxed.length === 0 &&
-              outboundPickSections.unboxed.length === 0 ? (
-              <div className="empty">
-                {showAssignedOutboundPick
-                  ? "没有可出库的在库货品"
-                  : "已全部分配到下方箱子；勾选「显示已分配」可再查看"}
+      {tab === "packing" && (
+        <section className="parcel-workspace" aria-label="分包工作台">
+          <div className="parcel-overview panel">
+            <div className="parcel-overview-head">
+              <div>
+                <h2>分包工作台</h2>
+                <p className="muted">选择库存来源，扫码或点选商品，按实际装入的件数记账。</p>
               </div>
-            ) : (
-              <>
-                {outboundPickSections.boxed.map(({ box, orderGroups }) => {
-                  const boxSelectableIds = selectableLineIdsForStockBox(box);
-                  const boxChecked =
-                    boxSelectableIds.length > 0 &&
-                    boxSelectableIds.every((id) =>
-                      selectedStockIds.includes(id),
-                    );
-                  const boxAllAssigned = boxSelectableIds.length === 0;
-                  const boxExpanded = expandedOutboundStockBoxIds.includes(
-                    box.id,
-                  );
+              <div className="parcel-tools">
+                <input ref={parcelImportRef} type="file" hidden accept=".json,application/json" onChange={(e) => {
+                  const file = e.currentTarget.files?.[0];
+                  e.currentTarget.value = "";
+                  if (file) void importParcelPlan(file);
+                }} />
+                <button className="btn" type="button" onClick={() => parcelImportRef.current?.click()}>导入方案</button>
+                <button className="btn" type="button" disabled={!draftUnits} onClick={() => exportParcelPlan()}>导出方案</button>
+                <button className="btn" type="button" disabled={loading || !draftBoxes.some((box) => box.item_ids.length)}
+                  onClick={openParcelRepack}>按金额重新拆分</button>
+                {canUndoRepack && !savedRepackBackup?.moveSourceUid && (
+                  <button className="btn" type="button" onClick={undoParcelRepack}>撤销重新拆分</button>
+                )}
+                <button className="btn" type="button" disabled={!draftUnits} onClick={() => void onExportDraftPacking()}>装箱明细 Excel</button>
+                <button className="btn" type="button" disabled={!draftUnits} onClick={() => openGroceryExport()}>导出杂货模板</button>
+                <button className="btn btn-primary" type="button" disabled={!draftUnits} onClick={goToOutboundReview}>去出库核对</button>
+              </div>
+            </div>
+            <ForwarderImport onApplied={(summary) => {
+              // 服务器上的草稿已移出发出的小包；重新载入页面，拿服务器版本
+              window.alert(summary);
+              window.location.reload();
+            }} />
+            <dl className="parcel-metrics">
+              <div><dt>{isParcelSource ? "原包可移" : "当前来源待装"}</dt><dd>{sourceRemaining}<small> 件</small></dd></div>
+              <div><dt>草稿已装</dt><dd>{draftUnits}<small> 件</small></dd></div>
+              <div><dt>已完成小包</dt><dd>{packedBoxes}<small> / {draftBoxes.length}</small></dd></div>
+            </dl>
+            <div className="parcel-strip-head">
+              <span className="muted">小包列表 · 草稿自动保存到数据库</span>
+              <button className="btn btn-primary" type="button" onClick={openNewParcel}>＋ 新建小包</button>
+            </div>
+            {draftBoxes.length > 0 && (
+              <div className="parcel-strip" aria-label="小包列表">
+                {orderedDraftBoxes.map(({ box }) => (
+                  <button key={box.uid} type="button" className="parcel-chip" aria-pressed={box.uid === packingBox?.uid}
+                    onClick={() => { setPackingBoxUid(box.uid); setError(""); }}>
+                    <strong>小包 {box.box_no}</strong>
+                    <span>{box.packed ? "已完成" : "装箱中"}</span>
+                    <small>{draftItems(box).reduce((sum, item) => sum + item.qty, 0)} 件 · {draftParcelAmount(box)}
+                      <span> · {box.gross_weight.trim() ? box.gross_weight + " kg" : "未称毛重"}</span>
+                    </small>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <dialog ref={repackDialog} className="repack-dialog" aria-labelledby="repack-title" onClose={resetRepackDialog}>
+            <form onSubmit={(event) => { event.preventDefault(); void runRepack(false); }}>
+              <div className="parcel-card-heading">
+                <h2 id="repack-title">按金额重新拆分</h2>
+                <button type="button" className="btn" onClick={() => repackDialog.current?.close()}>关闭</button>
+              </div>
+              <p className="muted">按原包分别拆分, 同款可按件拆开。上限只计商品金额。</p>
+              <div className="form-grid repack-inputs">
+                <label>拆分范围
+                  <select value={repackScope} disabled={repackBusy}
+                    onChange={(e) => {
+                      const scope = e.target.value;
+                      setRepackScope(scope === "source" || scope === "current" ? scope : "all");
+                      resetRepackPreview();
+                    }}>
+                    <option value="all">全部草稿小包</option>
+                    {sourceParcel && <option value="source">来源小包 {sourceParcel.box_no}</option>}
+                    {packingBox?.uid !== sourceParcel?.uid && (
+                      <option value="current" disabled={!packingBox?.item_ids.length}>当前小包{packingBox ? " " + packingBox.box_no : ""}</option>
+                    )}
+                  </select>
+                </label>
+                <label>每包金额上限 (日元)
+                  <input type="number" min={1} step={1} required value={repackLimit} disabled={repackBusy}
+                    onChange={(e) => { setRepackLimit(e.target.value); resetRepackPreview(); }} />
+                </label>
+              </div>
+              <label className="repack-check">
+                <input type="checkbox" checked={repackExcludePlush} disabled={repackBusy}
+                  onChange={(e) => { setRepackExcludePlush(e.target.checked); resetRepackPreview(); }} />
+                毛绒另放 (应用后退回待装)
+              </label>
+              {repackError && <div className="error" role="alert">{repackError}</div>}
+              {repackPreview && (
+                repackPreview.groups.length ? (
+                  <>
+                    <p className="repack-total" role="status">
+                      {repackPreview.groups.length} 个原包需调整 · 草稿 {repackPreview.beforeCount} 包 → {repackPreview.afterCount} 包
+                      {repackPreview.returnedPieces > 0 && " · 毛绒 " + repackPreview.returnedPieces + " 件另放"}
+                    </p>
+                    <p className="muted">应用后, 调整的包恢复为装箱中。请按清单重新装包并填写重量、尺寸、运单和运费。小包未再次编辑前可撤销本次拆分。</p>
+                    <div className="repack-results" aria-label="逐包拆分预览" tabIndex={0}>
+                      {repackPreview.groups.map((group) => (
+                        <details key={group.sourceUid} className="repack-group">
+                          <summary>
+                            <strong>原小包 {group.sourceNo} → {group.parcels.length} 包</strong>
+                            <span>{group.originalPieces} 件 · {group.originalGoodsCents == null ? "原金额待核对" : repackYen(group.originalGoodsCents)}</span>
+                          </summary>
+                          {group.parcels.map((parcel) => (
+                            <div className="repack-result" key={parcel.boxNo}>
+                              <div className="repack-result-heading">
+                                <strong>小包 {parcel.boxNo}{parcel.boxNo === group.sourceNo ? " · 保留原编号" : " · 新增"}</strong>
+                                <span>{parcel.pieces} 件 · {repackYen(parcel.goodsCents)}</span>
+                              </div>
+                              <ul>
+                                {parcel.items.map((item) => (
+                                  <li key={item.id}>
+                                    <span>{item.name}<small>{item.orderRef ? item.orderRef + " · " : ""}明细 #{item.id}</small></span>
+                                    <span>{item.qty} 件 · {repackYen(item.unitCents * item.qty)}</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          ))}
+                          {group.returned.length > 0 && (
+                            <div className="repack-result">
+                              <strong>取出另放, 退回待装</strong>
+                              <ul>
+                                {group.returned.map((item) => (
+                                  <li key={item.id}>
+                                    <span>{item.name}<small>{item.orderRef ? item.orderRef + " · " : ""}明细 #{item.id}</small></span>
+                                    <span>{item.qty} 件</span>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                        </details>
+                      ))}
+                    </div>
+                  </>
+                ) : <p className="repack-total" role="status">所选小包均符合当前规则, 无需调整。</p>
+              )}
+              <div className="parcel-tools repack-buttons">
+                {repackBusy && <span className="muted" role="status">正在核对草稿和在库商品…</span>}
+                <button type="submit" className={repackPreview?.groups.length ? "btn" : "btn btn-primary"}
+                  disabled={repackBusy}>生成预览</button>
+                {!!repackPreview?.groups.length && <button type="button" className="btn btn-primary" disabled={repackBusy}
+                  onClick={() => void runRepack(true)}>应用到草稿</button>}
+              </div>
+            </form>
+          </dialog>
+
+          <div className="parcel-work-grid">
+            <section className="parcel-card panel" aria-label={isParcelSource ? "原包商品" : "待装商品"}>
+              <div className="parcel-card-heading">
+                <h3>{isParcelSource ? "原包商品" : "待装商品"}</h3>
+                <span className="muted">{openStockLines.length} 条{isParcelSource ? "可移" : "待装"}明细</span>
+                {packingBox && <a className="parcel-mobile-jump" href="#parcel-current">看当前小包</a>}
+              </div>
+              <form className="parcel-scanner" onSubmit={submitPacking}>
+                <label className="parcel-source">库存来源
+                  <select value={packingSourceBox} onChange={(e) => choosePackingSource(e.target.value)}>
+                    <option value="">全部在库</option>
+                    <option value="unboxed">未合箱</option>
+                    {inventoryBoxSelectOptions.map(({ box, kind }) => (
+                      <option key={box.id} value={box.id}>
+                        {kind === "child" ? "　子箱" : "库存箱"} #{box.box_no}{box.note ? " · " + box.note : ""}
+                      </option>
+                    ))}
+                    <optgroup label="已装货小包">
+                      {isParcelSource && !sourceParcel && (
+                        <option value={packingSourceBox} disabled>来源小包已空或当前不可用</option>
+                      )}
+                      {!parcelSourceOptions.length && !isParcelSource && (
+                        <option disabled>本浏览器没有可选的小包</option>
+                      )}
+                      {parcelSourceOptions.map((box) => (
+                        <option key={box.uid} value={PACKING_PARCEL_SOURCE + box.uid}>
+                          小包 {box.box_no} · {box.packed ? "已完成" : "装箱中"} · {draftItems(box).reduce((sum, item) => sum + item.qty, 0)} 件
+                        </option>
+                      ))}
+                    </optgroup>
+                  </select>
+                </label>
+                <label className="parcel-search">扫码或搜索
+                  <input ref={packingSearchRef} type="search" autoComplete="off" value={packingQuery}
+                    placeholder="条码 / 品名 / 订单号" onChange={(e) => {
+                      setPackingQuery(e.target.value);
+                      setPackingItemId("");
+                      setPackingPageSize(24);
+                    }} />
+                </label>
+                <div className="parcel-scan-actions">
+                  <label>{isParcelSource ? "移入件数" : "装入件数"}
+                    <input type="number" inputMode="numeric" min={1} step={1}
+                      max={packingLine ? availableFromPackingSource(packingLine) : undefined}
+                      placeholder={packingLine ? "全部 " + availableFromPackingSource(packingLine) : "全部"}
+                      value={packingQty} onChange={(e) => setPackingQty(e.target.value)} />
+                  </label>
+                  <button className="btn btn-primary" type="submit" disabled={!packingLine || !canPack}>{packingAction}</button>
+                </div>
+                {(() => {
+                  const estimate = packingEstimate();
+                  if (!estimate) return null;
                   return (
-                    <div className="order-sub outbound-stock-box" key={`box-${box.id}`}>
-                      <div className="order-sub-head">
-                        <div className="order-sub-check">
-                          <label className="order-check">
-                            <input
-                              type="checkbox"
-                              disabled={boxAllAssigned}
-                              checked={boxChecked || boxAllAssigned}
-                              onChange={() => toggleStockBox(box)}
-                            />
-                          </label>
+                    <p className={"parcel-pack-estimate" + (estimate.over ? " is-over" : "")} role="status" aria-live="polite">
+                      {estimate.text}
+                      {estimate.over && <strong>　超过 {estimate.limitText} 上限</strong>}
+                      {estimate.recommend != null && (
+                        <span className="parcel-pack-recommend">
+                          {estimate.recommend > 0
+                            ? <>推荐装入 {estimate.recommend} 件（装后 {estimate.recommendAfter}）
+                                <button type="button" className="btn btn-sm" onClick={() => setPackingQty(String(estimate.recommend))}>用这个数</button></>
+                            : <>这个小包已装不下一件，空小包最多可装 {estimate.freshRecommend} 件，建议换一个小包或新建小包</>}
+                        </span>
+                      )}
+                    </p>
+                  );
+                })()}
+              </form>
+              {sourceParcel && (
+                <p className="parcel-source-summary muted">
+                  小包 {sourceParcel.box_no} · 商品金额 {draftParcelAmount(sourceParcel)} → {transferTarget ? "小包 " + transferTarget.box_no : "新小包"}。
+                  移动后请重填两包的重量、尺寸、运单和运费。
+                </p>
+              )}
+              <div className="parcel-pick-summary" role="status" aria-live="polite">
+                {packingLine ? "已选：" + packingLine.name + (isParcelSource ? " · 可移 " : " · 待装 ") + availableFromPackingSource(packingLine) + " 件"
+                  : exactBarcode.length > 1 ? "同一条码对应多条订单明细，请选中实际装入的一条"
+                  : isParcelSource && !sourceParcel ? "这个来源没有可移商品, 请选择另一个来源。"
+                  : packingTerm ? "找到 " + packingMatches.length + " 条明细" : isParcelSource
+                    ? "扫码后按回车可连续移入" : "扫码后按回车可连续装箱"}
+              </div>
+              <div className="parcel-list-toggle" aria-label="待装清单查看方式">
+                <button type="button" className="btn" aria-pressed={packingListView === "products"}
+                  onClick={() => { setPackingListView("products"); setPackingPageSize(24); }}>按商品</button>
+                <button type="button" className="btn" aria-pressed={packingListView === "orders"}
+                  onClick={() => { setPackingListView("orders"); setPackingPageSize(24); }}>按订单</button>
+              </div>
+              <div className="parcel-pick-list">
+                {packingListView === "products" ? (
+                  <>
+                    {visibleMatches.length === 0 && (
+                      <div className="empty">{isParcelSource ? "没有可移的商品" : packingTerm ? "没有可装的匹配商品" : "当前来源没有待装商品"}</div>
+                    )}
+                    {visibleMatches.map((line) => renderPackingPickRow(line))}
+                  </>
+                ) : (
+                  <>
+                    {!packingOrderGroups.length && <div className="empty">{isParcelSource ? "没有可移的订单" : "当前筛选没有在库订单"}</div>}
+                    {packingOrderGroups.slice(0, packingPageSize).map(([orderId, group]) => {
+                      const source = stockBoxByOrderId.get(orderId);
+                      const units = group.lines.reduce((sum, line) => sum + (line.stock_qty ?? line.qty), 0);
+                      const pending = group.lines.reduce((sum, line) => sum + Math.max(0, availableFromPackingSource(line)), 0);
+                      return (
+                        <details key={orderId} className="packing-order">
+                          <summary>
+                            <strong>{group.orderRef}</strong>
+                            <span>{sourceParcel ? "小包 " + sourceParcel.box_no : source ? "库存箱 #" + source.box_no : "未合箱"}</span>
+                            <span>{group.lines.length} 款 · {isParcelSource ? "可移 " + pending + " 件" : "在库 " + units + " 件 · 待装 " + pending + " 件"}</span>
+                          </summary>
+                          <div className="packing-order-lines">
+                            {sourceParcel && (
+                              <button type="button" className="btn" disabled={!pending || !canPack}
+                                onClick={() => moveFromParcelSource(group.lines.map((line) => ({
+                                  item_id: line.id, qty: availableFromPackingSource(line),
+                                })).filter((item) => item.qty > 0))}>{packingAction} · 本单 {pending} 件</button>
+                            )}
+                            {group.lines.map((line) => renderPackingPickRow(line, true))}
+                          </div>
+                        </details>
+                      );
+                    })}
+                  </>
+                )}
+                {(packingListView === "orders" ? packingOrderGroups.length : scanMatches.length) > packingPageSize && (
+                  <button className="btn parcel-more" type="button" onClick={() => setPackingPageSize(packingPageSize + 24)}>
+                    显示更多
+                  </button>
+                )}
+              </div>
+            </section>
+
+            <section className="parcel-card panel" id="parcel-current" aria-label="当前小包">
+              <div className="parcel-card-heading">
+                <h3>{packingBox ? "小包 " + packingBox.box_no : "当前小包"}
+                  {packingBox && <span className="parcel-heading-amount">{draftParcelAmount(packingBox)}</span>}
+                </h3>
+                {packingBox && <span className={"parcel-status" + (packingBox.packed ? " is-packed" : "")}>
+                  {packingBox.packed ? "已完成" : "装箱中"}
+                </span>}
+              </div>
+              <div className="parcel-feedback" role="status" aria-live="polite">
+                <span>{packFeedback || (packingBox?.item_ids.length ? "本包明细可直接核对。" : "装入商品后，这里会显示本包明细。")}</span>
+                {lastPack && <button type="button" className="btn" onClick={undoPackedQuantity}>撤销上次装入</button>}
+                {canUndoRepack && savedRepackBackup?.moveSourceUid && (
+                  <button type="button" className="btn" onClick={undoParcelRepack}>撤销上次移入</button>
+                )}
+              </div>
+              {packingBox && (
+                <>
+                  <div className="parcel-current-summary">
+                    <strong>{draftItems(packingBox).reduce((sum, item) => sum + item.qty, 0)} 件</strong>
+                    <span className="muted">{packingBox.item_ids.length} 条明细
+                      {" · 商品金额 " + draftParcelAmount(packingBox)}
+                    </span>
+                    <label>毛重 (kg)
+                      <input aria-label="当前小包毛重 (kg)" type="number" min={0} step="0.001"
+                        value={packingBox.gross_weight} placeholder="未称重"
+                        onChange={(e) => updateDraftBox(activeParcelIndex, { gross_weight: e.target.value })} />
+                    </label>
+                  </div>
+                  <div className="parcel-content-list">
+                    {!packingBox.item_ids.length && <div className="empty">这个小包还没有商品</div>}
+                    {packingBox.item_ids.map((id) => {
+                      const line = stockById.get(id);
+                      const qty = draftLineQty(packingBox, id);
+                      return (
+                        <div className="parcel-content-row" key={id}>
+                          <ProductThumb src={line?.image_url} name={line?.name ?? "商品"} onPreview={line ? () => showProductImage(line) : undefined} />
+                          <div className="parcel-product">
+                            <strong>{line?.name || "明细 #" + id}</strong>
+                            <small>{line ? (line.order_ref || "订单 #" + line.order_id) + " · 待装 " + Math.max(0, remaining(line)) + " 件" : "已不在库，请核对"}</small>
+                            {line && !line.barcode?.trim() && (
+                              <BarcodeInput value={line.barcode || ""} onSave={(barcode) => void onUpdateLine(line.id, { barcode })} />
+                            )}
+                          </div>
+                          {line && !packingBox.packed ? (
+                            <div className="parcel-qty-edit parcel-content-qty">
+                              <QtyInput label={line.name + " 本包数量"} value={qty} onSave={(value) => updateDraftQuantity(activeParcelIndex, line, value)} />
+                              <span>件</span>
+                            </div>
+                          ) : <strong className="parcel-content-qty">{qty} 件</strong>}
+                          {!packingBox.packed && (
+                            <button className="btn parcel-content-remove" type="button" aria-label={"移出 " + (line?.name || "明细 #" + id)}
+                              onClick={() => removeDraftLine(activeParcelIndex, id)}>移出</button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <details className="parcel-details">
+                    <summary>尺寸、运单和备注</summary>
+                    {renderParcelFields(packingBox, activeParcelIndex, false)}
+                  </details>
+                  <div className="parcel-actions">
+                    <button type="button" className="btn" onClick={() => {
+                      const box = packingBox;
+                      const destination = Object.keys(box.origins ?? {}).length
+                        ? "有来源的商品退回原小包，其余退回待装"
+                        : "商品退回待装";
+                      if (box.item_ids.length && !confirm("移除小包 " + box.box_no + "？" + destination + "。")) return;
+                      returnParcelItems(box, draftItems(box), true, "移除小包");
+                    }}>移除小包</button>
+                    <button type="button" className={packingBox.packed ? "btn" : "btn btn-primary"}
+                      disabled={!packingBox.item_ids.length}
+                      onClick={() => {
+                        if (!packingBox.packed && draftItems(packingBox).some(({ item_id, qty }) => {
+                          const line = stockById.get(item_id);
+                          return !line || !Number.isSafeInteger(qty) || qty < 1 || remaining(line) < 0;
+                        })) {
+                          setError("本包有库存已变化的商品，请核对数量后再完成");
+                          return;
+                        }
+                        updateDraftBox(activeParcelIndex, { packed: !packingBox.packed });
+                        setLastPack(null);
+                        setPackFeedback("小包 " + packingBox.box_no + (packingBox.packed ? " 已重新打开" : " 已完成"));
+                        setError("");
+                      }}>
+                      {packingBox.packed ? "重新打开小包" : "完成小包"}
+                    </button>
+                  </div>
+                </>
+              )}
+            </section>
+          </div>
+
+          {!isParcelSource && <details className="panel parcel-bulk">
+            <summary>按库存箱或订单批量装入</summary>
+            <p className="muted">
+              已合箱的订单按库存箱分组；勾选箱头可选中该箱全部在库行；点「展开」可再按单勾选。
+            </p>
+            <div className="item-pick">
+              {stockLines.length === 0 ? (
+                <div className="empty">没有可出库的在库货品</div>
+              ) : outboundPickSections.boxed.length === 0 &&
+                outboundPickSections.unboxed.length === 0 ? (
+                <div className="empty">
+                  {showAssignedOutboundPick
+                    ? "没有可出库的在库货品"
+                    : "已全部分配到下方箱子；勾选「显示已分配」可再查看"}
+                </div>
+              ) : (
+                <>
+                  {outboundPickSections.boxed.map(({ box, orderGroups }) => {
+                    const boxSelectableIds = selectableLineIdsForStockBox(box);
+                    const boxChecked =
+                      boxSelectableIds.length > 0 &&
+                      boxSelectableIds.every((id) =>
+                        selectedStockIds.includes(id),
+                      );
+                    const boxAllAssigned = boxSelectableIds.length === 0;
+                    const boxExpanded = expandedOutboundStockBoxIds.includes(
+                      box.id,
+                    );
+                    return (
+                      <div className="order-sub outbound-stock-box" key={`box-${box.id}`}>
+                        <div className="order-sub-head">
+                          <div className="order-sub-check">
+                            <label className="order-check">
+                              <input
+                                type="checkbox"
+                                disabled={boxAllAssigned}
+                                checked={boxChecked || boxAllAssigned}
+                                onChange={() => toggleStockBox(box)}
+                              />
+                            </label>
+                            <button
+                              type="button"
+                              className="order-ref-btn"
+                              onClick={() =>
+                                toggleOutboundStockBoxExpanded(box.id)
+                              }
+                            >
+                              库存箱 #{box.box_no}
+                              {box.parent_box_no != null
+                                ? ` · 子箱（主箱 #${box.parent_box_no}）`
+                                : (box.child_boxes?.length ?? 0) > 0
+                                  ? " · 主箱"
+                                  : ""}
+                            </button>
+                            <span className="muted">
+                              {" "}
+                              · {orderGroups.length} 单 · {boxSelectableIds.length}{" "}
+                              行可分
+                            </span>
+                            {box.note ? (
+                              <span className="badge in_stock">{box.note}</span>
+                            ) : null}
+                          </div>
                           <button
                             type="button"
-                            className="order-ref-btn"
+                            className="btn"
                             onClick={() =>
                               toggleOutboundStockBoxExpanded(box.id)
                             }
                           >
-                            库存箱 #{box.box_no}
-                            {box.parent_box_no != null
-                              ? ` · 子箱（主箱 #${box.parent_box_no}）`
-                              : (box.child_boxes?.length ?? 0) > 0
-                                ? " · 主箱"
-                                : ""}
+                            {boxExpanded ? "收起" : "展开"}
                           </button>
-                          <span className="muted">
-                            {" "}
-                            · {orderGroups.length} 单 · {boxSelectableIds.length}{" "}
-                            行可分
-                          </span>
-                          {box.note ? (
-                            <span className="badge in_stock">{box.note}</span>
-                          ) : null}
                         </div>
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() =>
-                            toggleOutboundStockBoxExpanded(box.id)
-                          }
-                        >
-                          {boxExpanded ? "收起" : "展开"}
-                        </button>
-                      </div>
-                      {boxExpanded &&
-                        orderGroups.map(([orderId, group]) => {
-                        const selectableIds = selectableLineIdsForOrder(orderId);
-                        const orderChecked =
-                          selectableIds.length > 0 &&
-                          selectableIds.every((id) =>
-                            selectedStockIds.includes(id),
-                          );
-                        const allAssigned = selectableIds.length === 0;
-                        const expanded =
-                          expandedOutboundOrderIds.includes(orderId);
-                        const missingCount = group.lines.filter(
-                          (line) => !(line.barcode || "").trim(),
-                        ).length;
-                        return (
-                          <div className="order-sub outbound-box-order" key={orderId}>
-                            <div className="order-sub-head">
-                              <div className="order-sub-check">
-                                <label className="order-check">
-                                  <input
-                                    type="checkbox"
-                                    disabled={allAssigned}
-                                    checked={orderChecked || allAssigned}
-                                    onChange={() =>
-                                      toggleStockOrder(group.lines[0])
+                        {boxExpanded &&
+                          orderGroups.map(([orderId, group]) => {
+                          const selectableIds = selectableLineIdsForOrder(orderId);
+                          const orderChecked =
+                            selectableIds.length > 0 &&
+                            selectableIds.every((id) =>
+                              selectedStockIds.includes(id),
+                            );
+                          const allAssigned = selectableIds.length === 0;
+                          const expanded =
+                            expandedOutboundOrderIds.includes(orderId);
+                          const missingCount = group.lines.filter(
+                            (line) => !(line.barcode || "").trim(),
+                          ).length;
+                          return (
+                            <div className="order-sub outbound-box-order" key={orderId}>
+                              <div className="order-sub-head">
+                                <div className="order-sub-check">
+                                  <label className="order-check">
+                                    <input
+                                      type="checkbox"
+                                      disabled={allAssigned}
+                                      checked={orderChecked || allAssigned}
+                                      onChange={() =>
+                                        toggleStockOrder(group.lines[0])
+                                      }
+                                    />
+                                  </label>
+                                  <button
+                                    type="button"
+                                    className="order-ref-btn mono"
+                                    onClick={() =>
+                                      toggleOutboundOrderExpanded(orderId)
                                     }
-                                  />
-                                </label>
+                                  >
+                                    {group.orderRef}
+                                  </button>
+                                  <span className="muted">
+                                    {" "}
+                                    · {group.lines.length} 行
+                                  </span>
+                                  {missingCount > 0 && (
+                                    <span className="badge warn-badge">
+                                      {missingCount} 件无条码
+                                    </span>
+                                  )}
+                                </div>
                                 <button
                                   type="button"
-                                  className="order-ref-btn mono"
+                                  className="btn"
                                   onClick={() =>
                                     toggleOutboundOrderExpanded(orderId)
                                   }
                                 >
-                                  {group.orderRef}
+                                  {expanded ? "收起" : "明细"}
                                 </button>
-                                <span className="muted">
-                                  {" "}
-                                  · {group.lines.length} 行
-                                </span>
-                                {missingCount > 0 && (
-                                  <span className="badge warn-badge">
-                                    {missingCount} 件无条码
-                                  </span>
-                                )}
                               </div>
-                              <button
-                                type="button"
-                                className="btn"
-                                onClick={() =>
-                                  toggleOutboundOrderExpanded(orderId)
-                                }
-                              >
-                                {expanded ? "收起" : "明细"}
-                              </button>
-                            </div>
-                            {expanded &&
-                              group.lines.map((line) => (
-                                <label
-                                  key={line.id}
-                                  className={
-                                    assignedIds.has(line.id) &&
-                                    !showAssignedOutboundPick
-                                      ? "source-disabled"
-                                      : ""
-                                  }
-                                >
-                                  <input
-                                    type="checkbox"
-                                    disabled={
+                              {expanded &&
+                                group.lines.map((line) => (
+                                  <label
+                                    key={line.id}
+                                    className={
                                       assignedIds.has(line.id) &&
                                       !showAssignedOutboundPick
+                                        ? "source-disabled"
+                                        : ""
                                     }
-                                    checked={
-                                      selectedStockIds.includes(line.id) ||
-                                      (assignedIds.has(line.id) &&
-                                        !showAssignedOutboundPick)
-                                    }
-                                    onChange={() => toggleStockOrder(line)}
-                                  />
-                                  {line.image_url ? (
-                                    <img
-                                      className="thumb"
-                                      src={line.image_url}
-                                      alt=""
-                                      referrerPolicy="no-referrer"
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      disabled={assignedIds.has(line.id)}
+                                      checked={selectedStockIds.includes(line.id) && !assignedIds.has(line.id)}
+                                      onChange={() => toggleStockLine(line.id)}
                                     />
-                                  ) : (
-                                    <span className="thumb placeholder" />
-                                  )}
-                                  <span>
-                                    {line.name}
-                                    <span className="muted">
-                                      {" "}
-                                      · x{line.qty}
-                                      {assignedIds.has(line.id)
-                                        ? " · 已分箱"
-                                        : ""}
-                                      {!(line.barcode || "").trim()
-                                        ? " · 无条码"
-                                        : ""}
+                                    {line.image_url ? (
+                                      <img
+                                        className="thumb"
+                                        src={line.image_url}
+                                        alt=""
+                                        referrerPolicy="no-referrer"
+                                      />
+                                    ) : (
+                                      <span className="thumb placeholder" />
+                                    )}
+                                    <span>
+                                      {line.name}
+                                      <span className="muted">
+                                        {" "}
+                                        · 待装 {Math.max(0, remaining(line))} / 在库 {line.stock_qty ?? line.qty} 件
+                                        {assignedIds.has(line.id)
+                                          ? " · 已分箱"
+                                          : ""}
+                                        {!(line.barcode || "").trim()
+                                          ? " · 无条码"
+                                          : ""}
+                                      </span>
                                     </span>
-                                  </span>
-                                </label>
-                              ))}
+                                  </label>
+                                ))}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })}
+                  {outboundPickSections.unboxed.map(([orderId, group]) => {
+                    const selectableIds = selectableLineIdsForOrder(orderId);
+                    const orderChecked =
+                      selectableIds.length > 0 &&
+                      selectableIds.every((id) => selectedStockIds.includes(id));
+                    const allAssigned = selectableIds.length === 0;
+                    const expanded = expandedOutboundOrderIds.includes(orderId);
+                    const missingCount = group.lines.filter(
+                      (line) => !(line.barcode || "").trim(),
+                    ).length;
+                    return (
+                      <div className="order-sub" key={orderId}>
+                        <div className="order-sub-head">
+                          <div className="order-sub-check">
+                            <label className="order-check">
+                              <input
+                                type="checkbox"
+                                disabled={allAssigned}
+                                checked={orderChecked || allAssigned}
+                                onChange={() => toggleStockOrder(group.lines[0])}
+                              />
+                            </label>
+                            <button
+                              type="button"
+                              className="order-ref-btn mono"
+                              onClick={() => toggleOutboundOrderExpanded(orderId)}
+                            >
+                              {group.orderRef}
+                            </button>
+                            <span className="muted"> · {group.lines.length} 行</span>
+                            {missingCount > 0 && (
+                              <span className="badge warn-badge">
+                                {missingCount} 件无条码
+                              </span>
+                            )}
                           </div>
-                        );
-                      })}
-                    </div>
-                  );
-                })}
-                {outboundPickSections.unboxed.map(([orderId, group]) => {
-                  const selectableIds = selectableLineIdsForOrder(orderId);
-                  const orderChecked =
-                    selectableIds.length > 0 &&
-                    selectableIds.every((id) => selectedStockIds.includes(id));
-                  const allAssigned = selectableIds.length === 0;
-                  const expanded = expandedOutboundOrderIds.includes(orderId);
-                  const missingCount = group.lines.filter(
-                    (line) => !(line.barcode || "").trim(),
-                  ).length;
-                  return (
-                    <div className="order-sub" key={orderId}>
-                      <div className="order-sub-head">
-                        <div className="order-sub-check">
-                          <label className="order-check">
-                            <input
-                              type="checkbox"
-                              disabled={allAssigned}
-                              checked={orderChecked || allAssigned}
-                              onChange={() => toggleStockOrder(group.lines[0])}
-                            />
-                          </label>
                           <button
                             type="button"
-                            className="order-ref-btn mono"
+                            className="btn"
                             onClick={() => toggleOutboundOrderExpanded(orderId)}
                           >
-                            {group.orderRef}
+                            {expanded ? "收起" : "明细"}
                           </button>
-                          <span className="muted"> · {group.lines.length} 行</span>
-                          {missingCount > 0 && (
-                            <span className="badge warn-badge">
-                              {missingCount} 件无条码
-                            </span>
-                          )}
                         </div>
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() => toggleOutboundOrderExpanded(orderId)}
-                        >
-                          {expanded ? "收起" : "明细"}
-                        </button>
-                      </div>
-                      {expanded &&
-                        group.lines.map((line) => (
-                          <label
-                            key={line.id}
-                            className={
-                              assignedIds.has(line.id) &&
-                              !showAssignedOutboundPick
-                                ? "source-disabled"
-                                : ""
-                            }
-                          >
-                            <input
-                              type="checkbox"
-                              disabled={
+                        {expanded &&
+                          group.lines.map((line) => (
+                            <label
+                              key={line.id}
+                              className={
                                 assignedIds.has(line.id) &&
                                 !showAssignedOutboundPick
+                                  ? "source-disabled"
+                                  : ""
                               }
-                              checked={
-                                selectedStockIds.includes(line.id) ||
-                                (assignedIds.has(line.id) &&
-                                  !showAssignedOutboundPick)
-                              }
-                              onChange={() => toggleStockOrder(line)}
-                            />
-                            {line.image_url ? (
-                              <img
-                                className="thumb"
-                                src={line.image_url}
-                                alt=""
-                                referrerPolicy="no-referrer"
+                            >
+                              <input
+                                type="checkbox"
+                                disabled={assignedIds.has(line.id)}
+                                checked={selectedStockIds.includes(line.id) && !assignedIds.has(line.id)}
+                                onChange={() => toggleStockLine(line.id)}
                               />
-                            ) : (
-                              <span className="thumb placeholder" />
-                            )}
-                            <span>
-                              {line.name}
-                              <span className="muted">
-                                {" "}
-                                · x{line.qty}
-                                {assignedIds.has(line.id) ? " · 已分箱" : ""}
-                                {!(line.barcode || "").trim() ? " · 无条码" : ""}
-                              </span>
-                            </span>
-                          </label>
-                        ))}
-                    </div>
-                  );
-                })}
-              </>
-            )}
-          </div>
-          <div className="toolbar">
-            <button type="button" className="btn btn-primary" onClick={addDraftBox}>
-              把已选行分配到新箱（{selectedStockIds.length}）
-            </button>
-            <button type="button" className="btn" onClick={applyStockBoxSuggestions}>
-              按合箱建议分箱
-            </button>
-            <label className="inline-check">
-              <input
-                type="checkbox"
-                checked={showAssignedOutboundPick}
-                onChange={(e) => setShowAssignedOutboundPick(e.target.checked)}
-              />
-              显示已分配
-            </label>
-          </div>
-
-          <h2>2. 编辑箱子</h2>
-          <p className="muted">
-            草稿分箱会保存在本机，刷新页面不会丢；创建出库批次成功后自动清空。
-          </p>
-          {draftBoxes.length === 0 ? (
-            <div className="empty">尚未创建箱子</div>
-          ) : (
-            draftBoxes.map((box, index) => {
-              const lines = stockLines.filter((line) =>
-                box.item_ids.includes(line.id),
-              );
-              const orderGroups = groupLines(lines);
-              const missingCount = lines.filter(
-                (line) => !(line.barcode || "").trim(),
-              ).length;
-              const boxExpanded = expandedDraftBoxUids.includes(box.uid);
-              return (
-                <article className="box-card" key={box.uid}>
-                  <div className="order-sub-head draft-box-head">
-                    <button
-                      type="button"
-                      className="order-ref-btn"
-                      onClick={() => toggleDraftBoxExpanded(box.uid)}
-                    >
-                      箱 {box.box_no}
-                    </button>
-                      <span className="muted">
-                      {" "}
-                      · {CARRIER_LABEL[box.carrier]}
-                      {box.tracking_no.trim()
-                        ? ` · ${box.tracking_no.trim()}`
-                        : " · 未填单号"}
-                      {box.freight_jpy.trim()
-                        ? ` · 运费JPY ${box.freight_jpy.trim()}`
-                        : ""}
-                      {" · "}
-                      {orderGroups.length} 单 · {lines.length} 行
-                      {box.note.trim()
-                        ? ` · ${box.note.trim().slice(0, 24)}${box.note.trim().length > 24 ? "…" : ""}`
-                        : ""}
-                    </span>
-                    {missingCount > 0 && (
-                      <span className="badge warn-badge">
-                        {missingCount} 件无条码
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => toggleDraftBoxExpanded(box.uid)}
-                    >
-                      {boxExpanded ? "收起" : "明细"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      disabled={!selectedStockIds.length}
-                      onClick={() => addSelectedToDraftBox(index)}
-                    >
-                      并入已选
-                      {selectedStockIds.length
-                        ? `（${selectedStockIds.length}）`
-                        : ""}
-                    </button>
-                  </div>
-                  {boxExpanded && (
-                    <>
-                      <div className="form-grid">
-                        <label>
-                          箱号
-                          <input
-                            type="number"
-                            min={1}
-                            value={box.box_no}
-                            onChange={(e) =>
-                              updateDraftBox(index, {
-                                box_no: Number(e.target.value) || 1,
-                              })
-                            }
-                          />
-                        </label>
-                        <CarrierSelect
-                          value={box.carrier}
-                          onChange={(value) =>
-                            updateDraftBox(index, { carrier: value })
-                          }
-                        />
-                        <label>
-                          快递单号 *
-                          <input
-                            value={box.tracking_no}
-                            onChange={(e) =>
-                              updateDraftBox(index, {
-                                tracking_no: e.target.value,
-                              })
-                            }
-                          />
-                        </label>
-                        <label>
-                          运费 (JPY)
-                          <input
-                            type="number"
-                            min={0}
-                            step="1"
-                            value={box.freight_jpy}
-                            onChange={(e) =>
-                              updateDraftBox(index, {
-                                freight_jpy: e.target.value,
-                              })
-                            }
-                          />
-                        </label>
-                        <label>
-                          净重 (kg)
-                          <input
-                            type="number"
-                            min={0}
-                            step="0.01"
-                            value={box.net_weight}
-                            onChange={(e) =>
-                              updateDraftBox(index, {
-                                net_weight: e.target.value,
-                              })
-                            }
-                          />
-                        </label>
-                        <label>
-                          毛重 (kg)
-                          <input
-                            type="number"
-                            min={0}
-                            step="0.01"
-                            value={box.gross_weight}
-                            onChange={(e) =>
-                              updateDraftBox(index, {
-                                gross_weight: e.target.value,
-                              })
-                            }
-                          />
-                        </label>
-                        <label>
-                          长 (cm)
-                          <input
-                            type="number"
-                            min={0}
-                            step="0.1"
-                            value={box.length_cm}
-                            onChange={(e) =>
-                              updateDraftBox(index, {
-                                length_cm: e.target.value,
-                              })
-                            }
-                          />
-                        </label>
-                        <label>
-                          宽 (cm)
-                          <input
-                            type="number"
-                            min={0}
-                            step="0.1"
-                            value={box.width_cm}
-                            onChange={(e) =>
-                              updateDraftBox(index, {
-                                width_cm: e.target.value,
-                              })
-                            }
-                          />
-                        </label>
-                        <label>
-                          高 (cm)
-                          <input
-                            type="number"
-                            min={0}
-                            step="0.1"
-                            value={box.height_cm}
-                            onChange={(e) =>
-                              updateDraftBox(index, {
-                                height_cm: e.target.value,
-                              })
-                            }
-                          />
-                        </label>
-                        <label className="full">
-                          本箱备注
-                          <AutoGrowTextarea
-                            className="box-note-textarea"
-                            value={box.note}
-                            placeholder="仅本箱，随文字增高"
-                            onChange={(note) => updateDraftBox(index, { note })}
-                          />
-                        </label>
-                      </div>
-                      {orderGroups.map(([orderId, group]) => {
-                        const orderKey = `${box.uid}:${orderId}`;
-                        const orderExpanded =
-                          expandedDraftOrderKeys.includes(orderKey);
-                        const orderMissing = group.lines.filter(
-                          (line) => !(line.barcode || "").trim(),
-                        ).length;
-                        return (
-                          <div className="order-sub" key={orderId}>
-                            <div className="order-sub-head">
-                              <div className="order-sub-check">
-                                <button
-                                  type="button"
-                                  className="order-ref-btn mono"
-                                  onClick={() =>
-                                    toggleDraftOrderExpanded(box.uid, orderId)
-                                  }
-                                >
-                                  {group.orderRef}
-                                </button>
+                              {line.image_url ? (
+                                <img
+                                  className="thumb"
+                                  src={line.image_url}
+                                  alt=""
+                                  referrerPolicy="no-referrer"
+                                />
+                              ) : (
+                                <span className="thumb placeholder" />
+                              )}
+                              <span>
+                                {line.name}
                                 <span className="muted">
                                   {" "}
-                                  · {group.lines.length} 行
+                                  · 待装 {Math.max(0, remaining(line))} / 在库 {line.stock_qty ?? line.qty} 件
+                                  {assignedIds.has(line.id) ? " · 已分箱" : ""}
+                                  {!(line.barcode || "").trim() ? " · 无条码" : ""}
                                 </span>
-                                {orderMissing > 0 && (
-                                  <span className="badge warn-badge">
-                                    {orderMissing} 件无条码
-                                  </span>
-                                )}
-                              </div>
-                              <button
-                                type="button"
-                                className="btn"
-                                onClick={() =>
-                                  toggleDraftOrderExpanded(box.uid, orderId)
-                                }
-                              >
-                                {orderExpanded ? "收起" : "明细"}
-                              </button>
-                            </div>
-                            {orderExpanded && (
-                              <ul>
-                                {group.lines.map((line) => (
-                                  <li key={line.id}>
-                                    {line.name} · x{line.qty}
-                                    {!(line.barcode || "").trim() && (
-                                      <span className="warn-text">
-                                        {" "}
-                                        · 无条码
-                                      </span>
-                                    )}{" "}
-                                    <BarcodeInput
-                                      value={line.barcode || ""}
-                                      onSave={(barcode) =>
-                                        void onUpdateLine(line.id, { barcode })
-                                      }
-                                    />{" "}
-                                    <button
-                                      type="button"
-                                      className="btn btn-danger"
-                                      onClick={() =>
-                                        removeDraftLine(index, line.id)
-                                      }
-                                    >
-                                      移出
-                                    </button>
-                                  </li>
-                                ))}
-                              </ul>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </>
-                  )}
-                </article>
-              );
-            })
-          )}
-          {draftMissingBarcodeLines.length > 0 && (
-            <div className="warn-banner">
-              当前装箱中有 {draftMissingBarcodeLines.length} 行未登记条形码，创建批次前须补齐，或勾选特殊情况并备注。
-            </div>
-          )}
-          <label className="inline-filter">
-            批次备注
-            <input
-              value={batchNote}
-              onChange={(e) => setBatchNote(e.target.value)}
-            />
-          </label>
-          <div className="form-grid">
-            <label>
-              运费汇率（国际）
-              <input
-                type="number"
-                min={0}
-                step="0.0001"
-                value={freightExchangeRate}
-                placeholder="可后补"
-                onChange={(e) => setFreightExchangeRate(e.target.value)}
-              />
-            </label>
-            <label>
-              运费单价（JPY）
-              <input
-                type="number"
-                min={0}
-                step="1"
-                value={freightUnitPrice}
-                placeholder="可后补"
-                onChange={(e) => setFreightUnitPrice(e.target.value)}
-              />
-            </label>
-            <label>
-              计费重量
-              <input
-                type="number"
-                min={0}
-                step="0.01"
-                value={chargeableWeight}
-                placeholder="可后补"
-                onChange={(e) => setChargeableWeight(e.target.value)}
-              />
-            </label>
-            <label>
-              发货日期
-              <input
-                type="date"
-                value={invoiceShipDate}
-                onChange={(e) => setInvoiceShipDate(e.target.value)}
-              />
-            </label>
-          </div>
-          <label className="inline-check">
-            <input
-              type="checkbox"
-              checked={outboundAllowMissingBarcode}
-              onChange={(e) => setOutboundAllowMissingBarcode(e.target.checked)}
-            />
-            特殊情况：允许无条形码出库
-          </label>
-          {outboundAllowMissingBarcode && (
-            <label className="inline-filter">
-              特殊情况备注 *
-              <input
-                value={outboundMissingBarcodeNote}
-                placeholder="说明为何无条码仍出库"
-                onChange={(e) => setOutboundMissingBarcodeNote(e.target.value)}
-              />
-            </label>
-          )}
-          <div className="toolbar">
-            <button
-              type="button"
-              className="btn"
-              onClick={() => void onExportDraftInv()}
-            >
-              导出 INV
-            </button>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => void onExportDraftSf()}
-            >
-              导出 SF
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => void onCreateOutbound()}
-            >
-              创建出库批次（{draftBoxes.length} 箱）
-            </button>
-          </div>
-          <p className="muted">
-            建议先核对分箱、包装尺寸与运单后导出 INV / SF，再创建出库批次；已创建批次也可随时导出。
-          </p>
-
-          <h2>已有出库批次</h2>
-          {batches.length === 0 ? <div className="empty">暂无出库批次</div> : batches.map((batch) => (
-            <article className="ship-card" key={batch.id}>
-              <header>
-                <div>
-                  <strong>批次 #{batch.id}</strong>
-                  <span className="muted">
-                    {" "}
-                    · {batch.box_count} 箱 · {batch.item_count} 行 ·{" "}
-                    {formatDate(batch.created_at)}
-                  </span>
-                  <span className={`badge ${batch.payment_status}`}>
-                    {PAYMENT_LABEL[batch.payment_status] || batch.payment_status}
-                  </span>
-                  {batch.note && <div>{batch.note}</div>}
-                  <div className="muted">
-                    货款CNY {moneyText(batch.goods_receivable_cny)} · 运费CNY{" "}
-                    {moneyText(batch.freight_cny)} · 应收{" "}
-                    {moneyText(batch.amount_receivable_cny)} · 已收{" "}
-                    {moneyText(batch.amount_received_cny, "0")} · 未收{" "}
-                    {moneyText(batch.amount_unreceived_cny)}
-                  </div>
-                </div>
-                <div className="toolbar">
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => {
-                      const incomplete = batch.boxes.find(
-                        (box) =>
-                          box.net_weight == null ||
-                          box.gross_weight == null ||
-                          box.length_cm == null ||
-                          box.width_cm == null ||
-                          box.height_cm == null,
-                      );
-                      if (incomplete) {
-                        setError(
-                          `导出 INV 前请先点「编辑批次」，填写第 ${incomplete.box_no} 箱净重、毛重与长宽高（cm）`,
-                        );
-                        return;
-                      }
-                      void downloadOutboundInv(batch.id).catch((err) =>
-                        setError(errorText(err)),
-                      );
-                    }}
-                  >
-                    导出 INV
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() =>
-                      void downloadOutboundSf(batch.id).catch((err) =>
-                        setError(errorText(err)),
-                      )
-                    }
-                  >
-                    导出 SF
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() =>
-                      void downloadOutboundFeeDetail(batch.id).catch((err) =>
-                        setError(errorText(err)),
-                      )
-                    }
-                  >
-                    费用明细 Excel
-                  </button>
-                  {batch.boxes.every((box) => box.status === "shipped") && (
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() =>
-                        editingBatchId === batch.id
-                          ? cancelEditBatch()
-                          : startEditBatch(batch)
-                      }
-                    >
-                      {editingBatchId === batch.id ? "取消编辑" : "编辑批次"}
-                    </button>
-                  )}
-                  {batch.boxes.some((box) => box.status === "shipped") && (
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={() => void onConfirmBatch(batch.id)}
-                    >
-                      确认整批签收
-                    </button>
-                  )}
-                </div>
-              </header>
-              {editingBatchId === batch.id ? (
-                <div className="batch-edit-panel">
-                  <label className="full">
-                    批次备注
-                    <AutoGrowTextarea
-                      className="box-note-textarea"
-                      value={batchEditNote}
-                      placeholder="批次备注"
-                      onChange={setBatchEditNote}
-                    />
-                  </label>
-                  <label>
-                    发货日期
-                    <input
-                      type="date"
-                      value={batchEditInvoiceShipDate}
-                      onChange={(e) =>
-                        setBatchEditInvoiceShipDate(e.target.value)
-                      }
-                    />
-                  </label>
-                  {batchEditBoxes.map((box, boxIndex) => (
-                    <div className="box-card" key={`edit-${batch.id}-${boxIndex}`}>
-                      <div className="form-grid">
-                        <label>
-                          箱号
-                          <input
-                            type="number"
-                            min={1}
-                            value={box.box_no}
-                            onChange={(e) =>
-                              updateBatchEditBox(boxIndex, {
-                                box_no: Number(e.target.value) || 1,
-                              })
-                            }
-                          />
-                        </label>
-                        <CarrierSelect
-                          value={box.carrier}
-                          onChange={(value) =>
-                            updateBatchEditBox(boxIndex, { carrier: value })
-                          }
-                        />
-                        <label>
-                          快递单号 *
-                          <input
-                            value={box.tracking_no}
-                            onChange={(e) =>
-                              updateBatchEditBox(boxIndex, {
-                                tracking_no: e.target.value,
-                              })
-                            }
-                          />
-                        </label>
-                        <label>
-                          运费 (JPY)
-                          <input
-                            type="number"
-                            min={0}
-                            step="1"
-                            value={box.freight_jpy}
-                            onChange={(e) =>
-                              updateBatchEditBox(boxIndex, {
-                                freight_jpy: e.target.value,
-                              })
-                            }
-                          />
-                        </label>
-                        <label>
-                          净重 (kg)
-                          <input
-                            type="number"
-                            min={0}
-                            step="0.01"
-                            value={box.net_weight}
-                            onChange={(e) =>
-                              updateBatchEditBox(boxIndex, {
-                                net_weight: e.target.value,
-                              })
-                            }
-                          />
-                        </label>
-                        <label>
-                          毛重 (kg)
-                          <input
-                            type="number"
-                            min={0}
-                            step="0.01"
-                            value={box.gross_weight}
-                            onChange={(e) =>
-                              updateBatchEditBox(boxIndex, {
-                                gross_weight: e.target.value,
-                              })
-                            }
-                          />
-                        </label>
-                        <label>
-                          长 (cm)
-                          <input
-                            type="number"
-                            min={0}
-                            step="0.1"
-                            value={box.length_cm}
-                            onChange={(e) =>
-                              updateBatchEditBox(boxIndex, {
-                                length_cm: e.target.value,
-                              })
-                            }
-                          />
-                        </label>
-                        <label>
-                          宽 (cm)
-                          <input
-                            type="number"
-                            min={0}
-                            step="0.1"
-                            value={box.width_cm}
-                            onChange={(e) =>
-                              updateBatchEditBox(boxIndex, {
-                                width_cm: e.target.value,
-                              })
-                            }
-                          />
-                        </label>
-                        <label>
-                          高 (cm)
-                          <input
-                            type="number"
-                            min={0}
-                            step="0.1"
-                            value={box.height_cm}
-                            onChange={(e) =>
-                              updateBatchEditBox(boxIndex, {
-                                height_cm: e.target.value,
-                              })
-                            }
-                          />
-                        </label>
-                        <label className="full">
-                          本箱备注
-                          <AutoGrowTextarea
-                            className="box-note-textarea"
-                            value={box.note}
-                            placeholder="本箱备注"
-                            onChange={(note) =>
-                              updateBatchEditBox(boxIndex, { note })
-                            }
-                          />
-                        </label>
+                              </span>
+                            </label>
+                          ))}
                       </div>
-                      {box.items.map((item) => (
-                        <div className="order-line-compact" key={item.item_id}>
-                          <span className="mono muted">{item.order_ref}</span>
-                          <span className="ellipsis" title={item.name}>
-                            {item.name}
+                    );
+                  })}
+                </>
+              )}
+            </div>
+            <div className="toolbar">
+              <button type="button" className="btn btn-primary" onClick={addDraftBox}>
+                已选装入新包 ({selectedStockIds.length})
+              </button>
+              <button type="button" className="btn" disabled={!packingBox || packingBox.packed || !selectedStockIds.length}
+                onClick={() => addSelectedToDraftBox(activeParcelIndex)}>已选装入当前小包</button>
+              <button type="button" className="btn" onClick={applyStockBoxSuggestions}>
+                按合箱建议分箱
+              </button>
+              <label className="inline-check">
+                <input
+                  type="checkbox"
+                  checked={showAssignedOutboundPick}
+                  onChange={(e) => setShowAssignedOutboundPick(e.target.checked)}
+                />
+                显示已分配
+              </label>
+            </div>
+
+          </details>}
+        </section>
+      )}
+
+      {tab === "outbound" && (
+        <section className="parcel-workspace" aria-label="出库">
+          <nav className="parcel-nav" aria-label="出库工作区">
+            {([
+              ["review", "核对出库"],
+              ["history", "已有批次"],
+            ] as const).map(([key, label]) => (
+              <button type="button" key={key} className="btn" aria-pressed={outboundView === key}
+                onClick={() => { setOutboundView(key); setError(""); }}>
+                {label}{key === "review" && draftBoxes.length > 0 ? " (" + draftBoxes.length + ")" : ""}
+              </button>
+            ))}
+          </nav>
+
+          {outboundView === "review" && (
+            <section className="panel parcel-review">
+              <div className="parcel-card-heading">
+                <h2>核对出库</h2>
+                <span className="muted">{draftBoxes.length} 包 · {draftUnits} 件</span>
+                <button type="button" className="btn" onClick={() => goToTab("packing")}>打开分包工作台</button>
+              </div>
+              {!draftBoxes.length && <div className="empty">请先在分包工作台装入商品</div>}
+              {orderedDraftBoxes.map(({ box, index }) => (
+                <details key={box.uid} className="parcel-details parcel-review-box">
+                  <summary>
+                    <strong>小包 {box.box_no}</strong>
+                    <span>{draftItems(box).reduce((sum, item) => sum + item.qty, 0)} 件</span>
+                    <span className={box.tracking_no.trim() ? "muted" : "warn-text"}>
+                      {box.tracking_no.trim() || "待填写运单"}
+                    </span>
+                    <span className="muted">{box.gross_weight.trim() ? box.gross_weight + " kg" : "未称毛重"}</span>
+                  </summary>
+                  <ul className="parcel-review-products" aria-label={"小包 " + box.box_no + " 商品明细"}>
+                    {draftItems(box).map(({ item_id, qty }) => {
+                      const line = stockById.get(item_id);
+                      return (
+                        <li key={item_id}>
+                          <ProductThumb src={line?.image_url} name={line?.name ?? "商品"} onPreview={line ? () => showProductImage(line) : undefined} />
+                          <span className="parcel-product">
+                            <strong>{line?.name ?? "明细 #" + item_id}<span className="item-quantity"> × {qty} 件</span></strong>
+                            <small className="muted">{line ? (line.order_ref || "订单 #" + line.order_id) : "已不在库，请核对"}</small>
                           </span>
-                          <label className="inline-filter">
-                            数量
-                            <input
-                              type="number"
-                              min={1}
-                              value={item.qty}
-                              onChange={(e) =>
-                                updateBatchEditItemQty(
-                                  boxIndex,
-                                  item.item_id,
-                                  e.target.value,
-                                )
-                              }
-                            />
-                          </label>
-                          <button
-                            type="button"
-                            className="btn btn-danger"
-                            onClick={() =>
-                              removeBatchEditItem(boxIndex, item.item_id)
-                            }
-                          >
-                            移出
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  ))}
-                  <div className="toolbar">
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      disabled={batchEditBusy}
-                      onClick={() => void onSaveEditBatch()}
-                    >
-                      {batchEditBusy ? "保存中…" : "保存批次修改"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      disabled={batchEditBusy}
-                      onClick={cancelEditBatch}
-                    >
-                      取消
-                    </button>
-                  </div>
-                  <p className="muted">
-                    移出的商品会回到在库；仍须保持订单整单出库。已签收批次不可编辑。
-                  </p>
+                        </li>
+                      );
+                    })}
+                    {!box.item_ids.length && <li className="warn-text">空包，请回工作台调整</li>}
+                  </ul>
+                  {renderParcelFields(box, index, true)}
+                  <button type="button" className="btn" onClick={() => {
+                    setPackingBoxUid(box.uid);
+                    goToTab("packing");
+                  }}>去工作台调整</button>
+                </details>
+              ))}
+              {draftMissingBarcodeLines.length > 0 && (
+                <div className="warn-banner">
+                  当前装箱中有 {draftMissingBarcodeLines.length} 行未登记条形码，创建批次前须补齐，或勾选特殊情况并备注。
                 </div>
-              ) : null}
-              <form
-                className="form-grid"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void onSaveBatchFreight(batch, e.currentTarget);
-                }}
-              >
+              )}
+              <label className="inline-filter">
+                批次备注
+                <input
+                  value={batchNote}
+                  onChange={(e) => setBatchNote(e.target.value)}
+                />
+              </label>
+              <div className="form-grid">
                 <label>
-                  运费汇率
+                  运费汇率（国际）
                   <input
-                    name="freight_rate"
                     type="number"
                     min={0}
                     step="0.0001"
-                    defaultValue={batch.freight_exchange_rate ?? ""}
+                    value={freightExchangeRate}
+                    placeholder="可后补"
+                    onChange={(e) => setFreightExchangeRate(e.target.value)}
                   />
                 </label>
                 <label>
-                  运费单价JPY
+                  运费单价（JPY）
                   <input
-                    name="freight_unit"
                     type="number"
                     min={0}
                     step="1"
-                    defaultValue={batch.freight_unit_price_jpy ?? ""}
+                    value={freightUnitPrice}
+                    placeholder="可后补"
+                    onChange={(e) => setFreightUnitPrice(e.target.value)}
                   />
                 </label>
                 <label>
                   计费重量
                   <input
-                    name="freight_weight"
                     type="number"
                     min={0}
                     step="0.01"
-                    defaultValue={batch.chargeable_weight ?? ""}
+                    value={chargeableWeight}
+                    placeholder="可后补"
+                    onChange={(e) => setChargeableWeight(e.target.value)}
                   />
                 </label>
-                <label className="full">
-                  <button type="submit" className="btn">
-                    保存国际运费
-                  </button>
-                </label>
-              </form>
-              <div className="toolbar">
-                <label className="inline-filter">
-                  已收款（CNY）
+                <label>
+                  发货日期
                   <input
-                    type="number"
-                    min={0}
-                    step="0.01"
-                    value={batchReceivedDraft[batch.id] ?? "0"}
-                    onChange={(e) =>
-                      setBatchReceivedDraft((current) => ({
-                        ...current,
-                        [batch.id]: e.target.value,
-                      }))
-                    }
+                    type="date"
+                    value={invoiceShipDate}
+                    onChange={(e) => setInvoiceShipDate(e.target.value)}
                   />
                 </label>
+              </div>
+              <label className="inline-check">
+                <input
+                  type="checkbox"
+                  checked={outboundAllowMissingBarcode}
+                  onChange={(e) => setOutboundAllowMissingBarcode(e.target.checked)}
+                />
+                特殊情况：允许无条形码出库
+              </label>
+              {outboundAllowMissingBarcode && (
+                <label className="inline-filter">
+                  特殊情况备注 *
+                  <input
+                    value={outboundMissingBarcodeNote}
+                    placeholder="说明为何无条码仍出库"
+                    onChange={(e) => setOutboundMissingBarcodeNote(e.target.value)}
+                  />
+                </label>
+              )}
+              <div className="toolbar">
+                <button type="button" className="btn" onClick={() => void onExportDraftPacking()}>装箱明细 Excel</button>
+                <button type="button" className="btn" disabled={!draftUnits} onClick={() => openGroceryExport()}>导出杂货模板</button>
+                <button type="button" className="btn" onClick={() => exportParcelPlan()}>导出分箱方案</button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void onExportDraftInv()}
+                >
+                  导出 INV
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void onExportDraftSf()}
+                >
+                  导出 SF
+                </button>
                 <button
                   type="button"
                   className="btn btn-primary"
-                  onClick={() => void onSaveBatchReceived(batch)}
+                  onClick={() => void onCreateOutbound()}
+                  disabled={!draftBoxes.length || outboundSubmitting}
                 >
-                  登记收款
+                  {outboundSubmitting ? "正在创建…" : "创建出库批次 (" + draftBoxes.length + " 包)"}
                 </button>
               </div>
-              {batch.boxes.map((box) => (
-                <div className="box-card" key={box.id}>
-                  <strong>箱 {box.box_no}</strong> · {CARRIER_LABEL[box.carrier]} · <span className="mono">{box.tracking_no}</span>
-                  {box.freight_jpy != null ? ` · 运费JPY ${moneyText(box.freight_jpy)}` : ""}
-                  {" · "}
-                  <span className={`badge ${box.status === "delivered" ? "delivered" : "outbound_shipped"}`}>{box.status === "delivered" ? "已签收" : "运输中"}</span>
-                  {box.note ? (
-                    <div className="muted box-note-display">{box.note}</div>
+              <p className="muted">
+                建议先核对分箱、包装尺寸与运单后导出 INV / SF，再创建出库批次；已创建批次也可随时导出。
+              </p>
+
+            </section>
+          )}
+
+          {outboundView === "history" && (
+            <section className="panel parcel-history">
+              <h2>已有出库批次</h2>
+              {batches.length === 0 ? <div className="empty">暂无出库批次</div> : batches.map((batch) => (
+                <article className="ship-card" key={batch.id}>
+                  <header>
+                    <div>
+                      <strong>批次 #{batch.id}</strong>
+                      <span className="muted">
+                        {" "}
+                        · {batch.box_count} 箱 · {batch.item_count} 行 ·{" "}
+                        {formatDate(batch.created_at)}
+                      </span>
+                      <span className={`badge ${batch.payment_status}`}>
+                        {PAYMENT_LABEL[batch.payment_status] || batch.payment_status}
+                      </span>
+                      {batch.note && <div>{batch.note}</div>}
+                      <div className="muted">
+                        货款CNY {moneyText(batch.goods_receivable_cny)} · 运费CNY{" "}
+                        {moneyText(batch.freight_cny)} · 应收{" "}
+                        {moneyText(batch.amount_receivable_cny)} · 已收{" "}
+                        {moneyText(batch.amount_received_cny, "0")} · 未收{" "}
+                        {moneyText(batch.amount_unreceived_cny)}
+                      </div>
+                    </div>
+                    <div className="toolbar">
+                      <button type="button" className="btn" onClick={() => void downloadOutboundPacking(batch.id).catch((err) => setError(errorText(err)))}>
+                        装箱明细 Excel
+                      </button>
+                      <button type="button" className="btn" onClick={() => openGroceryExport(batch)}>导出杂货模板</button>
+                      {meta?.is_shadow && (
+                        <button type="button" className="btn" onClick={() => exportParcelPlan(batch)}>导出分箱方案</button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => {
+                          const incomplete = batch.boxes.find(
+                            (box) =>
+                              box.net_weight == null ||
+                              box.gross_weight == null ||
+                              box.length_cm == null ||
+                              box.width_cm == null ||
+                              box.height_cm == null,
+                          );
+                          if (incomplete) {
+                            setError(
+                              `导出 INV 前请先点「编辑批次」，填写第 ${incomplete.box_no} 箱净重、毛重与长宽高（cm）`,
+                            );
+                            return;
+                          }
+                          void downloadOutboundInv(batch.id).catch((err) =>
+                            setError(errorText(err)),
+                          );
+                        }}
+                      >
+                        导出 INV
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() =>
+                          void downloadOutboundSf(batch.id).catch((err) =>
+                            setError(errorText(err)),
+                          )
+                        }
+                      >
+                        导出 SF
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() =>
+                          void downloadOutboundFeeDetail(batch.id).catch((err) =>
+                            setError(errorText(err)),
+                          )
+                        }
+                      >
+                        费用明细 Excel
+                      </button>
+                      {batch.boxes.every((box) => box.status === "shipped") && (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() =>
+                            editingBatchId === batch.id
+                              ? cancelEditBatch()
+                              : startEditBatch(batch)
+                          }
+                        >
+                          {editingBatchId === batch.id ? "取消编辑" : "编辑批次"}
+                        </button>
+                      )}
+                      {batch.boxes.some((box) => box.status === "shipped") && (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={() => void onConfirmBatch(batch.id)}
+                        >
+                          确认整批签收
+                        </button>
+                      )}
+                    </div>
+                  </header>
+                  {editingBatchId === batch.id ? (
+                    <div className="batch-edit-panel">
+                      <label className="full">
+                        批次备注
+                        <AutoGrowTextarea
+                          className="box-note-textarea"
+                          value={batchEditNote}
+                          placeholder="批次备注"
+                          onChange={setBatchEditNote}
+                        />
+                      </label>
+                      <label>
+                        发货日期
+                        <input
+                          type="date"
+                          value={batchEditInvoiceShipDate}
+                          onChange={(e) =>
+                            setBatchEditInvoiceShipDate(e.target.value)
+                          }
+                        />
+                      </label>
+                      {batchEditBoxes.map((box, boxIndex) => (
+                        <div className="box-card" key={`edit-${batch.id}-${boxIndex}`}>
+                          <div className="form-grid">
+                            <label>
+                              箱号
+                              <input
+                                type="number"
+                                min={1}
+                                value={box.box_no}
+                                onChange={(e) =>
+                                  updateBatchEditBox(boxIndex, {
+                                    box_no: Number(e.target.value) || 1,
+                                  })
+                                }
+                              />
+                            </label>
+                            <CarrierSelect
+                              value={box.carrier}
+                              onChange={(value) =>
+                                updateBatchEditBox(boxIndex, { carrier: value })
+                              }
+                            />
+                            <label>
+                              快递单号 *
+                              <input
+                                value={box.tracking_no}
+                                onChange={(e) =>
+                                  updateBatchEditBox(boxIndex, {
+                                    tracking_no: e.target.value,
+                                  })
+                                }
+                              />
+                            </label>
+                            <label>
+                              运费 (JPY)
+                              <input
+                                type="number"
+                                min={0}
+                                step="1"
+                                value={box.freight_jpy}
+                                onChange={(e) =>
+                                  updateBatchEditBox(boxIndex, {
+                                    freight_jpy: e.target.value,
+                                  })
+                                }
+                              />
+                            </label>
+                            <label>
+                              净重 (kg)
+                              <input
+                                type="number"
+                                min={0}
+                                step="0.01"
+                                value={box.net_weight}
+                                onChange={(e) =>
+                                  updateBatchEditBox(boxIndex, {
+                                    net_weight: e.target.value,
+                                  })
+                                }
+                              />
+                            </label>
+                            <label>
+                              毛重 (kg)
+                              <input
+                                type="number"
+                                min={0}
+                                step="0.01"
+                                value={box.gross_weight}
+                                onChange={(e) =>
+                                  updateBatchEditBox(boxIndex, {
+                                    gross_weight: e.target.value,
+                                  })
+                                }
+                              />
+                            </label>
+                            <label>
+                              长 (cm)
+                              <input
+                                type="number"
+                                min={0}
+                                step="0.1"
+                                value={box.length_cm}
+                                onChange={(e) =>
+                                  updateBatchEditBox(boxIndex, {
+                                    length_cm: e.target.value,
+                                  })
+                                }
+                              />
+                            </label>
+                            <label>
+                              宽 (cm)
+                              <input
+                                type="number"
+                                min={0}
+                                step="0.1"
+                                value={box.width_cm}
+                                onChange={(e) =>
+                                  updateBatchEditBox(boxIndex, {
+                                    width_cm: e.target.value,
+                                  })
+                                }
+                              />
+                            </label>
+                            <label>
+                              高 (cm)
+                              <input
+                                type="number"
+                                min={0}
+                                step="0.1"
+                                value={box.height_cm}
+                                onChange={(e) =>
+                                  updateBatchEditBox(boxIndex, {
+                                    height_cm: e.target.value,
+                                  })
+                                }
+                              />
+                            </label>
+                            <label className="full">
+                              本箱备注
+                              <AutoGrowTextarea
+                                className="box-note-textarea"
+                                value={box.note}
+                                placeholder="本箱备注"
+                                onChange={(note) =>
+                                  updateBatchEditBox(boxIndex, { note })
+                                }
+                              />
+                            </label>
+                          </div>
+                          {box.items.map((item) => (
+                            <div className="order-line-compact" key={item.item_id}>
+                              <span className="mono muted">{item.order_ref}</span>
+                              <span className="ellipsis" title={item.name}>
+                                {item.name}
+                              </span>
+                              <label className="inline-filter">
+                                数量
+                                <input
+                                  type="number"
+                                  min={1}
+                                  value={item.qty}
+                                  onChange={(e) =>
+                                    updateBatchEditItemQty(
+                                      boxIndex,
+                                      item.item_id,
+                                      e.target.value,
+                                    )
+                                  }
+                                />
+                              </label>
+                              <button
+                                type="button"
+                                className="btn btn-danger"
+                                onClick={() =>
+                                  removeBatchEditItem(boxIndex, item.item_id)
+                                }
+                              >
+                                移出
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      ))}
+                      <div className="toolbar">
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          disabled={batchEditBusy}
+                          onClick={() => void onSaveEditBatch()}
+                        >
+                          {batchEditBusy ? "保存中…" : "保存批次修改"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={batchEditBusy}
+                          onClick={cancelEditBatch}
+                        >
+                          取消
+                        </button>
+                      </div>
+                      <p className="muted">
+                        移出的商品会回到在库；减少的数量也会回到在库。已签收批次不可编辑。
+                      </p>
+                    </div>
                   ) : null}
-                  <OrderGroups groups={box.order_groups} fallback={box.items} />
-                </div>
+                  <form
+                    className="form-grid"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void onSaveBatchFreight(batch, e.currentTarget);
+                    }}
+                  >
+                    <label>
+                      运费汇率
+                      <input
+                        name="freight_rate"
+                        type="number"
+                        min={0}
+                        step="0.0001"
+                        defaultValue={batch.freight_exchange_rate ?? ""}
+                      />
+                    </label>
+                    <label>
+                      运费单价JPY
+                      <input
+                        name="freight_unit"
+                        type="number"
+                        min={0}
+                        step="1"
+                        defaultValue={batch.freight_unit_price_jpy ?? ""}
+                      />
+                    </label>
+                    <label>
+                      计费重量
+                      <input
+                        name="freight_weight"
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        defaultValue={batch.chargeable_weight ?? ""}
+                      />
+                    </label>
+                    <label className="full">
+                      <button type="submit" className="btn">
+                        保存国际运费
+                      </button>
+                    </label>
+                  </form>
+                  <div className="toolbar">
+                    <label className="inline-filter">
+                      已收款（CNY）
+                      <input
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        value={batchReceivedDraft[batch.id] ?? "0"}
+                        onChange={(e) =>
+                          setBatchReceivedDraft((current) => ({
+                            ...current,
+                            [batch.id]: e.target.value,
+                          }))
+                        }
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => void onSaveBatchReceived(batch)}
+                    >
+                      登记收款
+                    </button>
+                  </div>
+                  {batch.boxes.map((box) => (
+                    <div className="box-card" key={box.id}>
+                      <strong>箱 {box.box_no}</strong> · {CARRIER_LABEL[box.carrier]} · <span className="mono">{box.tracking_no}</span>
+                      {box.freight_jpy != null ? ` · 运费JPY ${moneyText(box.freight_jpy)}` : ""}
+                      {" · "}
+                      <span className={`badge ${box.status === "delivered" ? "delivered" : "outbound_shipped"}`}>{box.status === "delivered" ? "已签收" : "运输中"}</span>
+                      {box.note ? (
+                        <div className="muted box-note-display">{box.note}</div>
+                      ) : null}
+                      <OrderGroups groups={box.order_groups} fallback={box.items} />
+                    </div>
+                  ))}
+                </article>
               ))}
-            </article>
-          ))}
+            </section>
+          )}
         </section>
       )}
 
@@ -5903,9 +7417,23 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
       {tab === "logs" && (
         <section className="panel">
           <p className="muted">仅可撤回最近一步且尚未被后续状态变更影响的操作。</p>
-          {logs.length === 0 ? <div className="empty">暂无操作日志</div> : (
-            <div className="table-wrap"><table><thead><tr><th>时间</th><th>操作</th><th>状态</th><th /></tr></thead><tbody>
-              {logs.map((log) => <tr key={log.id}><td className="muted">{formatDate(log.created_at)}</td><td>{log.summary}{log.actor_user_id != null ? ` · #${log.actor_user_id}` : ""}</td><td>{log.undone_at ? <span className="badge cancelled">已撤回</span> : log.undoable && latestLog?.id === log.id ? <span className="badge in_stock">可撤回</span> : "—"}</td><td>{log.undoable && latestLog?.id === log.id && <button type="button" className="btn" disabled={undoBusy} onClick={() => void onUndo(log.id)}>撤回</button>}</td></tr>)}
+          {visibleLogs.length === 0 ? <div className="empty">暂无操作日志</div> : (
+            <div className="table-wrap"><table><thead><tr><th>时间</th><th>操作</th><th>流转</th><th>状态</th><th /></tr></thead><tbody>
+              {visibleLogs.map((log) => {
+                const canUndo = !log.draft && log.undoable && latestLog?.id === log.id;
+                return (
+                  <tr key={log.id}>
+                    <td className="muted">{formatDate(log.created_at)}</td>
+                    <td>{log.summary}{!log.draft && log.actor_user_id != null ? ` · #${log.actor_user_id}` : ""}</td>
+                    <td>{log.flow_from && log.flow_to ? log.flow_from + " → " + log.flow_to : "—"}</td>
+                    <td>{log.draft ? <span className="badge">本机草稿</span> :
+                      log.undone_at ? <span className="badge cancelled">已撤回</span> :
+                      canUndo ? <span className="badge in_stock">可撤回</span> : "—"}</td>
+                    <td>{canUndo && <button type="button" className="btn" disabled={undoBusy}
+                      onClick={() => void onUndo(log.id)}>撤回</button>}</td>
+                  </tr>
+                );
+              })}
             </tbody></table></div>
           )}
         </section>
@@ -6313,7 +7841,7 @@ function OrderCard({
               {editing ? (
                 <QtyInput value={line.qty} onSave={(qty) => onQty(line.id, qty)} />
               ) : (
-                <span>x{line.qty}</span>
+                <span className="item-quantity">× {line.qty}</span>
               )}
               <span>{line.unit_cost != null ? `¥${line.unit_cost}` : "—"}</span>
               <span className="ellipsis">{line.ip || "—"}</span>
@@ -6403,24 +7931,27 @@ function KindSelect({
 function QtyInput({
   value,
   onSave,
+  label,
 }: {
   value: number;
-  onSave: (qty: number) => void;
+  onSave: (qty: number) => boolean | void;
+  label?: string;
 }) {
   const [draft, setDraft] = useState(String(value));
   useEffect(() => setDraft(String(value)), [value]);
   return (
     <input
       className="cell-qty"
+      aria-label={label}
       type="number"
       min={1}
       step={1}
       value={draft}
       onChange={(e) => setDraft(e.target.value)}
       onBlur={() => {
-        const next = Math.max(1, Math.floor(Number(draft) || 1));
-        setDraft(String(next));
-        if (next !== value) onSave(next);
+        const next = label ? Number(draft) : Math.max(1, Math.floor(Number(draft) || 1));
+        const accepted = next === value || onSave(next) !== false;
+        setDraft(String(accepted ? next : value));
       }}
       onKeyDown={(e) => {
         if (e.key === "Enter") {
@@ -6462,6 +7993,27 @@ function BarcodeInput({
   );
 }
 
+function ProductThumb({
+  src,
+  name,
+  onPreview,
+}: {
+  src?: string | null;
+  name: string;
+  onPreview?: () => void;
+}) {
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  if (!src || failedSrc === src) {
+    return <span className="product-thumb product-thumb-empty" aria-label="暂无图片">无图</span>;
+  }
+  const image = <img src={src} alt="" loading="lazy" decoding="async" referrerPolicy="no-referrer"
+    onError={() => setFailedSrc(src)} />;
+  return onPreview ? (
+    <button type="button" className="product-thumb" onClick={onPreview}
+      aria-label={"查看 " + name + " 的图片"}>{image}</button>
+  ) : <span className="product-thumb">{image}</span>;
+}
+
 function OrderGroups({
   groups,
   fallback,
@@ -6482,7 +8034,9 @@ function OrderGroups({
           <ul className={barcode ? "ship-items" : undefined}>
             {group.items.map((item) => (
               <li key={item.id}>
-                <span>{item.name}<span className="muted"> · {item.shop || "无店铺"} · x{item.qty}</span></span>
+                <span>{item.name}<span className="item-quantity"> × {item.qty} 件</span>
+                  <span className="muted"> · {item.shop || "无店铺"}</span>
+                </span>
                 {barcode && <BarcodeInput value={item.barcode || ""} onSave={(value) => barcode(item.id, value)} />}
               </li>
             ))}

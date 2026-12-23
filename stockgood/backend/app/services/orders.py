@@ -10,6 +10,7 @@ from app.database import get_conn
 from app.models import LineCreate, OrderCreate, OrderUpdate
 from app.product_kind import ProductKindNormalizer
 from app.services import action_log
+from app.services.product_catalog import enrich_products
 from app.services.order_status import sync_order_status
 from app.settings import get_settings
 from app.tracking_links import tracking_url
@@ -84,7 +85,7 @@ def _normalize_expected_period(
 def _attach_line_shipments(conn, item: dict[str, Any]) -> dict[str, Any]:
     rows = conn.execute(
         """
-        SELECT s.id AS shipment_id, s.direction, s.tracking_no, s.carrier, s.box_no
+        SELECT s.id AS shipment_id, s.direction, s.tracking_no, s.carrier, s.box_no, si.qty
         FROM shipment_items si
         JOIN shipments s ON s.id = si.shipment_id
         WHERE si.item_id = ?
@@ -92,6 +93,8 @@ def _attach_line_shipments(conn, item: dict[str, Any]) -> dict[str, Any]:
         """,
         (item["id"],),
     ).fetchall()
+    shipped_qty = sum(row["qty"] for row in rows if row["direction"] == "outbound")
+    item["stock_qty"] = max(0, item["qty"] - shipped_qty) if item["status"] == "in_stock" else 0
     for direction in ("inbound", "outbound"):
         item[f"{direction}_shipment_id"] = None
         item[f"{direction}_tracking_no"] = None
@@ -100,7 +103,7 @@ def _attach_line_shipments(conn, item: dict[str, Any]) -> dict[str, Any]:
     item["outbound_box_no"] = None
     for row in rows:
         direction = row["direction"]
-        if direction not in ("inbound", "outbound"):
+        if direction not in ("inbound", "outbound") or item[f"{direction}_shipment_id"] is not None:
             continue
         prefix = f"{direction}_"
         tracking_no = row["tracking_no"] or ""
@@ -246,7 +249,26 @@ def create_order(payload: OrderCreate) -> dict[str, Any]:
         exchange_rate = float(payload.exchange_rate)
         if exchange_rate <= 0:
             raise HTTPException(status_code=400, detail="exchange_rate must be > 0")
+    order_ref_clean = payload.order_ref.strip()
+    shop_clean = payload.shop.strip()
     with get_conn() as conn:
+        if order_ref_clean and shop_clean:
+            dup = conn.execute(
+                """
+                SELECT id FROM orders
+                WHERE order_ref = ? AND LOWER(TRIM(shop)) = LOWER(?)
+                ORDER BY id LIMIT 1
+                """,
+                (order_ref_clean, shop_clean),
+            ).fetchone()
+            if dup:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"订单已存在：{shop_clean} 订单号 {order_ref_clean}（库存订单 #{dup['id']}），"
+                        "没有重复建单。如要补充商品，请打开该订单添加明细。"
+                    ),
+                )
         cur = conn.execute(
             """
             INSERT INTO orders (
@@ -281,6 +303,22 @@ def create_order(payload: OrderCreate) -> dict[str, Any]:
         return _order_out(conn, order_id)
 
 
+def _barcode_from_same_link(conn, source_url: str) -> str:
+    """商品链接相同 → 默认条形码相同：取库里同一链接最近一条已填的条形码。"""
+    url = (source_url or "").strip()
+    if not url:
+        return ""
+    row = conn.execute(
+        """
+        SELECT barcode FROM items
+        WHERE source_url = ? AND TRIM(COALESCE(barcode, '')) <> ''
+        ORDER BY id DESC LIMIT 1
+        """,
+        (url,),
+    ).fetchone()
+    return (row["barcode"] if row else "") or ""
+
+
 def _insert_line(
     conn,
     order_id: int,
@@ -296,6 +334,17 @@ def _insert_line(
     shop = (line.shop or shop_fallback or "").strip()
     name = line.name.strip()
     product_kind = _resolve_product_kind(name, getattr(line, "product_kind", "") or "")
+    # 商品库：有链接（或按完整商品名唯一对应的链接）时，补空的条码、链接、图片
+    catalog_row = {
+        "name": name,
+        "source_url": line.source_url.strip(),
+        "barcode": line.barcode.strip(),
+        "image_url": line.image_url.strip(),
+    }
+    enrich_products(conn, [catalog_row])
+    source_url = catalog_row["source_url"]
+    image_url = catalog_row["image_url"]
+    barcode = catalog_row["barcode"] or _barcode_from_same_link(conn, source_url)
     cur = conn.execute(
         """
         INSERT INTO items (
@@ -314,13 +363,13 @@ def _insert_line(
             _now(),
             expected_ship_at,
             expected_ship_period,
-            line.barcode.strip(),
+            barcode,
             line.note.strip(),
             line.animegood_product_id,
             line.ip.strip(),
             product_kind,
-            line.image_url.strip(),
-            line.source_url.strip(),
+            image_url,
+            source_url,
         ),
     )
     return int(cur.lastrowid)
@@ -409,6 +458,7 @@ def update_order(order_id: int, payload: OrderUpdate) -> dict[str, Any]:
         )
 
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         exists = conn.execute(
             "SELECT id, status, order_ref FROM orders WHERE id = ?",
             (order_id,),
@@ -440,6 +490,16 @@ def update_order(order_id: int, payload: OrderUpdate) -> dict[str, Any]:
             pass
 
         if data.get("status") == "cancelled" and prev_status != "cancelled":
+            outbound = conn.execute(
+                """
+                SELECT 1 FROM items i JOIN shipment_items si ON si.item_id = i.id
+                JOIN shipments s ON s.id = si.shipment_id
+                WHERE i.order_id = ? AND s.direction = 'outbound' LIMIT 1
+                """,
+                (order_id,),
+            ).fetchone()
+            if outbound:
+                raise HTTPException(status_code=409, detail="订单已有出库记录，不能整单取消")
             line_rows = conn.execute(
                 "SELECT id, status FROM items WHERE order_id = ?",
                 (order_id,),

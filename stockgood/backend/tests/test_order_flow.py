@@ -93,6 +93,8 @@ class OrderLifecycleTests(IsolatedDbTestCase):
         self.assertIsNotNone(latest)
         assert latest is not None
         self.assertEqual(latest["action_type"], "create_outbound_batch")
+        self.assertEqual(latest["flow_from"], "仓内库存")
+        self.assertEqual(latest["flow_to"], f"出库批次 #{batch['id']}")
         action_log_svc.undo(latest["id"])
         self.assertEqual(orders_svc.get_order(order["id"])["status"], "in_stock")
         for iid in item_ids:
@@ -127,6 +129,10 @@ class OrderLifecycleTests(IsolatedDbTestCase):
         self.assertIsNotNone(latest)
         assert latest is not None
         self.assertEqual(latest["action_type"], "confirm_shipment")
+        self.assertEqual(
+            [(row["flow_from"], row["flow_to"]) for row in action_log_svc.list_logs(3)],
+            [("入库在途", "仓内库存"), ("已下单", "入库在途"), (None, None)],
+        )
         action_log_svc.undo(latest["id"])
 
         self.assertEqual(
@@ -161,12 +167,64 @@ class OrderLifecycleTests(IsolatedDbTestCase):
             ],
         )
         self.assertAlmostEqual(updated["goods_receivable_cny"], 175.0)
-        self.assertEqual(_item_status(item_ids[0]), "outbound_shipped")
-        with get_conn() as conn:
-            qty = conn.execute(
-                "SELECT qty FROM items WHERE id = ?", (item_ids[0],)
-            ).fetchone()["qty"]
-        self.assertEqual(int(qty), 1)
+        line = next(line for line in orders_svc.get_order(order["id"])["lines"] if line["id"] == item_ids[0])
+        self.assertEqual((line["status"], line["qty"], line["stock_qty"]), ("in_stock", 2, 1))
+
+    def test_split_same_line_across_parcels_and_batches(self) -> None:
+        order = orders_svc.create_order(OrderCreate(
+            order_ref="SPLIT-001", shop="test-shop", shipping_fee=500, exchange_rate=0.05,
+            lines=[LineCreate(name="Split SKU", qty=10, unit_cost=1000, barcode="000111")],
+        ))
+        iid = order["lines"][0]["id"]
+        inbound = shipments_svc.create_inbound_for_order(order["id"], "", "other", [iid])
+        shipments_svc.confirm_shipment(inbound["id"])
+        stock_box = boxes_svc.combine_orders(order_ids=[order["id"]], note="SPLIT")
+
+        def parcel(no, qty):
+            return {"box_no": no, "tracking_no": f"SPLIT-OUT-{no}", "items": [{"item_id": iid, "qty": qty}]}
+
+        def line():
+            return orders_svc.get_order(order["id"])["lines"][0]
+
+        with self.assertRaises(HTTPException):
+            outbound_svc.create_batch([parcel(1, 6), parcel(2, 5)])
+        self.assertEqual(line()["stock_qty"], 10)
+
+        first = outbound_svc.create_batch([parcel(1, 4), parcel(2, 3)])
+        self.assertEqual([box["items"][0]["qty"] for box in first["boxes"]], [4, 3])
+        self.assertEqual((first["goods_jpy"], first["order_shipping_jpy"]), (7000, 500))
+        self.assertEqual((line()["qty"], line()["stock_qty"], line()["status"]), (10, 3, "in_stock"))
+        matching_box = next(box for box in boxes_svc.list_boxes() if box["id"] == stock_box["id"])
+        self.assertEqual(matching_box["orders"][0]["lines"][0]["qty"], 3)
+
+        outbound_svc.confirm_batch(first["id"])
+        self.assertEqual(line()["status"], "in_stock")
+        second = outbound_svc.create_batch([parcel(3, 3)])
+        self.assertEqual((second["goods_jpy"], second["order_shipping_jpy"]), (3000, 0))
+        self.assertEqual((line()["stock_qty"], line()["status"]), (0, "outbound_shipped"))
+
+        outbound_svc.confirm_batch(second["id"])
+        self.assertEqual(line()["status"], "delivered")
+        action_log_svc.undo(action_log_svc.get_latest_undoable()["id"])
+        self.assertEqual(line()["status"], "outbound_shipped")
+        action_log_svc.undo(action_log_svc.get_latest_undoable()["id"])
+        self.assertEqual((line()["stock_qty"], line()["status"]), (3, "in_stock"))
+
+    def test_packing_excel_uses_per_parcel_quantity(self) -> None:
+        from io import BytesIO
+
+        from openpyxl import load_workbook
+
+        order = make_priced_in_stock_order(order_ref="PACKING-SPLIT")
+        iid = order["lines"][0]["id"]
+        boxes = [
+            {"box_no": i, "tracking_no": f"PACKING-{i}", "items": [{"item_id": iid, "qty": 1}]}
+            for i in (1, 2)
+        ]
+        batch = outbound_svc.create_batch(boxes)
+        wb = load_workbook(BytesIO(outbound_svc.export_packing_xlsx(batch_id=batch["id"])))
+        self.assertEqual([row[5] for row in wb["装箱明细"].values][1:], [1, 1])
+        self.assertEqual([row[2] for row in wb["小包汇总"].values][1:], [1, 1])
 
     def test_add_to_box_rejects_order_already_in_another_box(self) -> None:
         orders = []

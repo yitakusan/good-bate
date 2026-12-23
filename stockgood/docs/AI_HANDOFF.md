@@ -1,6 +1,6 @@
 # Stockgood AI Handoff
 
-新会话的第一份地图. 原地图日期: 2026-10-14. 产品版本: **0.13.1**; 较新修改以 `docs/CHANGELOG_AI.md` 和实际代码为准.
+新会话的第一份地图. 原地图日期: 2026-10-14. 正式版: **0.16.0**; 较新修改以 `docs/CHANGELOG_AI.md` 和实际代码为准.
 
 本文件只记决策和路径. 细节以 `docs/CODE_INDEX.md` 的单个 FEATURE 为准, 原因以 `docs/CHANGELOG_AI.md` 为准. 不要把这里的摘要当成比代码更新的事实.
 
@@ -29,7 +29,8 @@ Effort 规则在 `AGENTS.md`. 单 FEATURE 常规改动用 Medium 或 High. 不�
 
 | 项 | 值 |
 |---|---|
-| 版本 | `0.13.1`, 落点: `VERSION`, `backend/app/main.py` 的 `APP_VERSION`, `frontend/package.json` |
+| 版本 | `0.16.0`, 落点: `VERSION`, `backend/app/main.py` 的 `APP_VERSION`, `frontend/package.json` |
+| 分包测试 | http://127.0.0.1:8017/packing , 专用影子库 `backend/data/stockgood.parcels-trial.sqlite` , 沿用该地址上的浏览器草稿 |
 | 界面 | http://localhost:5174 |
 | API | http://localhost:8002 , 文档 http://localhost:8002/docs |
 | 生产库 | `backend/data/stockgood.sqlite` (`STOCKGOOD_DB_MODE=production`, `start.bat` 默认) |
@@ -55,7 +56,7 @@ cd backend
 
 ## 3. 业务逻辑地图
 
-单团队库存. 核心是订单 + 明细行. 不保存客户档案和地址. 不做自动下单, 不做真实支付, 不做多租户.
+单团队库存. 核心是订单 + 明细行. 保存发货收件人（姓名、电话、地址，表 recipients，2026-12-12 用户决定）, 不做客户档案. 不做自动下单, 不做真实支付, 不做多租户.
 
 货品状态 (`items.status`): `ordered` 已下单, `inbound_shipped` 已发往仓库, `in_stock` 在库, `outbound_shipped` 已发往用户, `delivered` 已签收, `cancelled` 取消. 订单状态由明细最慢状态汇总. 旧值 `in_transit` 启动时迁成 `inbound_shipped`.
 
@@ -66,7 +67,7 @@ cd backend
 3. 库存订单 (也可由抓取导入或模板加购付款后生成). 一单一汇率, 手填, 不实时查汇.
 4. 进库: 选一笔订单, `POST /api/orders/{id}/inbound`, 确认到仓后在库. 通用 `POST /api/shipments` 不是进库 UI 的路径.
 5. 库存合箱: 不改货品状态, 与出库分箱分开.
-6. 出库批次: 一批多箱, 可合多单, 不支持部分出库. 每箱独立运单号和运费 JPY. 创建时锁定货款应收 CNY. 未签收前可编辑并重算货款.
+6. 出库批次: 一批多箱, 可合多单, 支持按件拆成多个小包及分批发出. 每箱独立运单号和运费 JPY. 创建时锁定货款应收 CNY. 未签收前可编辑并重算货款.
 7. 确认整批签收.
 
 双编号: 全站 `request_code` `SG-0001...` (员工台账) + 账户 `account_order_no` `SGuid-0001...` (用户端只显示账户流水).
@@ -130,6 +131,7 @@ cd backend
 | OUTBOUND_BATCH | 库存 / 出库 | `App.tsx` `outbound` | `/api/outbound-batches` | `outbound_batches.py` |
 | INV_EXPORT | 出库「导出 INV」 | `downloadOutboundInv` | `GET .../inv.xlsx`, `POST .../preview-inv.xlsx` | `inv_template.py`, 模板 `backend/data/templates/inv_fit_shipping.xlsx` |
 | SF_EXPORT | 出库「导出 SF」 | `downloadOutboundSf` | `GET .../sf.xlsx`, `POST .../preview-sf.xlsx` | `sf_template.py`, 模板 `sf_export.xlsx` |
+| GROCERY_EXPORT | 分包工作台和出库「导出杂货模板」 | `openGroceryExport` | `GET .../grocery.xlsx`, `POST .../preview-grocery.xlsx` | `grocery_template.py`, 模板 `grocery_export.xlsx` |
 | FEE_DETAIL | 出库「费用明细 Excel」 | `downloadOutboundFeeDetail` | `GET .../fee-detail.xlsx` | `outbound_batches.py`, 模板 `fee_detail.xlsx`. 财务可下, 仓库 403 |
 | FINANCE | 账目 / 财务; 出库上的运费收款 | `App.tsx` `finance` | `GET /api/finance/summary`, `PATCH .../finance` | `finance.py` |
 | APPLY_STATS | 账目 / 统计 | `App.tsx` `reports` | `GET /api/reports/apply` | `apply_stats.py` |
