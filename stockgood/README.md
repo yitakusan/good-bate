@@ -92,6 +92,7 @@ deploy/            Docker / systemd
 |---|---|
 | `frontend/src/App.tsx` | 员工主界面（侧边分区导航、多 Tab，无独立出库页文件） |
 | `frontend/src/HomeDesk.tsx` | 员工主页 `/` |
+| `frontend/src/ui.tsx` | 员工页面共用的菜单、操作条、月份选择 |
 | `frontend/src/staff-ui.css` | 员工后台护眼配色、侧边导航与响应式样式 |
 | `frontend/src/ApplyPage.tsx` | 顾客申请 `/apply` |
 | `frontend/src/MePage.tsx` | 客户门户 `/me` |

@@ -98,7 +98,7 @@ function orderedUnits(orders: Order[]) {
 }
 
 /** 预计发货时间已经整段过去, 例如 12 月上旬在 12 月 11 日算过期. */
-function isPastDue(order: Order, today: Date) {
+export function isPastDue(order: Order, today: Date) {
   const month = orderMonth(order);
   if (!month) return false;
   const [year, monthNo] = month.split("-").map(Number);

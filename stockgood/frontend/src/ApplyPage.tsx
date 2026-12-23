@@ -474,6 +474,26 @@ export default function ApplyPage() {
     }
   }
 
+  const depositSummary = (
+    <dl className="apply-sum">
+      <div>
+        <dt>已选</dt>
+        <dd>{collectionPick.length} 款</dd>
+      </div>
+      <div>
+        <dt>商品合计</dt>
+        <dd>{formatYen(selectedDepositTotal.goods)}</dd>
+      </div>
+      <div className="is-main">
+        <dt>定金 {selectedDepositTotal.ratePct}%</dt>
+        <dd>{formatYen(selectedDepositTotal.deposit)}</dd>
+      </div>
+      {selectedDepositTotal.missing > 0 ? (
+        <p className="error">{selectedDepositTotal.missing} 款没填单价，填好才能提交。</p>
+      ) : null}
+    </dl>
+  );
+
   return (
     <div className="apply-page apply-page-wide">
       <header className="apply-hero">
@@ -678,11 +698,9 @@ export default function ApplyPage() {
                     <span>
                       <strong>{product.name}</strong>
                       <span className="muted">
-                        {" "}
-                        · {product.shop}
-                        {product.unit_cost != null
-                          ? ` · ¥${product.unit_cost}`
-                          : " · 无标价"}
+                        {[product.shop, product.unit_cost != null ? formatYen(product.unit_cost) : "没标价"]
+                          .filter(Boolean)
+                          .join("，")}
                       </span>
                     </span>
                   </label>
@@ -733,17 +751,7 @@ export default function ApplyPage() {
                 />
               </label>
             </div>
-            <div className="toolbar">
-              <span className="muted">
-                已选 {collectionPick.length} · 商品合计{" "}
-                {formatYen(selectedDepositTotal.goods)} · 定金{" "}
-                {selectedDepositTotal.ratePct}%{" "}
-                {formatYen(selectedDepositTotal.deposit)}
-                {selectedDepositTotal.missing > 0
-                  ? ` · ${selectedDepositTotal.missing} 件未填单价`
-                  : ""}
-              </span>
-            </div>
+            {depositSummary}
             <div className="collection-list">
               {collection.map((product, index) =>
                 collectionPick.includes(index) ? (
@@ -765,11 +773,9 @@ export default function ApplyPage() {
                       <span>
                         <strong>{product.name}</strong>
                         <span className="muted">
-                          {" "}
-                          · {product.shop}
-                          {product.unit_cost != null
-                            ? ` · ¥${product.unit_cost}`
-                            : " · 无标价"}
+                          {[product.shop, product.unit_cost != null ? formatYen(product.unit_cost) : "没标价"]
+                            .filter(Boolean)
+                            .join("，")}
                         </span>
                       </span>
                     </span>
@@ -863,13 +869,9 @@ export default function ApplyPage() {
           <p className="muted">还没有勾选商品。</p>
         ) : (
           <>
+            {depositSummary}
             <p className="muted">
-              ID编号 {contact.trim() || "—"} · 备注 {note.trim() || "—"}
-            </p>
-            <p>
-              商品合计 {formatYen(selectedDepositTotal.goods)} · 定金{" "}
-              {selectedDepositTotal.ratePct}%{" "}
-              {formatYen(selectedDepositTotal.deposit)}
+              ID编号：{contact.trim() || "没填"}　备注：{note.trim() || "没填"}
             </p>
             <div className="collection-list">
               {collection.map((product, index) => {
@@ -899,12 +901,13 @@ export default function ApplyPage() {
                       )}
                       <span>
                         <strong>{product.name}</strong>
-                        <span className="muted"> · {product.shop}</span>
+                        <span className="muted">{product.shop}</span>
                       </span>
                     </span>
                     <span className="apply-line-meta">
-                      ×{qty} · {formatYen(unit)}
-                      {barcode ? ` · JAN ${barcode}` : ""}
+                      <b>{qty} 件</b>
+                      <span>{formatYen(unit)}</span>
+                      {barcode ? <span>JAN {barcode}</span> : null}
                     </span>
                   </div>
                 );
@@ -955,6 +958,7 @@ export default function ApplyPage() {
               <div className="apply-order-row apply-order-row-deposit" key={req.request_code}>
                 <span className="apply-order-ref" title={req.name}>
                   {orderNo(req)}
+                  <small>{req.name}</small>
                 </span>
                 <span>{formatYen(req.deposit_amount)}</span>
                 <button

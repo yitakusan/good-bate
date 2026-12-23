@@ -9,7 +9,7 @@
 //
 // 各 Tab 用 FEATURE: 注释跳转（搜索 FEATURE: OUTBOUND_BATCH 等）
 // ============================================================
-import { FormEvent, type PointerEvent as ReactPointerEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, Fragment, type PointerEvent as ReactPointerEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import AuthPanel from "./AuthPanel";
 import {
@@ -119,8 +119,9 @@ import {
 import { batchScrapeDelayMs, waitForBatchScrape } from "./scrapeDelay";
 import ArrivalDesk from "./ArrivalDesk";
 import ForwarderImport from "./ForwarderImport";
-import HomeDesk, { HOME_BATCH_LIMIT, type HomeData, type OrderFilter } from "./HomeDesk";
+import HomeDesk, { HOME_BATCH_LIMIT, isPastDue, type HomeData, type OrderFilter } from "./HomeDesk";
 import Icon from "./icons";
+import { ActionBar, Menu, MonthPicker } from "./ui";
 
 type Tab =
   | "home"
@@ -190,8 +191,8 @@ const NAV_SECTIONS: {
     id: "ship",
     label: "发货",
     items: [
-      ["packing", "分包工作台", ""],
-      ["outbound", "出库", ""],
+      ["packing", "分包工作台", "扫码或点选商品，按实际装入的件数分成小包。"],
+      ["outbound", "出库", "核对小包、建出库批次，登记签收和收款。"],
     ],
   },
   {
@@ -252,6 +253,11 @@ const REQUEST_STATUS_LABEL: Record<OrderRequestStatus, string> = {
   submitted: "已提交",
   ordered: "已下单",
   rejected: "已拒绝",
+};
+/** 员工页面把「已提交」写成要做的事; 顾客页面仍显示「已提交」. */
+const STAFF_REQUEST_LABEL: Record<OrderRequestStatus, string> = {
+  ...REQUEST_STATUS_LABEL,
+  submitted: "等你下单",
 };
 const CART_SKIP_LABEL: Record<string, string> = {
   empty_url: "空链接",
@@ -796,6 +802,13 @@ const EMPTY_FORM = {
   lines: [EMPTY_LINE()] as DraftLine[],
 };
 
+const ROLE_LABEL: Record<UserRole, string> = {
+  admin: "管理员",
+  warehouse: "仓库",
+  finance: "财务",
+  customer: "顾客",
+};
+
 const PAYMENT_LABEL: Record<string, string> = {
   unpaid: "未收款",
   partial: "部分收款",
@@ -810,9 +823,12 @@ function parsePositiveRate(raw: string): number | null {
   return n;
 }
 
+const MONEY = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
+
+/** 金额只加千分位, 单位由旁边的文字写明 (日元 / 元). */
 function moneyText(value: number | null | undefined, empty = "—") {
   if (value == null || Number.isNaN(Number(value))) return empty;
-  return String(value);
+  return MONEY.format(Number(value));
 }
 
 function currentYearMonth() {
@@ -822,7 +838,14 @@ function currentYearMonth() {
 
 function formatDate(value: string | null) {
   if (!value) return "—";
-  return new Date(value).toLocaleString("zh-CN", { hour12: false });
+  return new Date(value).toLocaleString("zh-CN", {
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
 }
 
 function formatExpectedShip(
@@ -832,7 +855,7 @@ function formatExpectedShip(
   if (!value) return "—";
   const match = value.match(/^(\d{4})-(\d{2})/);
   const month = match ? `${match[1]}年${Number(match[2])}月` : value;
-  return period ? `${month}${PERIOD_LABEL[period]}` : `${month}発送予定`;
+  return period ? `${month}${PERIOD_LABEL[period]}` : month;
 }
 
 function errorText(error: unknown) {
@@ -918,7 +941,7 @@ export default function App() {
   const [shipMonthFilter, setShipMonthFilter] = useState("");
   const [q, setQ] = useState("");
   const [showCreate, setShowCreate] = useState(false);
-  const [orderSearchOpen, setOrderSearchOpen] = useState(false);
+  const [orderSort, setOrderSort] = useState<"stage" | "ship" | "ref">("stage");
   const [form, setForm] = useState(EMPTY_FORM);
   const [selectedOrderIds, setSelectedOrderIds] = useState<number[]>([]);
   const [expandedOrderIds, setExpandedOrderIds] = useState<number[]>([]);
@@ -969,6 +992,7 @@ export default function App() {
   >([]);
   const [inboundCarrier, setInboundCarrier] = useState<Carrier>("other");
   const [inboundTrackingNo, setInboundTrackingNo] = useState("");
+  const [inboundQ, setInboundQ] = useState("");
   const [preferredInboundOrderIds, setPreferredInboundOrderIds] = useState<
     number[]
   >([]);
@@ -983,6 +1007,8 @@ export default function App() {
   const [stockBoxes, setStockBoxes] = useState<StockBox[]>([]);
   const [inventoryBoxFilter, setInventoryBoxFilter] = useState<string>("all");
   const [inventoryQ, setInventoryQ] = useState("");
+  const [inventoryMissingOnly, setInventoryMissingOnly] = useState(false);
+  const [newBoxNote, setNewBoxNote] = useState("");
   const [mergeParentBoxId, setMergeParentBoxId] = useState("");
   const [addToBoxId, setAddToBoxId] = useState("");
   const [stockBoxNoteDraft, setStockBoxNoteDraft] = useState("");
@@ -1028,6 +1054,21 @@ export default function App() {
   const [batchEditBoxes, setBatchEditBoxes] = useState<BatchEditBox[]>([]);
   const [batchEditBusy, setBatchEditBusy] = useState(false);
 
+  /** 默认按进度排, 刚下单的在最前, 签收和取消的在最后; 各组里保持后端给的订单号顺序. */
+  const sortedOrders = useMemo(() => {
+    if (orderSort === "ref") return orders;
+    const stages = Object.keys(STATUS_LABEL);
+    const rank = (order: Order) =>
+      orderSort === "ship" ? order.expected_ship_at || "9999" : String(stages.indexOf(order.status));
+    return orders.slice().sort((a, b) => rank(a).localeCompare(rank(b)));
+  }, [orders, orderSort]);
+  const collectionUnits = collectionPick.reduce(
+    (total, index) => total + Math.max(1, Number(collectionQty[index]) || 1), 0);
+  const collectionGoods = collectionPick.reduce((total, index) => {
+    const price = Number((collectionPrice[index] || "").trim() || collection[index]?.unit_cost || 0);
+    return total + (price || 0) * Math.max(1, Number(collectionQty[index]) || 1);
+  }, 0);
+
   const inboundLines = useMemo(
     () =>
       orders.flatMap((order) =>
@@ -1035,6 +1076,18 @@ export default function App() {
       ),
     [orders],
   );
+  const inboundGroups = useMemo(() => {
+    const term = inboundQ.trim().toLowerCase();
+    const groups = groupLines(inboundLines);
+    if (!term) return groups;
+    return groups.filter(([, group]) =>
+      group.orderRef.toLowerCase().includes(term) ||
+      group.lines.some((line) =>
+        [line.name, line.shop, line.ip, line.barcode].some((text) => (text || "").toLowerCase().includes(term))));
+  }, [inboundLines, inboundQ]);
+  const inboundPickedOrders = new Set(
+    inboundLines.filter((line) => selectedInboundIds.includes(line.id)).map((line) => line.order_id),
+  ).size;
   const [packingQuery, setPackingQuery] = useState("");
   const [packingSourceBox, setPackingSourceBox] = useState("");
   const [packingItemId, setPackingItemId] = useState("");
@@ -1080,6 +1133,7 @@ export default function App() {
   const [outboundSubmitting, setOutboundSubmitting] = useState(false);
   const packingSearchRef = useRef<HTMLInputElement>(null);
   const parcelImportRef = useRef<HTMLInputElement>(null);
+  const forwarderFileRef = useRef<HTMLInputElement>(null);
   const [productPreview, setProductPreview] = useState<{ src: string; name: string } | null>(null);
   const productPreviewDialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -1317,7 +1371,6 @@ export default function App() {
     setShopFilter(next.shop);
     setShipMonthFilter(next.month);
     setQ(next.q);
-    if (next.month || next.q) setOrderSearchOpen(true);
     goToTab("orders");
     // 只换了关键词时，筛选的 effect 不会触发，这里直接载入。
     if (!reloads) void loadOrders(next).catch((err) => setError(errorText(err)));
@@ -1367,7 +1420,7 @@ export default function App() {
       if (tab === "inventory" || tab === "packing") await loadInventory();
       if (tab === "outbound") await loadOutbound();
       if (tab === "logs") setLogs(await fetchActionLogs(80));
-      if (tab === "users" && authUser?.role === "admin") {
+      if (tab === "users" && chrome?.user?.role === "admin") {
         setUsers(await fetchUsers());
       }
     } catch (err) {
@@ -1535,19 +1588,6 @@ export default function App() {
       window.removeEventListener("focus", onVisible);
     };
   }, []);
-
-  async function onSearch(event: FormEvent) {
-    event.preventDefault();
-    setLoading(true);
-    setError("");
-    try {
-      await loadOrders();
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setLoading(false);
-    }
-  }
 
   function updateDraftLine(index: number, patch: Partial<DraftLine>) {
     setForm((current) => ({
@@ -2322,33 +2362,25 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
     );
   }
 
+  async function onSaveStockBoxNote() {
+    if (!selectedInventoryBox) return;
+    try {
+      const box = await updateStockBox(selectedInventoryBox.id, { note: stockBoxNoteDraft.trim() });
+      setMessage(`已更新库存箱 #${box.box_no} 备注`);
+      setStockBoxes(await fetchStockBoxes());
+      setStockBoxNoteDraft(box.note || "");
+    } catch (err) {
+      setError(errorText(err));
+    }
+  }
+
   async function onCombineInventoryOrders() {
-    const note = stockBoxNoteDraft.trim();
-    const viewingBoxId = Number(inventoryBoxFilter);
-    const viewingBox =
-      inventoryBoxFilter !== "all" &&
-      inventoryBoxFilter !== "unboxed" &&
-      Number.isFinite(viewingBoxId) &&
-      viewingBoxId > 0
-        ? viewingBoxId
-        : null;
+    const note = newBoxNote.trim();
     const targetBoxId = Number(addToBoxId);
     const hasTarget =
       Number.isFinite(targetBoxId) && targetBoxId > 0 && Boolean(addToBoxId);
 
-    // No new orders: if viewing a box, just save its note
     if (selectedInventoryOrderIds.length < 1) {
-      if (viewingBox != null) {
-        try {
-          const box = await updateStockBox(viewingBox, { note });
-          setMessage(`已更新库存箱 #${box.box_no} 备注`);
-          setStockBoxes(await fetchStockBoxes());
-          setStockBoxNoteDraft(box.note || "");
-        } catch (err) {
-          setError(errorText(err));
-        }
-        return;
-      }
       setError("请先勾选要合箱的在库订单");
       return;
     }
@@ -2363,19 +2395,15 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
           setError("所选订单均已合箱；请勾选未合箱订单，或先移出后再加入");
           return;
         }
-        let box = await addStockBoxOrders(targetBoxId, freeIds);
-        if (note) {
-          box = await updateStockBox(box.id, { note });
-        }
+        const box = await addStockBoxOrders(targetBoxId, freeIds);
         const skipped = selectedInventoryOrderIds.length - freeIds.length;
         setSelectedInventoryOrderIds([]);
         setAddToBoxId("");
-        setStockBoxNoteDraft("");
+        setNewBoxNote("");
         setMessage(
           `已合入库存箱 #${box.box_no}：${freeIds.length} 单`
             + (skipped > 0 ? `（跳过 ${skipped} 单已合箱）` : "")
-            + ` · 现 ${box.order_count} 单 / ${box.item_count} 行`
-            + (note ? " · 备注已保存" : ""),
+            + ` · 现 ${box.order_count} 单 / ${box.item_count} 行`,
         );
         setStockBoxes(await fetchStockBoxes());
         return;
@@ -2384,11 +2412,12 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
       // No target → create / combine into a new shared box
       const box = await combineStockBox({
         order_ids: selectedInventoryOrderIds,
-        note,
+        // 后端会用这里的备注覆盖原箱备注, 没填新的就把原来的带回去
+        note: note || combineTarget?.note || "",
       });
       setSelectedInventoryOrderIds([]);
       setAddToBoxId("");
-      setStockBoxNoteDraft("");
+      setNewBoxNote("");
       setMessage(
         `已合箱：库存箱 #${box.box_no}（${box.order_count} 单 / ${box.item_count} 行）`
           + (note ? ` · 备注已保存` : ""),
@@ -3091,7 +3120,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
         <label>快递单号
           <input value={box.tracking_no} onChange={(e) => updateDraftBox(index, { tracking_no: e.target.value })} />
         </label>
-        <label>运费 (JPY)
+        <label>运费（日元）
           <input type="number" min={0} step={1} value={box.freight_jpy}
             onChange={(e) => updateDraftBox(index, { freight_jpy: e.target.value })} />
         </label>
@@ -3991,8 +4020,16 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
     }
   }
 
+  const inventoryGroupsAll = useMemo(() => groupLines(stockLines), [stockLines]);
+  /** 勾选里已经有合箱的订单时, 后端会合到编号最小的那个箱子. */
+  const combineTarget = stockBoxes
+    .filter((box) => box.order_ids.some((id) => selectedInventoryOrderIds.includes(id)))
+    .sort((a, b) => a.id - b.id)[0];
   const filteredInventoryGroups = useMemo(() => {
-    let groups = groupLines(stockLines);
+    let groups = inventoryGroupsAll;
+    if (inventoryMissingOnly) {
+      groups = groups.filter(([, group]) => group.lines.some((line) => !(line.barcode || "").trim()));
+    }
     if (inventoryBoxFilter === "unboxed") {
       groups = groups.filter(([orderId]) => !stockBoxByOrderId.has(orderId));
     } else if (inventoryBoxFilter !== "all") {
@@ -4042,7 +4079,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
         return hay.includes(q);
       });
     });
-  }, [stockLines, inventoryBoxFilter, stockBoxByOrderId, inventoryQ, stockBoxes]);
+  }, [inventoryGroupsAll, inventoryMissingOnly, inventoryBoxFilter, stockBoxByOrderId, inventoryQ, stockBoxes]);
 
   const selectedInventoryBox = useMemo(() => {
     if (inventoryBoxFilter === "all" || inventoryBoxFilter === "unboxed") {
@@ -4106,6 +4143,11 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
     ...(tabAllowed("packing", authUser?.role) ? readPackingLogs(warehouseId) : [])
       .map((log) => ({ ...log, draft: true as const })),
   ].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)).slice(0, 80) : [];
+
+  /** 看全部时把要处理的放前面, 各组里保持后端的新旧顺序. */
+  const REQUEST_ORDER: OrderRequestStatus[] = ["submitted", "pending_payment", "ordered", "rejected"];
+  const sortedRequests = orderRequests.slice().sort((a, b) =>
+    REQUEST_ORDER.indexOf(a.status) - REQUEST_ORDER.indexOf(b.status));
 
   const navCounts: Partial<Record<Tab, number>> = {
     requests: submittedRequests,
@@ -4557,25 +4599,152 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
           ))}
         </div>
       )}
-      {tab === "orders" && (
-        <section className="panel">
-          <form className="toolbar" onSubmit={onSearch}>
+      {tab === "orders" && showCreate && (
+        <form className="panel order-form" onSubmit={onCreateOrder}>
+          <header className="section-head">
+            <h2>登记订单</h2>
+            <button type="button" className="btn btn-quiet" onClick={() => setShowCreate(false)}>收起</button>
+          </header>
+          <div className="form-grid">
+            <label>订单号<input value={form.order_ref} onChange={(e) => setForm({ ...form, order_ref: e.target.value })} /></label>
+            <label>店铺<input value={form.shop} onChange={(e) => setForm({ ...form, shop: e.target.value })} /></label>
+            <label>预计发货月<input type="month" value={form.expected_ship_at} onChange={(e) => setForm({ ...form, expected_ship_at: e.target.value })} /></label>
+            <label>上中下旬<select value={form.expected_ship_period} disabled={!form.expected_ship_at} onChange={(e) => setForm({ ...form, expected_ship_period: e.target.value as "" | ExpectedShipPeriod })}><option value="">整月</option><option value="early">上旬</option><option value="mid">中旬</option><option value="late">下旬</option></select></label>
+            <label>
+              下单汇率
+              <input
+                type="number"
+                min={0}
+                step="0.0001"
+                value={form.exchange_rate}
+                placeholder="如 0.048"
+                onChange={(e) => setForm({ ...form, exchange_rate: e.target.value })}
+              />
+            </label>
+            <label>
+              整单运费（日元）
+              <input
+                type="number"
+                min={0}
+                step="1"
+                value={form.shipping_fee}
+                onChange={(e) => setForm({ ...form, shipping_fee: e.target.value })}
+              />
+            </label>
+            <label>
+              下单数量
+              <input
+                type="number"
+                min={1}
+                value={form.order_qty}
+                placeholder="留空按商品件数"
+                onChange={(e) => setForm({ ...form, order_qty: e.target.value })}
+              />
+            </label>
+            <label>订单截图网址<input value={form.order_image_url} onChange={(e) => setForm({ ...form, order_image_url: e.target.value })} /></label>
+            <label className="full">备注<textarea rows={2} value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} /></label>
+          </div>
+          <div className="draft-lines">
+            {form.lines.map((line, index) => (
+              <fieldset className="draft-line" key={index}>
+                <legend>商品 {index + 1}</legend>
+                <div className="form-grid">
+                  <label className="wide">
+                    商品名称 *
+                    <input
+                      required
+                      value={line.name}
+                      onChange={(e) => updateDraftLine(index, { name: e.target.value })}
+                    />
+                  </label>
+                  <label>
+                    数量
+                    <input
+                      type="number"
+                      min={1}
+                      value={line.qty}
+                      onChange={(e) => updateDraftLine(index, { qty: e.target.value })}
+                    />
+                  </label>
+                  <label>
+                    单价（日元）
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={line.unit_cost}
+                      onChange={(e) => updateDraftLine(index, { unit_cost: e.target.value })}
+                    />
+                  </label>
+                  <label>
+                    IP / 作品
+                    <input
+                      value={line.ip}
+                      onChange={(e) => updateDraftLine(index, { ip: e.target.value })}
+                    />
+                  </label>
+                  <label>
+                    图片网址
+                    <input
+                      value={line.image_url}
+                      onChange={(e) => updateDraftLine(index, { image_url: e.target.value })}
+                    />
+                  </label>
+                  <label className="wide">
+                    商品链接
+                    <input
+                      value={line.source_url}
+                      onChange={(e) => updateDraftLine(index, { source_url: e.target.value })}
+                    />
+                  </label>
+                </div>
+                {form.lines.length > 1 && (
+                  <button
+                    type="button"
+                    className="btn btn-quiet btn-danger"
+                    onClick={() =>
+                      setForm((current) => ({
+                        ...current,
+                        lines: current.lines.filter((_, i) => i !== index),
+                      }))
+                    }
+                  >
+                    删除这件商品
+                  </button>
+                )}
+              </fieldset>
+            ))}
+          </div>
+          <div className="form-foot">
             <button
               type="button"
               className="btn"
-              onClick={() => setOrderSearchOpen((open) => !open)}
+              onClick={() =>
+                setForm((current) => ({
+                  ...current,
+                  lines: [...current.lines, EMPTY_LINE()],
+                }))
+              }
             >
-              {orderSearchOpen ? "收起筛选" : "筛选"}
+              再加一件商品
             </button>
-            {orderSearchOpen ? (
-              <>
-            <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
-              <option value="">全部状态</option>
-              {Object.entries(STATUS_LABEL).map(([value, label]) => (
-                <option key={value} value={value}>{label}</option>
-              ))}
-            </select>
-            <select value={shopFilter} onChange={(e) => setShopFilter(e.target.value)}>
+            <button className="btn btn-primary">保存订单（{form.lines.length} 款）</button>
+          </div>
+        </form>
+      )}
+      {tab === "orders" && (
+        <section className="panel">
+          <div className="filter-bar">
+            {q.trim() && (
+              <button type="button" className="filter-chip" title="清除搜索" onClick={() => {
+                setGlobalQ("");
+                setQ("");
+                void loadOrders({ status: statusFilter, shop: shopFilter, month: shipMonthFilter, q: "" })
+                  .catch((err) => setError(errorText(err)));
+              }}>
+                搜索「{q.trim()}」<Icon name="close" size={14} />
+              </button>
+            )}
+            <select aria-label="店铺" value={shopFilter} onChange={(e) => setShopFilter(e.target.value)}>
               <option value="">全部店铺</option>
               {shops.map((shop) => <option key={shop}>{shop}</option>)}
             </select>
@@ -4587,217 +4756,52 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
                 onChange={(e) => setShipMonthFilter(e.target.value)}
               />
             </label>
-            <button
-              type="button"
-              className={`btn${shipMonthFilter === currentYearMonth() ? " btn-primary" : ""}`}
-              onClick={() => setShipMonthFilter(currentYearMonth())}
-            >
-              本月
-            </button>
-            {shipMonthFilter && (
-              <button type="button" className="btn" onClick={() => setShipMonthFilter("")}>
-                清除月份
+            {shipMonthFilter ? (
+              <button type="button" className="btn btn-quiet" onClick={() => setShipMonthFilter("")}>不限月份</button>
+            ) : (
+              <button type="button" className="btn btn-quiet" onClick={() => setShipMonthFilter(currentYearMonth())}>本月</button>
+            )}
+            <label className="inline-filter">
+              排序
+              <select value={orderSort} onChange={(e) => setOrderSort(e.target.value as typeof orderSort)}>
+                <option value="stage">按进度</option>
+                <option value="ship">按预计发货</option>
+                <option value="ref">按订单号</option>
+              </select>
+            </label>
+            {!showCreate && (
+              <button className="btn bar-end" type="button" onClick={() => setShowCreate(true)}>
+                <Icon name="plus" size={16} />登记订单
               </button>
             )}
-            <input
-              type="search"
-              placeholder="搜索订单号 / 名称 / 店铺 / IP / 条形码"
-              value={q}
-              onChange={(e) => setQ(e.target.value)}
-            />
-            <button className="btn" type="submit">搜索</button>
-              </>
-            ) : null}
-            <button
-              className="btn btn-primary"
-              type="button"
-              onClick={() => setShowCreate((value) => !value)}
-            >
-              {showCreate ? "收起" : "登记订单"}
-            </button>
-          </form>
-          <p className="muted">{orders.length} 个订单</p>
-          {showCreate && (
-            <form className="create-box" onSubmit={onCreateOrder}>
-              <div className="form-grid">
-                <label>订单号<input value={form.order_ref} onChange={(e) => setForm({ ...form, order_ref: e.target.value })} /></label>
-                <label>店铺<input value={form.shop} onChange={(e) => setForm({ ...form, shop: e.target.value })} /></label>
-                <label>
-                  下单数量
-                  <input
-                    type="number"
-                    min={1}
-                    value={form.order_qty}
-                    placeholder="可留空=数量合计"
-                    onChange={(e) => setForm({ ...form, order_qty: e.target.value })}
-                  />
-                </label>
-                <label>
-                  运费（JPY）
-                  <input
-                    type="number"
-                    min={0}
-                    step="1"
-                    value={form.shipping_fee}
-                    placeholder="整单运费"
-                    onChange={(e) => setForm({ ...form, shipping_fee: e.target.value })}
-                  />
-                </label>
-                <label>
-                  下单汇率
-                  <input
-                    type="number"
-                    min={0}
-                    step="0.0001"
-                    value={form.exchange_rate}
-                    placeholder="如 0.048"
-                    onChange={(e) =>
-                      setForm({ ...form, exchange_rate: e.target.value })
-                    }
-                  />
-                </label>
-                <label>订单截图 URL<input value={form.order_image_url} onChange={(e) => setForm({ ...form, order_image_url: e.target.value })} /></label>
-                <label>预计发货月<input type="month" value={form.expected_ship_at} onChange={(e) => setForm({ ...form, expected_ship_at: e.target.value })} /></label>
-                <label>上中下旬<select value={form.expected_ship_period} disabled={!form.expected_ship_at} onChange={(e) => setForm({ ...form, expected_ship_period: e.target.value as "" | ExpectedShipPeriod })}><option value="">整月</option><option value="early">上旬</option><option value="mid">中旬</option><option value="late">下旬</option></select></label>
-                <label className="full">备注<textarea value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} /></label>
-              </div>
-              <div className="draft-lines">
-                <div className="toolbar">
-                  <strong>明细行（一单可多品）</strong>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() =>
-                      setForm((current) => ({
-                        ...current,
-                        lines: [...current.lines, EMPTY_LINE()],
-                      }))
-                    }
-                  >
-                    添加一行
-                  </button>
-                </div>
-                {form.lines.map((line, index) => (
-                  <div className="draft-line" key={index}>
-                    <div className="draft-line-head">
-                      <span>第 {index + 1} 行</span>
-                      {form.lines.length > 1 && (
-                        <button
-                          type="button"
-                          className="btn btn-danger"
-                          onClick={() =>
-                            setForm((current) => ({
-                              ...current,
-                              lines: current.lines.filter((_, i) => i !== index),
-                            }))
-                          }
-                        >
-                          删除
-                        </button>
-                      )}
-                    </div>
-                    <div className="form-grid">
-                      <label className="full">
-                        货品名称 *
-                        <input
-                          required
-                          value={line.name}
-                          onChange={(e) => updateDraftLine(index, { name: e.target.value })}
-                        />
-                      </label>
-                      <label>
-                        数量
-                        <input
-                          type="number"
-                          min={1}
-                          value={line.qty}
-                          onChange={(e) => updateDraftLine(index, { qty: e.target.value })}
-                        />
-                      </label>
-                      <label>
-                        单价
-                        <input
-                          type="number"
-                          step="0.01"
-                          value={line.unit_cost}
-                          onChange={(e) => updateDraftLine(index, { unit_cost: e.target.value })}
-                        />
-                      </label>
-                      <label>
-                        IP / 作品
-                        <input
-                          value={line.ip}
-                          onChange={(e) => updateDraftLine(index, { ip: e.target.value })}
-                        />
-                      </label>
-                      <label>
-                        货品图片 URL
-                        <input
-                          value={line.image_url}
-                          onChange={(e) => updateDraftLine(index, { image_url: e.target.value })}
-                        />
-                      </label>
-                      <label className="full">
-                        原链接
-                        <input
-                          value={line.source_url}
-                          onChange={(e) => updateDraftLine(index, { source_url: e.target.value })}
-                        />
-                      </label>
-                    </div>
-                  </div>
-                ))}
-              </div>
-              <button className="btn btn-primary">保存订单（{form.lines.length} 行）</button>
-            </form>
-          )}
-          {orders.length > 0 && (
-            <div className="toolbar order-select-bar">
-              <label className="check-inline">
-                <input
-                  type="checkbox"
-                  checked={
-                    orders.length > 0 &&
-                    orders.every((order) => selectedOrderIds.includes(order.id))
-                  }
-                  onChange={(e) =>
-                    setSelectedOrderIds(
-                      e.target.checked ? orders.map((order) => order.id) : [],
-                    )
-                  }
-                />
-                全选
-              </label>
-              <span className="muted">已选 {selectedOrderIds.length} / {orders.length}</span>
-              <button type="button" className="btn" onClick={() => setSelectedOrderIds([])}>
-                清空勾选
-              </button>
-              <button type="button" className="btn" onClick={sendSelectedToInbound}>
-                进库所选
-              </button>
-              <button type="button" className="btn btn-danger" onClick={() => void onCancelSelectedOrders()}>
-                取消所选
-              </button>
-            </div>
-          )}
+          </div>
           <div className="order-table">
             <div className="order-table-head">
-              <span />
-              <span>订单号</span>
-              <span>状态</span>
-              <span>店铺</span>
-              <span>IP</span>
-              <span>汇率</span>
-              <span>商品¥</span>
-              <span>运费¥</span>
-              <span>合计¥/CNY</span>
-              <span>预计发货</span>
-              <span />
+              <input
+                type="checkbox"
+                aria-label="全选当前列表"
+                disabled={!orders.length}
+                checked={orders.length > 0 && orders.every((order) => selectedOrderIds.includes(order.id))}
+                onChange={(e) => setSelectedOrderIds(e.target.checked ? orders.map((order) => order.id) : [])}
+              />
+              <span>{orders.length} 个订单</span>
+              <span className="order-cell-shop">店铺 / IP</span>
+              <span className="order-cell-status">状态</span>
+              <span className="order-cell-goods">商品<small>日元</small></span>
+              <span className="order-cell-fee">运费<small>日元</small></span>
+              <span className="order-cell-total">合计<small>日元</small></span>
+              <span className="order-cell-rate">汇率</span>
+              <span className="order-cell-ship">预计发货</span>
+              <span className="order-row-actions" />
             </div>
-            {orders.length === 0 ? (
-              <div className="empty">暂无订单</div>
+            {sortedOrders.length === 0 ? (
+              <div className="empty">
+                {statusFilter || shopFilter || shipMonthFilter || q.trim()
+                  ? "没有符合条件的订单。换个状态，或清除店铺、月份和搜索。"
+                  : "还没有订单。用右上角「导入订单」抓取商品，或在这里登记。"}
+              </div>
             ) : (
-              orders.map((order) => (
+              sortedOrders.map((order) => (
                 <OrderCard
                   key={order.id}
                   order={order}
@@ -4816,6 +4820,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
                     void onUpdateLine(id, { product_kind })
                   }
                   onCancelLine={(id) => void onUpdateLine(id, { status: "cancelled" })}
+                  onPreview={showProductImage}
                   productKinds={productKinds}
                   onShippingFee={(fee) =>
                     void updateOrder(order.id, { shipping_fee: fee })
@@ -4836,6 +4841,14 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
               ))
             )}
           </div>
+          <ActionBar
+            show={orders.some((order) => selectedOrderIds.includes(order.id))}
+            label={`已选 ${orders.filter((order) => selectedOrderIds.includes(order.id)).length} 单`}
+            onClear={() => setSelectedOrderIds([])}
+          >
+            <button type="button" className="btn btn-danger" onClick={() => void onCancelSelectedOrders()}>取消订单</button>
+            <button type="button" className="btn btn-primary" onClick={sendSelectedToInbound}>去进库</button>
+          </ActionBar>
         </section>
       )}
 
@@ -4847,86 +4860,73 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
           [代码索引] docs/CODE_INDEX.md#feature-finance
           ============================================================ */}
       {tab === "finance" && (
-        <section className="panel">
-          <p className="muted">
-            本月下单按 ordered_at；本月出库按出库批次创建时间。货款 CNY =
-            日元 × 下单汇率；国际运费单独汇率。
-          </p>
-          <div className="toolbar">
-            <label>
-              月份
-              <input
-                type="month"
-                value={financeMonth}
-                onChange={(e) => setFinanceMonth(e.target.value)}
-              />
-            </label>
-            <button type="button" className="btn" onClick={() => void loadFinance()}>
-              刷新
-            </button>
+        <div className="page-stack">
+          <div className="page-bar">
+            <MonthPicker value={financeMonth} onChange={setFinanceMonth} />
+            <button type="button" className="btn btn-quiet" onClick={() => void loadFinance()}>刷新</button>
           </div>
           {!financeSummary ? (
-            <div className="empty">暂无财务数据</div>
+            <section className="panel"><div className="empty">{loading ? "正在读取…" : "这个月还没有账目。"}</div></section>
           ) : (
-            <div className="finance-grid">
-              <article className="finance-card">
-                <h3>本月下单（{financeSummary.month}）</h3>
-                <p>
-                  订单数 <strong>{financeSummary.ordered.order_count}</strong>
-                  {financeSummary.ordered.missing_rate_count > 0 && (
-                    <span className="muted">
-                      {" "}
-                      · {financeSummary.ordered.missing_rate_count} 单无汇率
-                    </span>
-                  )}
+            <div className="money-grid">
+              <section className="panel">
+                <h2>这个月下的单</h2>
+                <p className="money-main">
+                  <b className="num">{moneyText(financeSummary.ordered.total_jpy, "0")}</b> 日元
+                  <span>
+                    {financeSummary.ordered.total_cny != null
+                      ? `折合 ${moneyText(financeSummary.ordered.total_cny)} 元`
+                      : "还没有可折算的汇率"}
+                  </span>
                 </p>
-                <ul>
-                  <li>商品 JPY：{moneyText(financeSummary.ordered.goods_jpy, "0")}</li>
-                  <li>运费 JPY：{moneyText(financeSummary.ordered.shipping_jpy, "0")}</li>
-                  <li>合计 JPY：{moneyText(financeSummary.ordered.total_jpy, "0")}</li>
-                  <li>商品 CNY：{moneyText(financeSummary.ordered.goods_cny)}</li>
-                  <li>运费 CNY：{moneyText(financeSummary.ordered.shipping_cny)}</li>
-                  <li>
-                    合计 CNY：
-                    <strong>{moneyText(financeSummary.ordered.total_cny)}</strong>
-                  </li>
-                </ul>
-              </article>
-              <article className="finance-card">
-                <h3>本月出库（{financeSummary.month}）</h3>
-                <p>
-                  批次数 <strong>{financeSummary.outbound.batch_count}</strong>
+                <table className="money-table">
+                  <thead><tr><th scope="col">{financeSummary.ordered.order_count} 单</th><th scope="col">日元</th><th scope="col">元</th></tr></thead>
+                  <tbody>
+                    <tr><th scope="row">商品</th><td>{moneyText(financeSummary.ordered.goods_jpy, "0")}</td><td>{moneyText(financeSummary.ordered.goods_cny)}</td></tr>
+                    <tr><th scope="row">日本运费</th><td>{moneyText(financeSummary.ordered.shipping_jpy, "0")}</td><td>{moneyText(financeSummary.ordered.shipping_cny)}</td></tr>
+                    <tr className="is-total"><th scope="row">合计</th><td>{moneyText(financeSummary.ordered.total_jpy, "0")}</td><td>{moneyText(financeSummary.ordered.total_cny)}</td></tr>
+                  </tbody>
+                </table>
+                {financeSummary.ordered.missing_rate_count > 0 && (
+                  <p className="list-note is-warn">
+                    {financeSummary.ordered.missing_rate_count} 单没填下单汇率，没算进人民币合计。
+                    <button type="button" className="btn btn-quiet" onClick={() => openOrders({})}>去订单里补</button>
+                  </p>
+                )}
+                <p className="money-foot">按下单日期归到月份。人民币按每单自己的下单汇率折算。</p>
+              </section>
+              <section className="panel">
+                <h2>这个月出库的批次</h2>
+                <p className="money-main">
+                  应收 <b className="num">{moneyText(financeSummary.outbound.amount_receivable_cny, "0")}</b> 元
+                  <span>
+                    已收 {moneyText(financeSummary.outbound.amount_received_cny, "0")} 元，
+                    {(financeSummary.outbound.amount_unreceived_cny ?? 0) > 0
+                      ? <strong className="alert-text">还差 {moneyText(financeSummary.outbound.amount_unreceived_cny)} 元</strong>
+                      : "没有欠款"}
+                  </span>
                 </p>
-                <ul>
-                  <li>货款 JPY：{moneyText(financeSummary.outbound.goods_jpy, "0")}</li>
-                  <li>
-                    货款应收 CNY：
-                    {moneyText(financeSummary.outbound.goods_receivable_cny)}
-                  </li>
-                  <li>
-                    国际运费 CNY：{moneyText(financeSummary.outbound.freight_cny)}
-                  </li>
-                  <li>
-                    应收合计 CNY：
-                    <strong>
-                      {moneyText(financeSummary.outbound.amount_receivable_cny)}
-                    </strong>
-                  </li>
-                  <li>
-                    已收 CNY：
-                    {moneyText(financeSummary.outbound.amount_received_cny, "0")}
-                  </li>
-                  <li>
-                    未收 CNY：
-                    <strong>
-                      {moneyText(financeSummary.outbound.amount_unreceived_cny)}
-                    </strong>
-                  </li>
-                </ul>
-              </article>
+                <span className="home-meter" aria-hidden="true">
+                  <i style={{ width: `${financeSummary.outbound.amount_receivable_cny ? Math.min(100, (financeSummary.outbound.amount_received_cny / financeSummary.outbound.amount_receivable_cny) * 100) : 0}%` }} />
+                </span>
+                <table className="money-table">
+                  <thead><tr><th scope="col">{financeSummary.outbound.batch_count} 批</th><th scope="col">日元</th><th scope="col">元</th></tr></thead>
+                  <tbody>
+                    <tr><th scope="row">货款</th><td>{moneyText(financeSummary.outbound.goods_jpy, "0")}</td><td>{moneyText(financeSummary.outbound.goods_receivable_cny)}</td></tr>
+                    <tr><th scope="row">国际运费</th><td /><td>{moneyText(financeSummary.outbound.freight_cny)}</td></tr>
+                    <tr className="is-total"><th scope="row">应收合计</th><td /><td>{moneyText(financeSummary.outbound.amount_receivable_cny)}</td></tr>
+                  </tbody>
+                </table>
+                {tabAllowed("outbound", authUser?.role) && financeSummary.outbound.batch_count > 0 && (
+                  <button type="button" className="btn" onClick={() => { setOutboundView("history"); goToTab("outbound"); }}>
+                    看批次和登记收款
+                  </button>
+                )}
+                <p className="money-foot">按批次创建时间归到月份。国际运费用批次自己的运费汇率。</p>
+              </section>
             </div>
           )}
-        </section>
+        </div>
       )}
 
       {/* ============================================================
@@ -4937,128 +4937,92 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
           [代码索引] docs/CODE_INDEX.md#feature-apply_stats
           ============================================================ */}
       {tab === "reports" && (
-        <section className="panel">
-          <p className="muted">
-            按申请创建时间统计：日/月单量、热门链接、花费用户、商品 IP。全站流水 SG-0001…；用户端仅显示账户流水 SGuid-0001…。
-          </p>
-          <div className="toolbar">
-            <label>
-              周期
-              <select
-                value={reportPeriod}
-                onChange={(e) =>
-                  setReportPeriod(e.target.value as "day" | "month")
-                }
-              >
-                <option value="day">按日</option>
-                <option value="month">按月</option>
-              </select>
-            </label>
+        <div className="page-stack">
+          <div className="page-bar">
+            <div className="segmented" role="group" aria-label="统计周期">
+              {([["month", "按月"], ["day", "按日"]] as const).map(([value, label]) => (
+                <button key={value} type="button" aria-pressed={reportPeriod === value} onClick={() => setReportPeriod(value)}>{label}</button>
+              ))}
+            </div>
             {reportPeriod === "day" ? (
-              <label>
-                日期
-                <input
-                  type="date"
-                  value={reportDay}
-                  onChange={(e) => setReportDay(e.target.value)}
-                />
-              </label>
+              <input
+                type="date"
+                aria-label="日期"
+                value={reportDay}
+                onChange={(e) => setReportDay(e.target.value)}
+              />
             ) : (
-              <label>
-                月份
-                <input
-                  type="month"
-                  value={reportMonth}
-                  onChange={(e) => setReportMonth(e.target.value)}
-                />
-              </label>
+              <MonthPicker value={reportMonth} onChange={setReportMonth} />
             )}
-            <button
-              type="button"
-              className="btn"
-              onClick={() => void loadApplyReport()}
-            >
-              刷新
-            </button>
+            <button type="button" className="btn btn-quiet" onClick={() => void loadApplyReport()}>刷新</button>
           </div>
           {!applyReport ? (
-            <div className="empty">加载中…</div>
+            <section className="panel"><div className="empty">正在读取…</div></section>
           ) : (
             <>
-              <div className="finance-grid">
-                <article>
-                  <h3>
-                    {applyReport.period === "day" ? "日" : "月"}报（
-                    {applyReport.label}）
-                  </h3>
-                  <p>
-                    申请单数 <strong>{applyReport.order_count}</strong>
-                  </p>
-                  <ul>
-                    <li>商品合计 JPY：{moneyText(applyReport.goods_jpy, "0")}</li>
-                    <li>定金合计 JPY：{moneyText(applyReport.deposit_jpy, "0")}</li>
-                    {Object.entries(applyReport.by_status).map(([k, v]) => (
-                      <li key={k}>
-                        {REQUEST_STATUS_LABEL[k as OrderRequestStatus] || k}：{v}
-                      </li>
-                    ))}
-                  </ul>
-                </article>
-              </div>
-              <div className="finance-grid" style={{ marginTop: "1rem" }}>
-                <article>
-                  <h3>下单最多链接</h3>
+              <section className="panel">
+                <dl className="stat-row">
+                  <div><dt>顾客申请</dt><dd><b className="num">{applyReport.order_count}</b> 单</dd></div>
+                  <div><dt>商品金额</dt><dd><b className="num">{moneyText(applyReport.goods_jpy, "0")}</b> 日元</dd></div>
+                  <div><dt>定金</dt><dd><b className="num">{moneyText(applyReport.deposit_jpy, "0")}</b> 日元</dd></div>
+                  {Object.entries(applyReport.by_status).map(([k, v]) => (
+                    <div key={k}><dt>{STAFF_REQUEST_LABEL[k as OrderRequestStatus] || k}</dt><dd><b className="num">{v}</b> 单</dd></div>
+                  ))}
+                </dl>
+              </section>
+              <div className="rank-grid">
+                <section className="panel">
+                  <h2>申请最多的商品</h2>
                   {applyReport.top_links.length === 0 ? (
-                    <div className="empty">暂无</div>
+                    <div className="empty">这段时间没有申请。</div>
                   ) : (
-                    <ul>
+                    <ol className="rank-list">
                       {applyReport.top_links.map((row) => (
                         <li key={row.source_url}>
-                          <strong>{row.count}</strong> 次 ·{" "}
-                          {moneyText(row.goods_jpy, "0")} ·{" "}
-                          <a href={row.source_url} target="_blank" rel="noreferrer">
-                            {(row.name || row.source_url).slice(0, 48)}
-                          </a>
+                          <a href={row.source_url} target="_blank" rel="noreferrer">{row.name || row.source_url}</a>
+                          <span><b className="num">{row.count}</b> 次</span>
+                          <small>{moneyText(row.goods_jpy, "0")} 日元</small>
                         </li>
                       ))}
-                    </ul>
+                    </ol>
                   )}
-                </article>
-                <article>
-                  <h3>花费最多用户</h3>
+                </section>
+                <section className="panel">
+                  <h2>花费最多的顾客</h2>
                   {applyReport.top_users.length === 0 ? (
-                    <div className="empty">暂无</div>
+                    <div className="empty">这段时间没有申请。</div>
                   ) : (
-                    <ul>
+                    <ol className="rank-list">
                       {applyReport.top_users.map((row) => (
                         <li key={String(row.user_id ?? row.email)}>
-                          <strong>{moneyText(row.goods_jpy, "0")}</strong> ·{" "}
-                          {row.display_name || row.email || `用户#${row.user_id}`} ·{" "}
-                          {row.count} 单
+                          <strong>{row.display_name || row.email || (row.user_id == null ? "没有登录账号的申请" : `用户 ${row.user_id}`)}</strong>
+                          <span><b className="num">{moneyText(row.goods_jpy, "0")}</b> 日元</span>
+                          <small>{row.count} 单</small>
                         </li>
                       ))}
-                    </ul>
+                    </ol>
                   )}
-                </article>
-                <article>
-                  <h3>商品 IP</h3>
+                </section>
+                <section className="panel">
+                  <h2>申请最多的 IP</h2>
                   {applyReport.top_ips.length === 0 ? (
-                    <div className="empty">暂无</div>
+                    <div className="empty">这段时间没有申请。</div>
                   ) : (
-                    <ul>
+                    <ol className="rank-list">
                       {applyReport.top_ips.map((row) => (
                         <li key={row.ip}>
-                          <strong>{row.ip}</strong> · {row.count} 单 ·{" "}
-                          {moneyText(row.goods_jpy, "0")}
+                          <strong>{row.ip || "没填 IP"}</strong>
+                          <span><b className="num">{row.count}</b> 单</span>
+                          <small>{moneyText(row.goods_jpy, "0")} 日元</small>
                         </li>
                       ))}
-                    </ul>
+                    </ol>
                   )}
-                </article>
+                </section>
               </div>
             </>
           )}
-        </section>
+        </div>
       )}
 
       {/* ============================================================
@@ -5069,180 +5033,166 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
           [代码索引] docs/CODE_INDEX.md#feature-order_request
           ============================================================ */}
       {tab === "requests" && (
-        <section className="panel">
-          <p className="muted">
-            顾客通过 /apply 提交的申请。确认下单后可回填店铺注文番号，并可选生成库存订单。
-          </p>
-          <div className="toolbar">
-            <label>
-              状态
-              <select
-                value={requestStatusFilter}
-                onChange={(e) => setRequestStatusFilter(e.target.value)}
-              >
-                <option value="">全部</option>
-                <option value="pending_payment">待付定金</option>
-                <option value="submitted">已提交</option>
-                <option value="ordered">已下单</option>
-                <option value="rejected">已拒绝</option>
-              </select>
-            </label>
-            <button type="button" className="btn" onClick={() => void loadOrderRequests()}>
-              刷新
+        <div className="stage-strip" role="group" aria-label="按状态筛选申请单">
+          {([
+            ["", "全部"],
+            ["submitted", "等你下单"],
+            ["pending_payment", "待付定金"],
+            ["ordered", "已下单"],
+            ["rejected", "已拒绝"],
+          ] as const).map(([value, label]) => (
+            <button key={value || "all"} type="button" aria-pressed={requestStatusFilter === value}
+              onClick={() => setRequestStatusFilter(value)}>
+              {label}
+              {value === "submitted" && submittedRequests > 0 && <b className="num is-alert">{submittedRequests}</b>}
             </button>
+          ))}
+        </div>
+      )}
+      {tab === "requests" && sortedRequests.length === 0 && (
+        <section className="panel">
+          <div className="empty">
+            {requestStatusFilter ? "这个状态下没有申请单。" : "还没有顾客申请。把左侧的顾客申请页链接发给顾客，提交后会出现在这里。"}
           </div>
-          {orderRequests.length === 0 ? (
-            <div className="empty">暂无申请单</div>
-          ) : (
-            <div className="request-list">
-              {orderRequests.map((req) => {
-                const draft = confirmDraft[req.id] || {
-                  shop_order_ref: req.shop_order_ref || "",
-                  staff_note: req.staff_note || "",
-                  create_stock: true,
-                  exchange_rate: "",
-                };
-                return (
-                  <article className="request-card" key={req.id}>
-                    <header>
-                      <div className="request-main">
-                        {req.image_url ? (
-                          <img
-                            className="thumb zoomable" title="点击放大" onClick={() => showProductImage({ image_url: req.image_url, name: String(req.name ?? "") })}
-                            src={req.image_url}
-                            alt=""
-                            referrerPolicy="no-referrer"
-                          />
-                        ) : (
-                          <span className="thumb placeholder" />
-                        )}
-                        <div>
-                          <strong>{req.name}</strong>
-                          <p className="muted">
-                            账户 {req.account_order_no || req.request_code}
-                            <span className="muted">
-                              {" "}
-                              · 全站 {req.request_code} · ×{req.qty}
-                            </span>
-                            {req.shop ? ` · ${req.shop}` : ""}
-                            {req.unit_cost != null ? ` · ¥${req.unit_cost}` : ""}
-                          </p>
-                          {req.source_url ? (
-                            <a href={req.source_url} target="_blank" rel="noreferrer">
-                              原链接
-                            </a>
-                          ) : null}
-                        </div>
-                      </div>
-                      <span className={`pill status-${req.status}`}>
-                        {REQUEST_STATUS_LABEL[req.status]}
-                      </span>
-                    </header>
-                    <div className="request-meta muted">
-                      {req.contact ? <span>ID：{req.contact}</span> : null}
-                      {req.note ? <span>顾客备注：{req.note}</span> : null}
-                      <span>提交：{formatDate(req.created_at)}</span>
-                      {req.stock_order_id ? (
-                        <span>库存订单 #{req.stock_order_id}</span>
-                      ) : null}
-                      {req.shop_order_ref ? (
-                        <span>注文：{req.shop_order_ref}</span>
-                      ) : null}
-                      {req.reject_reason ? (
-                        <span className="error">拒绝：{req.reject_reason}</span>
-                      ) : null}
-                    </div>
-                    {req.status === "pending_payment" ? (
-                      <div className="request-actions">
-                        <span className="muted">
-                          定金 {req.deposit_amount != null ? `¥${req.deposit_amount}` : "—"}
-                          （{(req.deposit_rate ?? 0.3) * 100}%）
-                        </span>
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          onClick={() => {
-                            void staffConfirmDeposit(req.id)
-                              .then(() => {
-                                setMessage(`已确认定金 ${req.request_code}`);
-                                return loadOrderRequests();
-                              })
-                              .catch((err) => setError(errorText(err)));
-                          }}
-                        >
-                          确认定金已付
-                        </button>
-                      </div>
-                    ) : null}
-                    {req.status === "submitted" ? (
-                      <div className="request-actions">
-                        <label>
-                          店铺注文番号
-                          <input
-                            value={draft.shop_order_ref}
-                            onChange={(e) =>
-                              setConfirmDraft((cur) => ({
-                                ...cur,
-                                [req.id]: { ...draft, shop_order_ref: e.target.value },
-                              }))
-                            }
-                            placeholder="日本站订单号"
-                          />
-                        </label>
-                        <label>
-                          备注（顾客可见）
-                          <input
-                            value={draft.staff_note}
-                            onChange={(e) =>
-                              setConfirmDraft((cur) => ({
-                                ...cur,
-                                [req.id]: { ...draft, staff_note: e.target.value },
-                              }))
-                            }
-                          />
-                        </label>
-                        <label>
-                          下单汇率
-                          <input
-                            type="number"
-                            min={0}
-                            step="0.0001"
-                            value={draft.exchange_rate}
-                            placeholder="生成库存订单时写入"
-                            onChange={(e) =>
-                              setConfirmDraft((cur) => ({
-                                ...cur,
-                                [req.id]: {
-                                  ...draft,
-                                  exchange_rate: e.target.value,
-                                },
-                              }))
-                            }
-                          />
-                        </label>
-                        <label className="check">
-                          <input
-                            type="checkbox"
-                            checked={draft.create_stock}
-                            onChange={(e) =>
-                              setConfirmDraft((cur) => ({
-                                ...cur,
-                                [req.id]: {
-                                  ...draft,
-                                  create_stock: e.target.checked,
-                                },
-                              }))
-                            }
-                          />
-                          同时生成库存订单
-                        </label>
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          onClick={() => void onConfirmRequest(req)}
-                        >
-                          确认已下单
-                        </button>
+        </section>
+      )}
+      {tab === "requests" && sortedRequests.length > 0 && (
+        <div className="request-list">
+          {sortedRequests.map((req) => {
+            const draft = confirmDraft[req.id] || {
+              shop_order_ref: req.shop_order_ref || "",
+              staff_note: req.staff_note || "",
+              create_stock: true,
+              exchange_rate: "",
+            };
+            return (
+              <article className={`panel request-card is-${req.status}`} key={req.id}>
+                <div className="request-main">
+                  <ProductThumb src={req.image_url} name={String(req.name ?? "")}
+                    onPreview={() => showProductImage({ image_url: req.image_url, name: String(req.name ?? "") })} />
+                  <div className="request-body">
+                    <h2>
+                      {req.source_url
+                        ? <a href={req.source_url} target="_blank" rel="noreferrer">{req.name}</a>
+                        : req.name}
+                    </h2>
+                    <p className="request-facts">
+                      <span><b>{req.qty}</b> 件</span>
+                      {req.unit_cost != null && <span>单价 {moneyText(req.unit_cost)} 日元</span>}
+                      {req.shop && <span>{req.shop}</span>}
+                      {req.deposit_amount != null && (
+                        <span>定金 {moneyText(req.deposit_amount)} 日元（{Math.round((req.deposit_rate ?? 0.3) * 100)}%）</span>
+                      )}
+                    </p>
+                    <p className="request-meta">
+                      <span>{req.account_order_no || req.request_code}（全站 {req.request_code}）</span>
+                      {req.contact ? <span>顾客 ID：{req.contact}</span> : null}
+                      {req.payment_ref ? <span>支付单号 {req.payment_ref}</span> : null}
+                      <span>{formatDate(req.created_at)} 提交</span>
+                      {req.shop_order_ref ? <span>店铺订单号 {req.shop_order_ref}</span> : null}
+                      {req.stock_order_id ? <span>库存订单 #{req.stock_order_id}</span> : null}
+                    </p>
+                    {req.note ? <p className="list-note">顾客备注：{req.note}</p> : null}
+                    {req.reject_reason ? <p className="list-note">拒绝原因：{req.reject_reason}</p> : null}
+                  </div>
+                  <span className={`badge request-${req.status}`}>
+                    {STAFF_REQUEST_LABEL[req.status]}
+                  </span>
+                </div>
+                {req.status === "pending_payment" ? (
+                  <div className="request-actions">
+                    <span className="muted">核对收到定金后再确认，确认后这单进入「等你下单」。</span>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => {
+                        void staffConfirmDeposit(req.id)
+                          .then(() => {
+                            setMessage(`已确认定金 ${req.request_code}`);
+                            return loadOrderRequests();
+                          })
+                          .catch((err) => setError(errorText(err)));
+                      }}
+                    >
+                      确认定金已付
+                    </button>
+                  </div>
+                ) : null}
+                {req.status === "submitted" ? (
+                  <div className="request-actions">
+                    <label>
+                      店铺订单号
+                      <input
+                        value={draft.shop_order_ref}
+                        onChange={(e) =>
+                          setConfirmDraft((cur) => ({
+                            ...cur,
+                            [req.id]: { ...draft, shop_order_ref: e.target.value },
+                          }))
+                        }
+                        placeholder="日本站的注文番号"
+                      />
+                    </label>
+                    <label>
+                      给顾客的备注
+                      <input
+                        value={draft.staff_note}
+                        placeholder="顾客能看到"
+                        onChange={(e) =>
+                          setConfirmDraft((cur) => ({
+                            ...cur,
+                            [req.id]: { ...draft, staff_note: e.target.value },
+                          }))
+                        }
+                      />
+                    </label>
+                    <label className="check-inline">
+                      <input
+                        type="checkbox"
+                        checked={draft.create_stock}
+                        onChange={(e) =>
+                          setConfirmDraft((cur) => ({
+                            ...cur,
+                            [req.id]: {
+                              ...draft,
+                              create_stock: e.target.checked,
+                            },
+                          }))
+                        }
+                      />
+                      同时生成库存订单
+                    </label>
+                    {draft.create_stock && (
+                      <label className="request-rate">
+                        下单汇率
+                        <input
+                          type="number"
+                          min={0}
+                          step="0.0001"
+                          value={draft.exchange_rate}
+                          placeholder="如 0.048"
+                          onChange={(e) =>
+                            setConfirmDraft((cur) => ({
+                              ...cur,
+                              [req.id]: {
+                                ...draft,
+                                exchange_rate: e.target.value,
+                              },
+                            }))
+                          }
+                        />
+                      </label>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => void onConfirmRequest(req)}
+                    >
+                      确认已下单
+                    </button>
+                    <details className="request-reject">
+                      <summary>拒绝这单</summary>
+                      <div>
                         <label>
                           拒绝原因
                           <input
@@ -5253,7 +5203,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
                                 [req.id]: e.target.value,
                               }))
                             }
-                            placeholder="缺货 / 链接无效…"
+                            placeholder="缺货、链接无效等"
                           />
                         </label>
                         <button
@@ -5261,16 +5211,16 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
                           className="btn btn-danger"
                           onClick={() => void onRejectRequest(req)}
                         >
-                          拒绝
+                          拒绝申请
                         </button>
                       </div>
-                    ) : null}
-                  </article>
-                );
-              })}
-            </div>
-          )}
-        </section>
+                    </details>
+                  </div>
+                ) : null}
+              </article>
+            );
+          })}
+        </div>
       )}
 
       {/* ============================================================
@@ -5281,137 +5231,171 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
           [代码索引] docs/CODE_INDEX.md#feature-order_import
           ============================================================ */}
       {tab === "scrape" && (
-        <section className="panel">
-          <p className="muted">
-            链接每行一个，也可用逗号分隔。本页只导入 Stockgood 订单；加入对方网站购物车请用 Tab「模板加购」。结果累加到同一清单，勾选后点「导入为一笔订单」。
-          </p>
-          <details className="scrape-guide">
-            <summary>各站支持方式</summary>
-            <ul>
-              {SCRAPE_SITE_GUIDE.map((site) => (
-                <li key={site.id}>
-                  <strong>{site.name}</strong>
-                  <span className="scrape-guide-tags">{site.supports.join(" / ")}</span>
-                  <span className="muted">{site.note}</span>
-                </li>
-              ))}
-            </ul>
-          </details>
-          <div className="scrape-bar scrape-bar-batch">
-            <label className="grow">
-              URL 列表 / HTML 片段 / JSON
-              <textarea
-                rows={5}
-                value={scrapeUrlValue}
-                onChange={(e) => setScrapeUrlValue(e.target.value)}
-                placeholder={"每行一个链接，或粘贴 Elements outerHTML / Network JSON\nhttps://jumpcs.shueisha.co.jp/shop/g/g4530430540549/\nhttps://animegood.shop/products/xxx"}
-              />
-            </label>
-            <div className="scrape-actions">
+        <div className="page-stack">
+          <section className="panel">
+            <header className="section-head">
+              <h2>贴入商品链接</h2>
+              <details className="help">
+                <summary>支持哪些网站</summary>
+                <ul className="scrape-guide">
+                  {SCRAPE_SITE_GUIDE.map((site) => (
+                    <li key={site.id}>
+                      <strong>{site.name}</strong>
+                      <span>{site.supports.join("、")}</span>
+                      <small>{site.note}</small>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            </header>
+            <textarea
+              className="paste-box"
+              aria-label="链接列表、HTML 片段或 JSON"
+              rows={collection.length ? 3 : 7}
+              value={scrapeUrlValue}
+              onChange={(e) => setScrapeUrlValue(e.target.value)}
+              placeholder={"每行一个链接，也可以粘贴网页 HTML 或 JSON\nhttps://jumpcs.shueisha.co.jp/shop/g/g4530430540549/\nhttps://animegood.shop/products/xxx"}
+            />
+            <div className="form-foot">
+              <span className="muted">
+                {looksLikeHtmlOrJsonPaste(scrapeUrlValue)
+                  ? "识别为网页内容"
+                  : parseScrapeUrls(scrapeUrlValue).length
+                    ? `识别到 ${parseScrapeUrls(scrapeUrlValue).length} 个链接`
+                    : "分几次抓取也可以，结果都累加到下面的清单。"}
+              </span>
               <button type="button" className="btn btn-primary" disabled={scrapeBusy} onClick={() => void onScrape()}>
                 {scrapeBusy
                   ? "抓取中…"
                   : looksLikeHtmlOrJsonPaste(scrapeUrlValue)
-                    ? "解析 HTML"
-                    : `批量抓取（${parseScrapeUrls(scrapeUrlValue).length || 0}）`}
+                    ? "解析内容"
+                    : "抓取商品"}
               </button>
-              {collection.length > 0 && (
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => {
-                    setCollection([]);
-                    setCollectionPick([]);
-                    setCollectionQty({});
-                    setCollectionPrice({});
-                    setCollectionBarcode({});
-                  }}
-                >
-                  清空清单
-                </button>
-              )}
             </div>
-          </div>
+          </section>
+
           {collection.length > 0 && (
-            <div className="collection-box">
-              <div className="form-grid">
-                <label>订单号（共用）<input value={scrapeOrderRef} onChange={(e) => setScrapeOrderRef(e.target.value)} placeholder="留空则自动生成" /></label>
-                <label>下单数量（整单）<input type="number" min={1} value={scrapeOrderQty} onChange={(e) => setScrapeOrderQty(e.target.value)} placeholder="可留空=数量合计" /></label>
-                <label>运费（JPY）<input type="number" min={0} step="1" value={scrapeShippingFee} onChange={(e) => setScrapeShippingFee(e.target.value)} placeholder="整单运费" /></label>
-                <label>下单汇率<input type="number" min={0} step="0.0001" value={scrapeExchangeRate} onChange={(e) => setScrapeExchangeRate(e.target.value)} placeholder="如 0.048" /></label>
-                <label>共用预计发货月<input type="month" value={batchExpectedShip} onChange={(e) => setBatchExpectedShip(e.target.value)} /></label>
-                <label>共用上中下旬<select value={batchExpectedPeriod} disabled={!batchExpectedShip} onChange={(e) => setBatchExpectedPeriod(e.target.value as "" | ExpectedShipPeriod)}><option value="">整月</option><option value="early">上旬</option><option value="mid">中旬</option><option value="late">下旬</option></select></label>
-              </div>
-              <div className="toolbar">
-                <span className="muted">清单 {collection.length} 条，已选 {collectionPick.length} → 将导入为 1 笔订单</span>
-                <button type="button" className="btn" onClick={() => setCollectionPick(collection.map((_, index) => index))}>全选</button>
-                <button type="button" className="btn" onClick={() => setCollectionPick([])}>取消勾选</button>
-                <button type="button" className="btn btn-primary" onClick={() => void onBatchCreate()}>导入为一笔订单</button>
-              </div>
-              <div className="collection-list">
-                {collection.map((product, index) => (
-                  <div className="collection-row" key={`${product.source_url}-${index}`}>
-                    <label className="collection-main">
-                      <input type="checkbox" checked={collectionPick.includes(index)} onChange={() => setCollectionPick((current) => current.includes(index) ? current.filter((value) => value !== index) : [...current, index])} />
-                      {product.image_url ? <img className="thumb zoomable" src={product.image_url} alt="" referrerPolicy="no-referrer" title="点击放大" onClick={(event) => { event.preventDefault(); event.stopPropagation(); showProductImage({ image_url: product.image_url, name: product.name }); }} /> : <span className="thumb placeholder" />}
-                      <span>
-                        <strong>{product.name}</strong>
-                        <span className="muted">
-                          {" "}
-                          · {product.shop}
-                          {product.unit_cost != null
-                            ? ` · ¥${product.unit_cost}`
-                            : " · 无标价"}
-                          {product.expected_ship_at
-                            ? ` · ${formatExpectedShip(product.expected_ship_at, product.expected_ship_period)}`
-                            : ""}
-                        </span>
-                      </span>
-                    </label>
-                    <label className="collection-qty">
-                      单价
-                      <input
-                        type="number"
-                        step="0.01"
-                        min={0}
-                        value={collectionPrice[index] ?? ""}
-                        disabled={!collectionPick.includes(index)}
-                        placeholder="JPY"
-                        onChange={(e) =>
-                          setCollectionPrice({
-                            ...collectionPrice,
-                            [index]: e.target.value,
-                          })
-                        }
-                      />
-                    </label>
-                    <label className="collection-qty">
-                      JAN
-                      <input
-                        className="collection-jan"
-                        type="text"
-                        inputMode="numeric"
-                        pattern="[0-9]{8}|[0-9]{13}"
-                        maxLength={13}
-                        value={collectionBarcode[index] ?? ""}
-                        disabled={!collectionPick.includes(index)}
-                        placeholder="8/13位"
-                        title="仅接受校验通过的 JAN/EAN（8 或 13 位）"
-                        onChange={(e) =>
-                          setCollectionBarcode({
-                            ...collectionBarcode,
-                            [index]: e.target.value.replace(/\D/g, "").slice(0, 13),
-                          })
-                        }
-                      />
-                    </label>
-                    <label className="collection-qty">数量<input type="number" min={1} value={collectionQty[index] || "1"} disabled={!collectionPick.includes(index)} onChange={(e) => setCollectionQty({ ...collectionQty, [index]: e.target.value })} /></label>
-                  </div>
-                ))}
-              </div>
+            <div className="split">
+              <section className="panel">
+                <header className="section-head">
+                  <label className="check-inline">
+                    <input
+                      type="checkbox"
+                      checked={collection.every((_, index) => collectionPick.includes(index))}
+                      onChange={(e) => setCollectionPick(e.target.checked ? collection.map((_, index) => index) : [])}
+                    />
+                    <h2>清单</h2>
+                  </label>
+                  <span className="muted">已选 {collectionPick.length} / {collection.length} 款</span>
+                  <button
+                    type="button"
+                    className="btn btn-quiet bar-end"
+                    onClick={() => {
+                      setCollection([]);
+                      setCollectionPick([]);
+                      setCollectionQty({});
+                      setCollectionPrice({});
+                      setCollectionBarcode({});
+                    }}
+                  >
+                    清空清单
+                  </button>
+                </header>
+                <ul className="line-list">
+                  {collection.map((product, index) => {
+                    const picked = collectionPick.includes(index);
+                    return (
+                      <li className={`line-item pick-item${picked ? "" : " is-off"}`} key={`${product.source_url}-${index}`}>
+                        <input
+                          type="checkbox"
+                          aria-label={`勾选 ${product.name}`}
+                          checked={picked}
+                          onChange={() => setCollectionPick((current) => current.includes(index) ? current.filter((value) => value !== index) : [...current, index])}
+                        />
+                        <ProductThumb src={product.image_url} name={product.name} onPreview={() => showProductImage(product)} />
+                        <div className="line-item-name">
+                          <strong>{product.name}</strong>
+                          <small>
+                            <span>{product.shop}</span>
+                            {product.expected_ship_at && (
+                              <span>{formatExpectedShip(product.expected_ship_at, product.expected_ship_period)}</span>
+                            )}
+                          </small>
+                        </div>
+                        <div className="pick-fields">
+                          <label>
+                            日元单价
+                            <input
+                              type="number"
+                              step="0.01"
+                              min={0}
+                              value={collectionPrice[index] ?? ""}
+                              disabled={!picked}
+                              placeholder="没标价"
+                              onChange={(e) =>
+                                setCollectionPrice({
+                                  ...collectionPrice,
+                                  [index]: e.target.value,
+                                })
+                              }
+                            />
+                          </label>
+                          <label>
+                            数量
+                            <input
+                              type="number"
+                              min={1}
+                              value={collectionQty[index] || "1"}
+                              disabled={!picked}
+                              onChange={(e) => setCollectionQty({ ...collectionQty, [index]: e.target.value })}
+                            />
+                          </label>
+                          <label className="pick-code">
+                            条形码
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              pattern="[0-9]{8}|[0-9]{13}"
+                              maxLength={13}
+                              value={collectionBarcode[index] ?? ""}
+                              disabled={!picked}
+                              placeholder="8 或 13 位"
+                              title="仅接受校验通过的 JAN/EAN（8 或 13 位）"
+                              onChange={(e) =>
+                                setCollectionBarcode({
+                                  ...collectionBarcode,
+                                  [index]: e.target.value.replace(/\D/g, "").slice(0, 13),
+                                })
+                              }
+                            />
+                          </label>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+              <aside className="panel split-side">
+                <h2>存成一笔订单</h2>
+                <dl className="sum-list">
+                  <div><dt>商品</dt><dd><b className="num">{collectionPick.length}</b> 款 <b className="num">{collectionUnits}</b> 件</dd></div>
+                  <div><dt>商品金额</dt><dd><b className="num">{moneyText(collectionGoods)}</b> 日元</dd></div>
+                </dl>
+                <div className="form-grid">
+                  <label className="full">订单号<input value={scrapeOrderRef} onChange={(e) => setScrapeOrderRef(e.target.value)} placeholder="留空自动生成" /></label>
+                  <label>整单运费（日元）<input type="number" min={0} step="1" value={scrapeShippingFee} onChange={(e) => setScrapeShippingFee(e.target.value)} /></label>
+                  <label>下单汇率<input type="number" min={0} step="0.0001" value={scrapeExchangeRate} onChange={(e) => setScrapeExchangeRate(e.target.value)} placeholder="如 0.048" /></label>
+                  <label>预计发货月<input type="month" value={batchExpectedShip} onChange={(e) => setBatchExpectedShip(e.target.value)} /></label>
+                  <label>上中下旬<select value={batchExpectedPeriod} disabled={!batchExpectedShip} onChange={(e) => setBatchExpectedPeriod(e.target.value as "" | ExpectedShipPeriod)}><option value="">整月</option><option value="early">上旬</option><option value="mid">中旬</option><option value="late">下旬</option></select></label>
+                  <label className="full">下单数量<input type="number" min={1} value={scrapeOrderQty} onChange={(e) => setScrapeOrderQty(e.target.value)} placeholder={`留空按 ${collectionUnits} 件`} /></label>
+                </div>
+                <button type="button" className="btn btn-primary btn-block" disabled={!collectionPick.length} onClick={() => void onBatchCreate()}>
+                  导入为一笔订单
+                </button>
+              </aside>
             </div>
           )}
-        </section>
+        </div>
       )}
 
       {/* ============================================================
@@ -5422,32 +5406,37 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
           [代码索引] docs/CODE_INDEX.md#feature-retailer_cart
           ============================================================ */}
       {tab === "retailer-cart" && (
-        <section className="panel">
-          <p className="muted">
-            与「抓取导入」分开：本页按模板筛选白名单商品链接，再自行决定是否加入对方购物车。
-            不登录代付、不结算。按店铺分类，不能混进同一个购物车。
-            Shopify 链接：bushiroad-store.com（税抜×1.1），以及 lafary.shop、animeshi.jp、cocollabo.net、qinocop.com、mono-mo.com、cho-kaguyahime-officialstore.bookstores.jp（税込）。
-            FutureShop 链接：jumpcs.shueisha.co.jp、store.kadokawa.co.jp。
-            MakeShop 表单：miraithings.com、pricafe.shop、store-gk.com。
-            asobi store 表单：shop.asobistore.jp。
-            HMV 链接：hmv.co.jp（商品页末尾的编号，每次打开加 1 件）。Lawson / Loppi / HMV 限定不能和普通 HMV 商品放进同一个购物车。
-            点「按模板加入对方购物车」会按店打开对方购物车页，请在已能访问该站的浏览器里核对。
-          </p>
-          <div className="scrape-bar">
-            <label className="grow">
-              导入模板（csv / xlsx）
-              <input
-                type="file"
-                accept=".csv,.xlsx,.xlsm,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                disabled={retailerCartBusy}
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  e.target.value = "";
-                  void onParseRetailerCart(file);
-                }}
-              />
-            </label>
-            <div className="scrape-actions">
+        <div className="page-stack">
+          <section className="panel">
+            <header className="section-head">
+              <h2>上传加购模板</h2>
+              <details className="help">
+                <summary>支持哪些店，怎么用</summary>
+                <ul className="scrape-guide">
+                  <li><strong>Shopify（税前价）</strong><span>bushiroad-store.com</span><small>按税前价乘 1.1 算含税价。</small></li>
+                  <li><strong>Shopify（含税价）</strong><span>lafary.shop、animeshi.jp、cocollabo.net、qinocop.com、mono-mo.com、cho-kaguyahime-officialstore.bookstores.jp</span></li>
+                  <li><strong>FutureShop</strong><span>jumpcs.shueisha.co.jp、store.kadokawa.co.jp</span></li>
+                  <li><strong>MakeShop</strong><span>miraithings.com、pricafe.shop、store-gk.com</span></li>
+                  <li><strong>asobi store</strong><span>shop.asobistore.jp</span></li>
+                  <li><strong>HMV</strong><span>hmv.co.jp</span><small>用商品页末尾的编号，每次打开加 1 件。Lawson / Loppi / HMV 限定不能和普通 HMV 商品放进同一个购物车。</small></li>
+                </ul>
+                <p>加入购物车时会按店打开对方网站的购物车页，请在能访问该站的浏览器里核对。这里不登录、不代付、不结算；每家店各用自己的购物车。</p>
+              </details>
+            </header>
+            <div className="upload-row">
+              <label className={`btn btn-primary upload-btn${retailerCartBusy ? " is-disabled" : ""}`}>
+                {retailerCartBusy ? "处理中…" : retailerCartPreview ? "换一份模板" : "选择模板文件"}
+                <input
+                  type="file"
+                  accept=".csv,.xlsx,.xlsm,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                  disabled={retailerCartBusy}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = "";
+                    void onParseRetailerCart(file);
+                  }}
+                />
+              </label>
               <button
                 type="button"
                 className="btn"
@@ -5456,10 +5445,11 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
               >
                 下载空白模板
               </button>
+              <span className="muted">csv 或 xlsx，每行一个商品链接和数量。</span>
               {retailerCartPreview ? (
                 <button
                   type="button"
-                  className="btn"
+                  className="btn btn-quiet bar-end"
                   onClick={() => {
                     setRetailerCartPreview(null);
                     setRetailerCartPermalink("");
@@ -5471,182 +5461,149 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
                 </button>
               ) : null}
             </div>
-          </div>
-          {retailerCartPreview ? (
-            <div className="collection-box">
-              <div className="toolbar">
-                <span className="muted">
-                  可加购 {retailerCartPreview.eligible.length} 种，跳过{" "}
-                  {retailerCartPreview.skipped.length} 行
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={retailerCartBusy || retailerCartPreview.eligible.length === 0}
-                  onClick={() => void onAddRetailerCart()}
-                >
-                  {retailerCartBusy ? "处理中…" : "按模板加入对方购物车"}
-                </button>
-                {retailerCartPermalink ? (
-                  <CompactCopyLinkButton
-                    url={retailerCartPermalink}
-                    label="复制购物车链接"
-                  />
-                ) : null}
-              </div>
-              {retailerCartPreview.eligible.length ? (
-                groupRetailerCartLines(retailerCartPreview.eligible).map(
-                  ([shop, rows]) => {
-                    const meta = retailerShopMeta(shop, retailerCartPreview.shops);
-                    const draft = retailerCartOrderDrafts[shop] || {
-                      ref: "",
-                      total: "",
-                    };
-                    const cartUrl =
-                      retailerCartPermalinks[shop] ||
-                      (rows.length === retailerCartPreview.eligible.length
-                        ? retailerCartPermalink
-                        : "");
-                    return (
-                      <div key={shop}>
-                        <h2>
-                          {meta.label}
-                          <span className="muted">
-                            {" "}
-                            · {meta.kindLabel}
-                            {meta.kind === "shopify" ? ` · ${meta.taxHint}` : ""} · {shop} · {rows.length}种
-                          </span>
-                        </h2>
-                        <div className="collection-list">
-                          {rows.map((row, index) => (
-                            <div
-                              className="collection-row"
-                              key={`ok-${shop}-${index}-${row.product_id}`}
-                            >
-                              <div className="collection-main">
-                                {row.image_url ? (
-                                  <img
-                                    className="thumb zoomable" title="点击放大" onClick={() => showProductImage({ image_url: row.image_url ?? "", name: String(row.name || row.product_id) })}
-                                    src={row.image_url}
-                                    alt=""
-                                    referrerPolicy="no-referrer"
-                                  />
-                                ) : (
-                                  <span className="thumb placeholder" />
-                                )}
-                                <span>
-                                  <strong>{row.name || row.product_id}</strong>
-                                  <span className="muted">
-                                    {row.unit_cost != null
-                                      ? ` · ¥${row.unit_cost}`
-                                      : " · 无标价"}
-                                  </span>
-                                </span>
-                              </div>
-                              <span className="collection-qty">×{row.qty}</span>
-                              <CompactCopyLinkButton url={row.source_url} />
-                            </div>
-                          ))}
-                        </div>
-                        <div className="toolbar">
-                          <button
-                            type="button"
-                            className="btn"
-                            disabled={retailerCartBusy}
-                            onClick={() => void onAddRetailerCart(shop)}
-                          >
-                            {retailerCartBusy ? "处理中…" : "加入该店购物车"}
-                          </button>
-                          {cartUrl ? (
-                            <CompactCopyLinkButton
-                              url={cartUrl}
-                              label="复制该店购物车链接"
-                            />
-                          ) : null}
-                        </div>
-                        <div className="form-grid">
-                          <label>
-                            订单号
-                            <input
-                              value={draft.ref}
-                              disabled={retailerCartBusy}
-                              onChange={(e) =>
-                                setRetailerCartOrderDrafts((current) => ({
-                                  ...current,
-                                  [shop]: { ...draft, ref: e.target.value },
-                                }))
-                              }
-                              placeholder={`${meta.label} 订单号`}
-                            />
-                          </label>
-                          <label>
-                            总价
-                            <input
-                              type="number"
-                              min={0}
-                              step="1"
-                              value={draft.total}
-                              disabled={retailerCartBusy}
-                              onChange={(e) =>
-                                setRetailerCartOrderDrafts((current) => ({
-                                  ...current,
-                                  [shop]: { ...draft, total: e.target.value },
-                                }))
-                              }
-                              placeholder="JPY"
-                            />
-                          </label>
-                        </div>
-                        <div className="toolbar">
-                          <span className="muted">
-                            在该店付款后填订单号和总价，再生成该店库存订单。不会从对方网站回传。
-                          </span>
-                          <button
-                            type="button"
-                            className="btn btn-primary"
-                            disabled={retailerCartBusy}
-                            onClick={() => void onCreateRetailerCartOrder(shop)}
-                          >
-                            {retailerCartBusy ? "处理中…" : "生成该店库存订单"}
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  },
-                )
-              ) : (
-                <div className="empty">没有可加购的白名单行</div>
-              )}
-              {retailerCartPreview.skipped.length ? (
-                <>
-                  <h2>已跳过</h2>
-                  <div className="collection-list">
-                    {retailerCartPreview.skipped.map((row, index) => (
-                      <div
-                        className="collection-row"
-                        key={`skip-${index}-${row.product_id || row.skip_reason}`}
-                      >
-                        <div className="collection-main">
-                          <span>
-                            <strong>
-                              {CART_SKIP_LABEL[row.skip_reason] || row.skip_reason}
-                            </strong>
-                            <span className="muted"> · ×{row.qty}</span>
-                          </span>
-                        </div>
-                        {row.source_url ? (
-                          <CompactCopyLinkButton url={row.source_url} />
-                        ) : (
-                          <span className="muted">（无链接）</span>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                </>
+          </section>
+
+          {retailerCartPreview && (
+            <section className="panel cart-summary">
+              <p>
+                <b className="num">{retailerCartPreview.eligible.length}</b> 款可以加购
+                {retailerCartPreview.skipped.length > 0 && <>，<b className="num">{retailerCartPreview.skipped.length}</b> 行跳过</>}
+              </p>
+              {retailerCartPermalink ? (
+                <CompactCopyLinkButton
+                  url={retailerCartPermalink}
+                  label="复制购物车链接"
+                />
               ) : null}
-            </div>
-          ) : null}
-        </section>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={retailerCartBusy || retailerCartPreview.eligible.length === 0}
+                onClick={() => void onAddRetailerCart()}
+              >
+                {retailerCartBusy ? "处理中…" : "全部加入对方购物车"}
+              </button>
+            </section>
+          )}
+          {retailerCartPreview && !retailerCartPreview.eligible.length && (
+            <div className="empty">模板里没有支持的店铺商品。看看下面跳过的原因，改好再上传。</div>
+          )}
+          {retailerCartPreview && groupRetailerCartLines(retailerCartPreview.eligible).map(([shop, rows]) => {
+            const meta = retailerShopMeta(shop, retailerCartPreview.shops);
+            const draft = retailerCartOrderDrafts[shop] || {
+              ref: "",
+              total: "",
+            };
+            const cartUrl =
+              retailerCartPermalinks[shop] ||
+              (rows.length === retailerCartPreview.eligible.length
+                ? retailerCartPermalink
+                : "");
+            return (
+              <section className="panel" key={shop}>
+                <header className="section-head">
+                  <h2>{meta.label}</h2>
+                  <span className="muted">
+                    {rows.length} 款，{shop}，{meta.kindLabel}{meta.kind === "shopify" ? `（${meta.taxHint}）` : ""}
+                  </span>
+                  <span className="bar-end btn-row">
+                    {cartUrl ? (
+                      <CompactCopyLinkButton
+                        url={cartUrl}
+                        label="复制购物车链接"
+                      />
+                    ) : null}
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={retailerCartBusy}
+                      onClick={() => void onAddRetailerCart(shop)}
+                    >
+                      {retailerCartBusy ? "处理中…" : "加入这家店的购物车"}
+                    </button>
+                  </span>
+                </header>
+                <ul className="line-list">
+                  {rows.map((row, index) => (
+                    <li className="line-item" key={`ok-${shop}-${index}-${row.product_id}`}>
+                      <ProductThumb src={row.image_url} name={String(row.name || row.product_id)}
+                        onPreview={() => showProductImage({ image_url: row.image_url ?? "", name: String(row.name || row.product_id) })} />
+                      <div className="line-item-name">
+                        <strong>{row.name || row.product_id}</strong>
+                        <small><a href={row.source_url} target="_blank" rel="noreferrer">商品链接</a></small>
+                      </div>
+                      <span className="line-item-qty"><b>{row.qty}</b> 件</span>
+                      <span className="line-item-price">
+                        {row.unit_cost != null ? `${moneyText(row.unit_cost)} 日元` : "没标价"}
+                      </span>
+                      <CompactCopyLinkButton url={row.source_url} />
+                    </li>
+                  ))}
+                </ul>
+                <div className="form-foot cart-order">
+                  <label>
+                    付款后的订单号
+                    <input
+                      value={draft.ref}
+                      disabled={retailerCartBusy}
+                      onChange={(e) =>
+                        setRetailerCartOrderDrafts((current) => ({
+                          ...current,
+                          [shop]: { ...draft, ref: e.target.value },
+                        }))
+                      }
+                      placeholder={`${meta.label} 订单号`}
+                    />
+                  </label>
+                  <label>
+                    总价（日元）
+                    <input
+                      type="number"
+                      min={0}
+                      step="1"
+                      value={draft.total}
+                      disabled={retailerCartBusy}
+                      onChange={(e) =>
+                        setRetailerCartOrderDrafts((current) => ({
+                          ...current,
+                          [shop]: { ...draft, total: e.target.value },
+                        }))
+                      }
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={retailerCartBusy}
+                    onClick={() => void onCreateRetailerCartOrder(shop)}
+                  >
+                    {retailerCartBusy ? "处理中…" : "生成库存订单"}
+                  </button>
+                </div>
+              </section>
+            );
+          })}
+          {retailerCartPreview && retailerCartPreview.skipped.length > 0 && (
+            <section className="panel">
+              <header className="section-head">
+                <h2>跳过的行</h2>
+                <span className="muted">{retailerCartPreview.skipped.length} 行</span>
+              </header>
+              <ul className="line-list">
+                {retailerCartPreview.skipped.map((row, index) => (
+                  <li className="line-item" key={`skip-${index}-${row.product_id || row.skip_reason}`}>
+                    <div className="line-item-name">
+                      <strong>{CART_SKIP_LABEL[row.skip_reason] || row.skip_reason}</strong>
+                      <small className="ellipsis">{row.source_url || "没有链接"}</small>
+                    </div>
+                    <span className="line-item-qty"><b>{row.qty}</b> 件</span>
+                    {row.source_url ? <CompactCopyLinkButton url={row.source_url} /> : null}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+        </div>
       )}
 
       {/* ============================================================
@@ -5657,161 +5614,161 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
           [代码索引] docs/CODE_INDEX.md#feature-inbound
           ============================================================ */}
       {tab === "arrival" && <ArrivalDesk onDone={() => void loadChrome()} />}
+      {tab === "inbound" && shipments.length > 0 && (
+        <section className="panel">
+          <header className="section-head">
+            <h2>在路上的包裹</h2>
+            <span className="muted">{shipments.length} 包，已发往仓库</span>
+            <button
+              type="button"
+              className="btn bar-end"
+              onClick={() => void onConfirmAllInbound()}
+            >
+              全部确认到仓
+            </button>
+          </header>
+          <div className="parcel-list">
+            {shipments.map((shipment) => (
+              <article className="parcel-item stage-inbound_shipped" key={shipment.id}>
+                <header>
+                  <div className="cell-stack">
+                    <strong>{shipment.tracking_no || "没有单号"}</strong>
+                    <small>{CARRIER_LABEL[shipment.carrier]}，{formatDate(shipment.shipped_at)} 发出</small>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => void onConfirmInbound(shipment.id)}
+                  >
+                    确认到仓
+                  </button>
+                </header>
+                <OrderGroups
+                  groups={shipment.order_groups}
+                  fallback={shipment.items}
+                  barcode={(id, value) => void onUpdateLine(id, { barcode: value })}
+                />
+              </article>
+            ))}
+          </div>
+        </section>
+      )}
       {tab === "inbound" && (
         <section className="panel">
-          <p className="muted">
-            勾选待进库行后点「确认进库」，直接变为在库。快递单号可选；多笔订单同时进库时请留空单号。
-          </p>
-          <h2>待进库</h2>
-          {inboundLines.length > 0 && (
-            <div className="toolbar order-select-bar">
-              <label className="check-inline">
-                <input
-                  type="checkbox"
-                  checked={inboundLines.every((line) =>
-                    selectedInboundIds.includes(line.id),
-                  )}
-                  onChange={(e) =>
-                    setSelectedInboundIds(
-                      e.target.checked ? inboundLines.map((line) => line.id) : [],
-                    )
-                  }
-                />
-                全部勾选
-              </label>
-            </div>
-          )}
-          <div className="item-pick">
-            {inboundLines.length === 0 ? (
-              <div className="empty">没有可进库的订单行</div>
-            ) : (
-              groupLines(inboundLines).map(([orderId, group]) => {
+          <header className="section-head">
+            {inboundLines.length > 0 && (
+              <input
+                type="checkbox"
+                aria-label="全部勾选"
+                checked={inboundLines.every((line) => selectedInboundIds.includes(line.id))}
+                onChange={(e) => setSelectedInboundIds(e.target.checked ? inboundLines.map((line) => line.id) : [])}
+              />
+            )}
+            <h2>还没到货的订单</h2>
+            <span className="muted">
+              {groupLines(inboundLines).length} 单，{inboundLines.reduce((total, line) => total + line.qty, 0)} 件
+            </span>
+            {groupLines(inboundLines).length > 6 && (
+              <input
+                type="search"
+                className="bar-end list-search"
+                aria-label="在待进库订单里找"
+                placeholder="找订单号、店铺、商品"
+                value={inboundQ}
+                onChange={(e) => setInboundQ(e.target.value)}
+              />
+            )}
+          </header>
+          {inboundLines.length === 0 ? (
+            <div className="empty">没有在等到货的订单。新订单登记后会出现在这里。</div>
+          ) : inboundGroups.length === 0 ? (
+            <div className="empty">没有找到「{inboundQ.trim()}」。</div>
+          ) : (
+            <ul className="pick-list">
+              {inboundGroups.map(([orderId, group]) => {
                 const ids = group.lines.map((line) => line.id);
-                const orderChecked =
-                  ids.length > 0 &&
-                  ids.every((id) => selectedInboundIds.includes(id));
+                const pickedCount = ids.filter((id) => selectedInboundIds.includes(id)).length;
                 const expanded = expandedInboundOrderIds.includes(orderId);
+                const order = orders.find((item) => item.id === orderId);
+                const ship = order?.expected_ship_at || group.lines[0].expected_ship_at;
                 return (
-                  <div className="order-sub" key={orderId}>
-                    <div className="order-sub-head">
-                      <div className="order-sub-check">
-                        <label className="order-check">
-                          <input
-                            type="checkbox"
-                            checked={orderChecked}
-                            onChange={() => toggleInboundOrderAll(orderId)}
-                          />
-                        </label>
-                        <button
-                          type="button"
-                          className="order-ref-btn mono"
-                          onClick={() => toggleInboundOrderExpanded(orderId)}
-                        >
-                          {group.orderRef}
-                        </button>
-                        <span className="muted"> · {group.lines.length} 行</span>
-                      </div>
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() => toggleInboundOrderExpanded(orderId)}
-                      >
-                        {expanded ? "收起" : "明细"}
+                  <li className={`pick-order${pickedCount ? " selected" : ""}`} key={orderId}>
+                    <div className="pick-order-main">
+                      <input
+                        type="checkbox"
+                        aria-label={`勾选订单 ${group.orderRef}`}
+                        checked={pickedCount === ids.length}
+                        ref={(el) => {
+                          if (el) el.indeterminate = pickedCount > 0 && pickedCount < ids.length;
+                        }}
+                        onChange={() => toggleInboundOrderAll(orderId)}
+                      />
+                      <button type="button" className="pick-order-open" aria-expanded={expanded}
+                        onClick={() => toggleInboundOrderExpanded(orderId)}>
+                        <PickThumb lines={group.lines} />
+                        <span className="cell-stack">
+                          <strong>{group.orderRef}</strong>
+                          <small className="ellipsis">{order?.shop || uniqueText(group.lines.map((line) => line.shop))}</small>
+                        </span>
+                        <span className="cell-stack pick-order-units">
+                          <span>{group.lines.length} 款 {group.lines.reduce((total, line) => total + line.qty, 0)} 件</span>
+                          <small className="ellipsis">{uniqueText(group.lines.map((line) => line.ip))}</small>
+                        </span>
+                        <span className="cell-stack pick-order-note">
+                          <span>{ship ? formatExpectedShip(ship, order?.expected_ship_period ?? group.lines[0].expected_ship_period) : ""}</span>
+                          {order && isPastDue(order, new Date()) && <small className="alert-text">已过预计时间</small>}
+                        </span>
+                        <Icon name="chevron" size={17} />
                       </button>
                     </div>
-                    {expanded &&
-                      group.lines.map((line) => (
-                        <label key={line.id}>
-                          <input
-                            type="checkbox"
-                            checked={selectedInboundIds.includes(line.id)}
-                            onChange={() => toggleInboundLine(line.id)}
-                          />
-                          {line.image_url ? (
-                            <img
-                              className="thumb"
-                              src={line.image_url}
-                              alt=""
-                              referrerPolicy="no-referrer"
+                    {expanded && (
+                      <ul className="line-list">
+                        {group.lines.map((line) => (
+                          <li className="line-item" key={line.id}>
+                            <input
+                              type="checkbox"
+                              aria-label={`勾选 ${line.name}`}
+                              checked={selectedInboundIds.includes(line.id)}
+                              onChange={() => toggleInboundLine(line.id)}
                             />
-                          ) : (
-                            <span className="thumb placeholder" />
-                          )}
-                          <span>
-                            {line.name}
-                            <span className="muted"> · x{line.qty}</span>
-                          </span>
-                        </label>
-                      ))}
-                  </div>
+                            <ProductThumb src={line.image_url} name={line.name} onPreview={() => showProductImage(line)} />
+                            <div className="line-item-name">
+                              <strong>{line.name}</strong>
+                              <small>{line.ip && <span>{line.ip}</span>}</small>
+                            </div>
+                            <span className="line-item-qty"><b>{line.qty}</b> 件</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </li>
                 );
-              })
-            )}
-          </div>
-          <div className="form-grid">
-            <CarrierSelect
-              value={inboundCarrier}
-              onChange={setInboundCarrier}
-            />
+              })}
+            </ul>
+          )}
+          <ActionBar
+            show={selectedInboundIds.length > 0}
+            label={`已选 ${selectedInboundIds.length} 款 ${inboundLines.filter((line) => selectedInboundIds.includes(line.id)).reduce((total, line) => total + line.qty, 0)} 件`}
+            onClear={() => setSelectedInboundIds([])}
+          >
+            <CarrierSelect value={inboundCarrier} onChange={setInboundCarrier} />
             <label>
               快递单号
               <input
                 value={inboundTrackingNo}
-                placeholder="可选"
+                placeholder={inboundPickedOrders > 1 ? "多单一起进时不填" : "可以不填"}
+                disabled={inboundPickedOrders > 1 && !inboundTrackingNo}
                 onChange={(e) => setInboundTrackingNo(e.target.value)}
               />
             </label>
-          </div>
-          <div className="toolbar">
             <button
               type="button"
               className="btn btn-primary"
               onClick={() => void onConfirmInboundToStock()}
             >
-              确认进库（已选 {selectedInboundIds.length}）
+              确认进库
             </button>
-          </div>
-
-          {shipments.length > 0 && (
-            <>
-              <div className="toolbar">
-                <h2>历史待确认</h2>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => void onConfirmAllInbound()}
-                >
-                  一键确认全部（{shipments.length}）
-                </button>
-              </div>
-              <p className="muted">旧流程遗留的「已发往仓库」包裹，确认后变为在库。</p>
-              {shipments.map((shipment) => (
-                <article className="ship-card" key={shipment.id}>
-                  <header>
-                    <div>
-                      <strong className="mono">
-                        {shipment.tracking_no || "无单号"}
-                      </strong>{" "}
-                      · {CARRIER_LABEL[shipment.carrier]}
-                      <div className="muted">发货 {formatDate(shipment.shipped_at)}</div>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={() => void onConfirmInbound(shipment.id)}
-                    >
-                      确认到仓
-                    </button>
-                  </header>
-                  <OrderGroups
-                    groups={shipment.order_groups}
-                    fallback={shipment.items}
-                    barcode={(id, value) => void onUpdateLine(id, { barcode: value })}
-                  />
-                </article>
-              ))}
-            </>
-          )}
+          </ActionBar>
         </section>
       )}
 
@@ -5823,412 +5780,321 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
           [代码索引] docs/CODE_INDEX.md#feature-inventory
           ============================================================ */}
       {tab === "inventory" && (
-        <section className="panel">
-          <p className="muted">
-            仅显示当前在库订单。合箱只做仓库编组，不改变货品状态，也不等于出库装箱。可将 B 箱作为子箱并入主箱 A（订单仍留在 B）。出库前请补齐条形码。
-          </p>
-          {missingBarcodeLines.length > 0 && (
-            <div className="warn-banner">
-              有 {missingBarcodeLines.length} 件在库商品尚未添加条形码
-              （涉及{" "}
-              {
-                new Set(missingBarcodeLines.map((line) => line.order_id)).size
-              }{" "}
-              笔订单）。展开明细可补录；出库时必须登记条码。
-            </div>
-          )}
-          <div className="form-grid inventory-filter-row">
-            <label>
-              搜索
+        <div className="inventory-layout">
+          <nav className="panel box-list" aria-label="库存箱">
+            {([
+              ["all", "全部在库", inventoryGroupsAll.length],
+              ["unboxed", "没放进箱子", inventoryGroupsAll.filter(([orderId]) => !stockBoxByOrderId.has(orderId)).length],
+            ] as const).map(([key, label, count]) => (
+              <button key={key} type="button" aria-pressed={inventoryBoxFilter === key}
+                onClick={() => onInventoryBoxFilterChange(key)}>
+                <span>{label}</span>
+                <b className="num">{count}</b>
+              </button>
+            ))}
+            {inventoryBoxSelectOptions.map(({ box, kind }) => (
+              <button key={box.id} type="button" className={kind === "child" ? "is-child" : ""}
+                aria-pressed={inventoryBoxFilter === String(box.id)}
+                onClick={() => onInventoryBoxFilterChange(String(box.id))}>
+                <span>
+                  {kind === "child" ? "子箱" : "箱"} #{box.box_no}
+                  {box.note && <small>{box.note}</small>}
+                </span>
+                <b className="num">{box.order_count}</b>
+              </button>
+            ))}
+          </nav>
+
+          <section className="panel">
+            {selectedInventoryBox && (
+              <div className="box-tools">
+                <h2>
+                  {selectedInventoryBox.parent_id != null
+                    ? `子箱 #${selectedInventoryBox.box_no}，在主箱 #${selectedInventoryBox.parent_box_no} 里`
+                    : (selectedInventoryBox.child_boxes?.length ?? 0) > 0
+                      ? `主箱 #${selectedInventoryBox.box_no}，含子箱 ${selectedInventoryBox.child_boxes.map((c) => `#${c.box_no}`).join("、")}`
+                      : `库存箱 #${selectedInventoryBox.box_no}`}
+                </h2>
+                <form className="box-note" onSubmit={(e) => { e.preventDefault(); void onSaveStockBoxNote(); }}>
+                  <input
+                    aria-label="箱子备注"
+                    value={stockBoxNoteDraft}
+                    placeholder="给箱子写个备注"
+                    onChange={(e) => setStockBoxNoteDraft(e.target.value)}
+                  />
+                  <button type="submit" className="btn"
+                    disabled={stockBoxNoteDraft.trim() === (selectedInventoryBox.note || "")}>保存备注</button>
+                </form>
+                {selectedInventoryBox.parent_id != null ? (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void onDetachChildBox(selectedInventoryBox.id)}
+                  >
+                    从主箱拆出
+                  </button>
+                ) : (selectedInventoryBox.child_boxes?.length ?? 0) === 0 && stockBoxes.some((b) => b.id !== selectedInventoryBox.id && b.parent_id == null) ? (
+                  <span className="btn-row">
+                    <select
+                      aria-label="并入哪个主箱"
+                      value={mergeParentBoxId}
+                      onChange={(e) => setMergeParentBoxId(e.target.value)}
+                    >
+                      <option value="">并入主箱…</option>
+                      {stockBoxes
+                        .filter(
+                          (b) =>
+                            b.id !== selectedInventoryBox.id &&
+                            b.parent_id == null,
+                        )
+                        .map((b) => (
+                          <option key={b.id} value={String(b.id)}>
+                            #{b.box_no}
+                            {b.note ? ` ${b.note}` : ""}
+                            {`（${b.order_count} 单`}
+                            {b.child_boxes?.length
+                              ? ` + ${b.child_boxes.length} 子箱`
+                              : ""}
+                            ）
+                          </option>
+                        ))}
+                    </select>
+                    {mergeParentBoxId && (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={() => void onMergeChildIntoMain()}
+                      >
+                        并入
+                      </button>
+                    )}
+                  </span>
+                ) : null}
+                <button
+                  type="button"
+                  className="btn btn-quiet btn-danger"
+                  onClick={() => void onDissolveStockBox(selectedInventoryBox.id)}
+                >
+                  解散箱子
+                </button>
+              </div>
+            )}
+
+            <div className="filter-bar">
               <input
                 type="search"
+                className="list-search"
+                aria-label="在库存里找"
                 value={inventoryQ}
-                placeholder="店铺 / IP / 种类 / 订单号 / 品名 / 条码 / 箱号备注"
+                placeholder="找订单号、商品、店铺、IP、条形码、箱子备注"
                 onChange={(e) => setInventoryQ(e.target.value)}
               />
-            </label>
-            <label>
-              箱号筛选
-              <select
-                value={inventoryBoxFilter}
-                onChange={(e) => onInventoryBoxFilterChange(e.target.value)}
-              >
-                <option value="all">全部在库</option>
-                <option value="unboxed">未合箱</option>
-                {inventoryBoxSelectOptions.map(({ box, kind }) => {
-                  const note = box.note ? ` · ${box.note}` : " · 无备注";
-                  const counts = `（${box.order_count} 单）`;
-                  if (kind === "child") {
-                    return (
-                      <option key={box.id} value={String(box.id)}>
-                        {`　└ 子箱 #${box.box_no}${note}${counts}`}
-                      </option>
-                    );
-                  }
-                  const childCount = box.child_boxes?.length ?? 0;
-                  const mainTag =
-                    childCount > 0
-                      ? `（主箱 · ${childCount} 子箱）`
-                      : "";
-                  return (
-                    <option key={box.id} value={String(box.id)}>
-                      {`#${box.box_no}${mainTag}${note}${counts}`}
-                    </option>
-                  );
-                })}
-              </select>
-            </label>
-          </div>
-          <div className="toolbar">
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => void onCombineInventoryOrders()}
-            >
-              {selectedInventoryOrderIds.length > 0
-                ? addToBoxId
-                  ? `将订单添加到 #${
-                      stockBoxes.find((b) => String(b.id) === addToBoxId)
-                        ?.box_no ?? addToBoxId
-                    }（已选 ${selectedInventoryOrderIds.length} 单）`
-                  : `合箱（已选 ${selectedInventoryOrderIds.length} 单）`
-                : selectedInventoryBox
-                  ? "保存备注"
-                  : "合箱"}
-            </button>
-            <label className="inline-filter">
-              目标箱
-              <select
-                value={addToBoxId}
-                onChange={(e) => setAddToBoxId(e.target.value)}
-              >
-                <option value="">选择目标箱…</option>
-                {inventoryBoxSelectOptions.map(({ box, kind }) => (
-                  <option key={box.id} value={String(box.id)}>
-                    {kind === "child" ? "　└ " : ""}#{box.box_no}
-                    {box.note ? ` · ${box.note}` : ""}
-                    {`（${box.order_count} 单）`}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="inline-filter">
-              箱子备注
-              <input
-                value={stockBoxNoteDraft}
-                placeholder="点合箱时一并保存"
-                onChange={(e) => setStockBoxNoteDraft(e.target.value)}
-              />
-            </label>
-            {selectedInventoryBox && (
-              <button
-                type="button"
-                className="btn btn-danger"
-                onClick={() => void onDissolveStockBox(selectedInventoryBox.id)}
-              >
-                解散当前箱
-              </button>
+              {(missingBarcodeLines.length > 0 || inventoryMissingOnly) && (
+                <button type="button" className="btn toggle-btn is-warn" aria-pressed={inventoryMissingOnly}
+                  onClick={() => setInventoryMissingOnly((value) => !value)}>
+                  缺条形码 <b className="num">{missingBarcodeLines.length}</b> 款
+                </button>
+              )}
+              <button type="button" className="btn bar-end" onClick={() => {
+                setPackingSourceBox(inventoryBoxFilter === "all" ? "" : inventoryBoxFilter);
+                setPackingQuery("");
+                setPackingItemId("");
+                setPackingPageSize(24);
+                goToTab("packing");
+              }}>拿去分包</button>
+            </div>
+            {inventoryMissingOnly && (
+              <p className="list-note">点开订单补录条形码。出库前没补的，要写明原因才能发。</p>
             )}
-            <button type="button" className="btn" onClick={() => {
-              setPackingSourceBox(inventoryBoxFilter === "all" ? "" : inventoryBoxFilter);
-              setPackingQuery("");
-              setPackingItemId("");
-              setPackingPageSize(24);
-              goToTab("packing");
-            }}>去分包</button>
-            <span className="muted">
-              显示 {filteredInventoryGroups.length} 单
-              {inventoryQ.trim() ? ` · 搜索「${inventoryQ.trim()}」` : ""}
-            </span>
-          </div>
-          {selectedInventoryBox &&
-            selectedInventoryBox.parent_id == null &&
-            (selectedInventoryBox.child_boxes?.length ?? 0) === 0 && (
-            <div className="toolbar">
-              <span className="muted">
-                当前 B 箱 #{selectedInventoryBox.box_no}
-              </span>
-              <label className="inline-filter">
-                并入主箱
-                <select
-                  value={mergeParentBoxId}
-                  onChange={(e) => setMergeParentBoxId(e.target.value)}
-                >
-                  <option value="">选择主箱 A…</option>
-                  {stockBoxes
-                    .filter(
-                      (b) =>
-                        b.id !== selectedInventoryBox.id &&
-                        b.parent_id == null,
-                    )
-                    .map((b) => (
-                      <option key={b.id} value={String(b.id)}>
-                        #{b.box_no}
-                        {b.note ? ` · ${b.note}` : ""}
-                        {`（${b.order_count} 单`}
-                        {b.child_boxes?.length
-                          ? ` + ${b.child_boxes.length} 子箱`
-                          : ""}
-                        ）
-                      </option>
-                    ))}
-                </select>
-              </label>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => void onMergeChildIntoMain()}
-              >
-                合并为子箱
-              </button>
-            </div>
-          )}
-          {selectedInventoryBox?.parent_id != null && (
-            <div className="toolbar">
-              <span className="muted">
-                当前为子箱 #{selectedInventoryBox.box_no}，隶属于主箱 #
-                {selectedInventoryBox.parent_box_no}
-              </span>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => void onDetachChildBox(selectedInventoryBox.id)}
-              >
-                从主箱拆出
-              </button>
-            </div>
-          )}
-          {selectedInventoryBox &&
-            selectedInventoryBox.parent_id == null &&
-            (selectedInventoryBox.child_boxes?.length ?? 0) > 0 && (
-            <div className="toolbar">
-              <span className="muted">
-                当前为主箱 #{selectedInventoryBox.box_no}，子箱：
-                {selectedInventoryBox.child_boxes
-                  .map((c) => `#${c.box_no}`)
-                  .join("、")}
-              </span>
-            </div>
-          )}
-          {filteredInventoryGroups.length > 0 && (
-            <div className="toolbar order-select-bar">
-              <label className="check-inline">
-                <input
-                  type="checkbox"
-                  checked={
-                    filteredInventoryGroups.length > 0 &&
-                    filteredInventoryGroups.every(([orderId]) =>
-                      selectedInventoryOrderIds.includes(orderId),
-                    )
-                  }
-                  ref={(el) => {
-                    if (!el) return;
-                    const visibleIds = filteredInventoryGroups.map(
-                      ([orderId]) => orderId,
-                    );
-                    const selectedVisible = visibleIds.filter((id) =>
-                      selectedInventoryOrderIds.includes(id),
-                    );
-                    el.indeterminate =
-                      selectedVisible.length > 0 &&
-                      selectedVisible.length < visibleIds.length;
-                  }}
-                  onChange={(e) => {
-                    const visibleIds = filteredInventoryGroups.map(
-                      ([orderId]) => orderId,
-                    );
-                    if (e.target.checked) {
-                      setSelectedInventoryOrderIds((current) => [
-                        ...new Set([...current, ...visibleIds]),
-                      ]);
-                    } else {
-                      const drop = new Set(visibleIds);
-                      setSelectedInventoryOrderIds((current) =>
-                        current.filter((id) => !drop.has(id)),
-                      );
-                    }
-                  }}
-                />
-                全选当前列表
-              </label>
-              <span className="muted">
-                列表已选{" "}
-                {
-                  filteredInventoryGroups.filter(([orderId]) =>
-                    selectedInventoryOrderIds.includes(orderId),
-                  ).length
-                }{" "}
-                / {filteredInventoryGroups.length}
-                {selectedInventoryOrderIds.length >
-                filteredInventoryGroups.filter(([orderId]) =>
-                  selectedInventoryOrderIds.includes(orderId),
-                ).length
-                  ? ` · 合计勾选 ${selectedInventoryOrderIds.length}`
-                  : ""}
-              </span>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setSelectedInventoryOrderIds([])}
-              >
-                清空勾选
-              </button>
-            </div>
-          )}
-          <div className="item-pick">
+
             {filteredInventoryGroups.length === 0 ? (
               <div className="empty">
                 {stockLines.length === 0
-                  ? "暂无在库货品"
-                  : "当前筛选下没有订单"}
+                  ? "仓库里还没有货。到货后在「到货扫码」或「进库」登记。"
+                  : "没有符合条件的订单。"}
               </div>
             ) : (
-              filteredInventoryGroups.map(([orderId, group]) => {
-                const box = stockBoxByOrderId.get(orderId);
-                const expanded = expandedInventoryOrderIds.includes(orderId);
-                const selected = selectedInventoryOrderIds.includes(orderId);
-                const missingCount = group.lines.filter(
-                  (line) => !(line.barcode || "").trim(),
-                ).length;
-                const shopSummary = (() => {
-                  const seen = new Set<string>();
-                  const shops: string[] = [];
-                  for (const line of group.lines) {
-                    const shop = (line.shop || "").trim();
-                    if (!shop || seen.has(shop)) continue;
-                    seen.add(shop);
-                    shops.push(shop);
-                  }
-                  return shops;
-                })();
-                const ipSummary = (() => {
-                  const seen = new Set<string>();
-                  const ips: string[] = [];
-                  for (const line of group.lines) {
-                    const ip = (line.ip || "").trim();
-                    if (!ip || seen.has(ip)) continue;
-                    seen.add(ip);
-                    ips.push(ip);
-                  }
-                  return ips;
-                })();
-                return (
-                  <div className="order-sub" key={orderId}>
-                    <div className="order-sub-head">
-                      <div className="order-sub-check">
-                        <label className="order-check">
+              <>
+                <div className="pick-list-head">
+                  <label className="check-inline">
+                    <input
+                      type="checkbox"
+                      checked={filteredInventoryGroups.every(([orderId]) =>
+                        selectedInventoryOrderIds.includes(orderId),
+                      )}
+                      ref={(el) => {
+                        if (!el) return;
+                        const visibleIds = filteredInventoryGroups.map(
+                          ([orderId]) => orderId,
+                        );
+                        const selectedVisible = visibleIds.filter((id) =>
+                          selectedInventoryOrderIds.includes(id),
+                        );
+                        el.indeterminate =
+                          selectedVisible.length > 0 &&
+                          selectedVisible.length < visibleIds.length;
+                      }}
+                      onChange={(e) => {
+                        const visibleIds = filteredInventoryGroups.map(
+                          ([orderId]) => orderId,
+                        );
+                        if (e.target.checked) {
+                          setSelectedInventoryOrderIds((current) => [
+                            ...new Set([...current, ...visibleIds]),
+                          ]);
+                        } else {
+                          const drop = new Set(visibleIds);
+                          setSelectedInventoryOrderIds((current) =>
+                            current.filter((id) => !drop.has(id)),
+                          );
+                        }
+                      }}
+                    />
+                    全选
+                  </label>
+                  <span className="muted">
+                    {filteredInventoryGroups.length} 单，
+                    {filteredInventoryGroups.reduce((total, [, group]) =>
+                      total + group.lines.reduce((sum, line) => sum + (line.stock_qty ?? line.qty), 0), 0)} 件
+                  </span>
+                </div>
+                <ul className="pick-list">
+                  {filteredInventoryGroups.map(([orderId, group]) => {
+                    const box = stockBoxByOrderId.get(orderId);
+                    // 只看缺条形码时默认展开, 方便连着补
+                    const expanded = inventoryMissingOnly !== expandedInventoryOrderIds.includes(orderId);
+                    const selected = selectedInventoryOrderIds.includes(orderId);
+                    const missingCount = group.lines.filter(
+                      (line) => !(line.barcode || "").trim(),
+                    ).length;
+                    return (
+                      <li className={`pick-order${selected ? " selected" : ""}`} key={orderId}>
+                        <div className="pick-order-main">
                           <input
                             type="checkbox"
+                            aria-label={`勾选订单 ${group.orderRef}`}
                             checked={selected}
                             onChange={() => toggleInventoryOrderSelected(orderId)}
                           />
-                        </label>
-                        <button
-                          type="button"
-                          className="order-ref-btn mono"
-                          onClick={() => toggleInventoryOrderExpanded(orderId)}
-                        >
-                          {group.orderRef}
-                        </button>
-                        <span className="muted"> · {group.lines.length} 款 / {group.lines.reduce((sum, line) => sum + (line.stock_qty ?? line.qty), 0)} 件</span>
-                        {shopSummary.length > 0 && (
-                          <span
-                            className="muted ellipsis inventory-meta"
-                            title={shopSummary.join(" / ")}
-                          >
-                            {" "}
-                            · {shopSummary.join(" / ")}
-                          </span>
-                        )}
-                        {ipSummary.length > 0 && (
-                          <span
-                            className="muted ellipsis inventory-meta"
-                            title={ipSummary.join(" / ")}
-                          >
-                            {" "}
-                            · IP {ipSummary.join(" / ")}
-                          </span>
-                        )}
-                        {missingCount > 0 && (
-                          <span className="badge warn-badge">
-                            {missingCount} 件无条码
-                          </span>
-                        )}
-                        {box ? (
-                          <span className="badge in_stock">
-                            {box.parent_box_no != null
-                              ? `子箱 #${box.box_no}→主箱 #${box.parent_box_no}`
-                              : (box.child_boxes?.length ?? 0) > 0
-                                ? `主箱 #${box.box_no}`
-                                : `库存箱 #${box.box_no}`}
-                            {box.note ? ` · ${box.note}` : ""}
-                          </span>
-                        ) : (
-                          <span className="muted"> · 未合箱</span>
-                        )}
-                      </div>
-                      <span className="order-row-actions">
-                        {box && (
-                          <button
-                            type="button"
-                            className="btn"
-                            onClick={() =>
-                              void onRemoveInventoryOrder(box.id, orderId)
-                            }
-                          >
-                            移出合箱
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() => toggleInventoryOrderExpanded(orderId)}
-                        >
-                          {expanded ? "收起" : "明细"}
-                        </button>
-                      </span>
-                    </div>
-                    {expanded &&
-                      group.lines.map((line) => (
-                        <div
-                          className={`order-line-compact inventory-detail-line${!(line.barcode || "").trim() ? " missing-barcode" : ""}`}
-                          key={line.id}
-                        >
-                          <ProductThumb src={line.image_url} name={line.name} onPreview={() => showProductImage(line)} />
-                          <span
-                            className="line-name-cell"
-                            title={
-                              line.product_kind
-                                ? `${line.product_kind} · ${line.name}`
-                                : line.name
-                            }
-                          >
-                            <KindSelect
-                              value={line.product_kind || ""}
-                              options={productKinds}
-                              onSave={(product_kind) =>
-                                void onUpdateLine(line.id, { product_kind })
-                              }
-                            />
-                            <span className="inventory-detail-product">
-                              <strong>{line.name}<span className="item-quantity"> × {line.stock_qty ?? line.qty} 件</span></strong>
-                              {line.stock_qty != null && line.stock_qty !== line.qty && <small className="muted">下单 {line.qty} 件 · 在库 {line.stock_qty} 件</small>}
+                          <button type="button" className="pick-order-open" aria-expanded={expanded}
+                            onClick={() => toggleInventoryOrderExpanded(orderId)}>
+                            <PickThumb lines={group.lines} />
+                            <span className="cell-stack">
+                              <strong>{group.orderRef}</strong>
+                              <small className="ellipsis">{uniqueText(group.lines.map((line) => line.shop))}</small>
                             </span>
-                          </span>
-                          <BarcodeInput
-                            value={line.barcode || ""}
-                            onSave={(barcode) =>
-                              void onUpdateLine(line.id, { barcode })
-                            }
-                          />
+                            <span className="cell-stack pick-order-units">
+                              <span>
+                                {group.lines.length} 款 {group.lines.reduce((sum, line) => sum + (line.stock_qty ?? line.qty), 0)} 件
+                              </span>
+                              <small className="ellipsis">{uniqueText(group.lines.map((line) => line.ip))}</small>
+                            </span>
+                            <span className="cell-stack pick-order-note">
+                              {box ? (
+                                <span className="ellipsis" title={box.note || undefined}>
+                                  箱 #{box.box_no}{box.note ? ` ${box.note}` : ""}
+                                </span>
+                              ) : <span className="muted">没放进箱子</span>}
+                              {missingCount > 0 && <small className="warn-text">{missingCount} 款缺条形码</small>}
+                            </span>
+                            <Icon name="chevron" size={17} />
+                          </button>
                         </div>
-                      ))}
-                  </div>
-                );
-              })
+                        {expanded && (
+                          <ul className="line-list">
+                            {group.lines.map((line) => (
+                              <li
+                                className={`line-item${!(line.barcode || "").trim() ? " is-missing" : ""}`}
+                                key={line.id}
+                              >
+                                <ProductThumb src={line.image_url} name={line.name} onPreview={() => showProductImage(line)} />
+                                <div className="line-item-name">
+                                  <strong>{line.name}</strong>
+                                  <small>
+                                    <KindSelect
+                                      value={line.product_kind || ""}
+                                      options={productKinds}
+                                      onSave={(product_kind) =>
+                                        void onUpdateLine(line.id, { product_kind })
+                                      }
+                                    />
+                                    {line.ip && <span>{line.ip}</span>}
+                                    {line.stock_qty != null && line.stock_qty !== line.qty && (
+                                      <span>下单 {line.qty} 件，在库 {line.stock_qty} 件</span>
+                                    )}
+                                  </small>
+                                </div>
+                                <span className="line-item-qty"><b>{line.stock_qty ?? line.qty}</b> 件</span>
+                                <BarcodeInput
+                                  value={line.barcode || ""}
+                                  onSave={(barcode) =>
+                                    void onUpdateLine(line.id, { barcode })
+                                  }
+                                />
+                              </li>
+                            ))}
+                            {box && (
+                              <li className="line-item line-item-foot">
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  onClick={() =>
+                                    void onRemoveInventoryOrder(box.id, orderId)
+                                  }
+                                >
+                                  从箱 #{box.box_no} 移出这单
+                                </button>
+                              </li>
+                            )}
+                          </ul>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </>
             )}
-          </div>
-        </section>
+            <ActionBar
+              show={selectedInventoryOrderIds.length > 0}
+              label={`已选 ${selectedInventoryOrderIds.length} 单`}
+              onClear={() => setSelectedInventoryOrderIds([])}
+            >
+              <label>
+                放进
+                <select
+                  value={addToBoxId}
+                  onChange={(e) => setAddToBoxId(e.target.value)}
+                >
+                  <option value="">{combineTarget ? `合到箱 #${combineTarget.box_no}` : "新库存箱"}</option>
+                  {inventoryBoxSelectOptions.map(({ box, kind }) => (
+                    <option key={box.id} value={String(box.id)}>
+                      {kind === "child" ? "　└ " : ""}#{box.box_no}
+                      {box.note ? ` ${box.note}` : ""}
+                      {`（${box.order_count} 单）`}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {!addToBoxId && (
+                <label>
+                  备注
+                  <input
+                    value={newBoxNote}
+                    placeholder={combineTarget?.note || "可以不填"}
+                    onChange={(e) => setNewBoxNote(e.target.value)}
+                  />
+                </label>
+              )}
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void onCombineInventoryOrders()}
+              >
+                {addToBoxId ? "放进这个箱子" : combineTarget ? "合箱" : "放进新箱子"}
+              </button>
+            </ActionBar>
+          </section>
+        </div>
       )}
 
       {/* ============================================================
@@ -6240,57 +6106,61 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
       {tab === "packing" && (
         <section className="parcel-workspace" aria-label="分包工作台">
           <div className="parcel-overview panel">
+            <h2 className="sr-only">分包工作台</h2>
             <div className="parcel-overview-head">
-              <div>
-                <h2>分包工作台</h2>
-                <p className="muted">选择库存来源，扫码或点选商品，按实际装入的件数记账。</p>
-              </div>
+              <dl className="parcel-metrics">
+                <div><dt>{isParcelSource ? "原包可移" : "还没装"}</dt><dd><b className="num">{sourceRemaining}</b> 件</dd></div>
+                <div><dt>已装进小包</dt><dd><b className="num">{draftUnits}</b> 件</dd></div>
+                <div><dt>装好的小包</dt><dd><b className="num">{packedBoxes}</b> / {draftBoxes.length} 包</dd></div>
+              </dl>
               <div className="parcel-tools">
                 <input ref={parcelImportRef} type="file" hidden accept=".json,application/json" onChange={(e) => {
                   const file = e.currentTarget.files?.[0];
                   e.currentTarget.value = "";
                   if (file) void importParcelPlan(file);
                 }} />
-                <button className="btn" type="button" onClick={() => parcelImportRef.current?.click()}>导入方案</button>
-                <button className="btn" type="button" disabled={!draftUnits} onClick={() => exportParcelPlan()}>导出方案</button>
-                <button className="btn" type="button" disabled={loading || !draftBoxes.some((box) => box.item_ids.length)}
-                  onClick={openParcelRepack}>按金额重新拆分</button>
                 {canUndoRepack && !savedRepackBackup?.moveSourceUid && (
                   <button className="btn" type="button" onClick={undoParcelRepack}>撤销重新拆分</button>
                 )}
-                <button className="btn" type="button" disabled={!draftUnits} onClick={() => void onExportDraftPacking()}>装箱明细 Excel</button>
-                <button className="btn" type="button" disabled={!draftUnits} onClick={() => openGroceryExport()}>导出杂货模板</button>
+                <Menu label="导入">
+                  <button type="button" onClick={() => forwarderFileRef.current?.click()}>
+                    转运公司回单<small>把已发出的小包转成出库批次</small>
+                  </button>
+                  <button type="button" onClick={() => parcelImportRef.current?.click()}>
+                    分箱方案<small>读取之前导出的方案文件</small>
+                  </button>
+                </Menu>
+                <Menu label="导出" disabled={!draftUnits}>
+                  <button type="button" onClick={() => void onExportDraftPacking()}>装箱明细 Excel</button>
+                  <button type="button" onClick={() => openGroceryExport()}>杂货模板</button>
+                  <button type="button" onClick={() => exportParcelPlan()}>分箱方案</button>
+                </Menu>
+                <button className="btn" type="button" disabled={loading || !draftBoxes.some((box) => box.item_ids.length)}
+                  onClick={openParcelRepack}>按金额重新拆分</button>
                 <button className="btn btn-primary" type="button" disabled={!draftUnits} onClick={goToOutboundReview}>去出库核对</button>
               </div>
             </div>
-            <ForwarderImport onApplied={(summary) => {
+            <ForwarderImport inputRef={forwarderFileRef} onApplied={(summary) => {
               // 服务器上的草稿已移出发出的小包；重新载入页面，拿服务器版本
               window.alert(summary);
               window.location.reload();
             }} />
-            <dl className="parcel-metrics">
-              <div><dt>{isParcelSource ? "原包可移" : "当前来源待装"}</dt><dd>{sourceRemaining}<small> 件</small></dd></div>
-              <div><dt>草稿已装</dt><dd>{draftUnits}<small> 件</small></dd></div>
-              <div><dt>已完成小包</dt><dd>{packedBoxes}<small> / {draftBoxes.length}</small></dd></div>
-            </dl>
-            <div className="parcel-strip-head">
-              <span className="muted">小包列表 · 草稿自动保存到数据库</span>
-              <button className="btn btn-primary" type="button" onClick={openNewParcel}>＋ 新建小包</button>
+            <div className="parcel-strip" aria-label="小包列表">
+              <button className="parcel-new" type="button" onClick={openNewParcel}>
+                <Icon name="plus" size={17} />新建小包
+              </button>
+              {orderedDraftBoxes.map(({ box }) => (
+                <button key={box.uid} type="button" className={`parcel-chip${box.packed ? " is-packed" : ""}`} aria-pressed={box.uid === packingBox?.uid}
+                  onClick={() => { setPackingBoxUid(box.uid); setError(""); }}>
+                  <strong>小包 {box.box_no}</strong>
+                  <span>{box.packed ? "已装好" : "装箱中"}</span>
+                  <small>
+                    {draftItems(box).reduce((sum, item) => sum + item.qty, 0)} 件，{draftParcelAmount(box)}，{box.gross_weight.trim() ? box.gross_weight + " kg" : "没称重"}
+                  </small>
+                </button>
+              ))}
+              {!draftBoxes.length && <span className="muted">装箱过程会自动保存，换浏览器也能接着装。</span>}
             </div>
-            {draftBoxes.length > 0 && (
-              <div className="parcel-strip" aria-label="小包列表">
-                {orderedDraftBoxes.map(({ box }) => (
-                  <button key={box.uid} type="button" className="parcel-chip" aria-pressed={box.uid === packingBox?.uid}
-                    onClick={() => { setPackingBoxUid(box.uid); setError(""); }}>
-                    <strong>小包 {box.box_no}</strong>
-                    <span>{box.packed ? "已完成" : "装箱中"}</span>
-                    <small>{draftItems(box).reduce((sum, item) => sum + item.qty, 0)} 件 · {draftParcelAmount(box)}
-                      <span> · {box.gross_weight.trim() ? box.gross_weight + " kg" : "未称毛重"}</span>
-                    </small>
-                  </button>
-                ))}
-              </div>
-            )}
           </div>
 
           <dialog ref={repackDialog} className="repack-dialog" aria-labelledby="repack-title" onClose={resetRepackDialog}>
@@ -6467,10 +6337,10 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
                   : packingTerm ? "找到 " + packingMatches.length + " 条明细" : isParcelSource
                     ? "扫码后按回车可连续移入" : "扫码后按回车可连续装箱"}
               </div>
-              <div className="parcel-list-toggle" aria-label="待装清单查看方式">
-                <button type="button" className="btn" aria-pressed={packingListView === "products"}
+              <div className="segmented parcel-list-toggle" role="group" aria-label="待装清单查看方式">
+                <button type="button" aria-pressed={packingListView === "products"}
                   onClick={() => { setPackingListView("products"); setPackingPageSize(24); }}>按商品</button>
-                <button type="button" className="btn" aria-pressed={packingListView === "orders"}
+                <button type="button" aria-pressed={packingListView === "orders"}
                   onClick={() => { setPackingListView("orders"); setPackingPageSize(24); }}>按订单</button>
               </div>
               <div className="parcel-pick-list">
@@ -6901,293 +6771,286 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
       )}
 
       {tab === "outbound" && (
-        <section className="parcel-workspace" aria-label="出库">
-          <nav className="parcel-nav" aria-label="出库工作区">
-            {([
-              ["review", "核对出库"],
-              ["history", "已有批次"],
-            ] as const).map(([key, label]) => (
-              <button type="button" key={key} className="btn" aria-pressed={outboundView === key}
-                onClick={() => { setOutboundView(key); setError(""); }}>
-                {label}{key === "review" && draftBoxes.length > 0 ? " (" + draftBoxes.length + ")" : ""}
-              </button>
+        <div className="stage-strip" role="group" aria-label="出库工作区">
+          {([
+            ["review", "核对出库", draftBoxes.length],
+            ["history", "已有批次", batches.length >= 50 ? "50+" : batches.length],
+          ] as const).map(([key, label, count]) => (
+            <button type="button" key={key} aria-pressed={outboundView === key}
+              onClick={() => { setOutboundView(key); setError(""); }}>
+              {label}<b className="num">{count}</b>
+            </button>
+          ))}
+        </div>
+      )}
+      {tab === "outbound" && outboundView === "review" && !draftBoxes.length && (
+        <section className="panel">
+          <div className="empty">
+            <p>还没有装好的小包。</p>
+            <button type="button" className="btn btn-primary" onClick={() => goToTab("packing")}>去分包工作台装箱</button>
+          </div>
+        </section>
+      )}
+      {tab === "outbound" && outboundView === "review" && draftBoxes.length > 0 && (
+        <div className="split">
+          <section className="panel">
+            <header className="section-head">
+              <h2>核对小包</h2>
+              <span className="muted">{draftBoxes.length} 包 {draftUnits} 件</span>
+              <button type="button" className="btn bar-end" onClick={() => goToTab("packing")}>回工作台装箱</button>
+            </header>
+            {draftBoxes.some((box) => !box.tracking_no.trim()) && (
+              <p className="list-note is-warn">
+                还有 {draftBoxes.filter((box) => !box.tracking_no.trim()).length} 包没填快递单号。点开小包填写。
+              </p>
+            )}
+            {orderedDraftBoxes.map(({ box, index }) => (
+              <details key={box.uid} className="review-box">
+                <summary>
+                  <strong>小包 {box.box_no}</strong>
+                  <span>{draftItems(box).reduce((sum, item) => sum + item.qty, 0)} 件</span>
+                  <span className={box.tracking_no.trim() ? "" : "warn-text"}>
+                    {box.tracking_no.trim() || "没填快递单号"}
+                  </span>
+                  <span className="muted">{box.gross_weight.trim() ? box.gross_weight + " kg" : "没称重"}</span>
+                  <Icon name="chevron" size={17} />
+                </summary>
+                {renderParcelFields(box, index, true)}
+                <ul className="line-list" aria-label={"小包 " + box.box_no + " 商品明细"}>
+                  {draftItems(box).map(({ item_id, qty }) => {
+                    const line = stockById.get(item_id);
+                    return (
+                      <li className="line-item" key={item_id}>
+                        <ProductThumb src={line?.image_url} name={line?.name ?? "商品"} onPreview={line ? () => showProductImage(line) : undefined} />
+                        <div className="line-item-name">
+                          <strong>{line?.name ?? "明细 #" + item_id}</strong>
+                          <small>{line ? (line.order_ref || "订单 #" + line.order_id) : <span className="alert-text">已不在库，请核对</span>}</small>
+                        </div>
+                        <span className="line-item-qty"><b>{qty}</b> 件</span>
+                        {line && !line.barcode?.trim() && <span className="warn-text">缺条形码</span>}
+                      </li>
+                    );
+                  })}
+                  {!box.item_ids.length && <li className="warn-text">空包，回工作台装入商品或移除</li>}
+                </ul>
+                <button type="button" className="btn" onClick={() => {
+                  setPackingBoxUid(box.uid);
+                  goToTab("packing");
+                }}>去工作台调整这包</button>
+              </details>
             ))}
-          </nav>
+          </section>
 
-          {outboundView === "review" && (
-            <section className="panel parcel-review">
-              <div className="parcel-card-heading">
-                <h2>核对出库</h2>
-                <span className="muted">{draftBoxes.length} 包 · {draftUnits} 件</span>
-                <button type="button" className="btn" onClick={() => goToTab("packing")}>打开分包工作台</button>
-              </div>
-              {!draftBoxes.length && <div className="empty">请先在分包工作台装入商品</div>}
-              {orderedDraftBoxes.map(({ box, index }) => (
-                <details key={box.uid} className="parcel-details parcel-review-box">
-                  <summary>
-                    <strong>小包 {box.box_no}</strong>
-                    <span>{draftItems(box).reduce((sum, item) => sum + item.qty, 0)} 件</span>
-                    <span className={box.tracking_no.trim() ? "muted" : "warn-text"}>
-                      {box.tracking_no.trim() || "待填写运单"}
-                    </span>
-                    <span className="muted">{box.gross_weight.trim() ? box.gross_weight + " kg" : "未称毛重"}</span>
-                  </summary>
-                  <ul className="parcel-review-products" aria-label={"小包 " + box.box_no + " 商品明细"}>
-                    {draftItems(box).map(({ item_id, qty }) => {
-                      const line = stockById.get(item_id);
-                      return (
-                        <li key={item_id}>
-                          <ProductThumb src={line?.image_url} name={line?.name ?? "商品"} onPreview={line ? () => showProductImage(line) : undefined} />
-                          <span className="parcel-product">
-                            <strong>{line?.name ?? "明细 #" + item_id}<span className="item-quantity"> × {qty} 件</span></strong>
-                            <small className="muted">{line ? (line.order_ref || "订单 #" + line.order_id) : "已不在库，请核对"}</small>
-                          </span>
-                        </li>
-                      );
-                    })}
-                    {!box.item_ids.length && <li className="warn-text">空包，请回工作台调整</li>}
-                  </ul>
-                  {renderParcelFields(box, index, true)}
-                  <button type="button" className="btn" onClick={() => {
-                    setPackingBoxUid(box.uid);
-                    goToTab("packing");
-                  }}>去工作台调整</button>
-                </details>
-              ))}
-              {draftMissingBarcodeLines.length > 0 && (
-                <div className="warn-banner">
-                  当前装箱中有 {draftMissingBarcodeLines.length} 行未登记条形码，创建批次前须补齐，或勾选特殊情况并备注。
-                </div>
-              )}
-              <label className="inline-filter">
+          <aside className="panel split-side">
+            <h2>建出库批次</h2>
+            <div className="form-grid">
+              <label className="full">
                 批次备注
                 <input
                   value={batchNote}
                   onChange={(e) => setBatchNote(e.target.value)}
                 />
               </label>
-              <div className="form-grid">
-                <label>
-                  运费汇率（国际）
-                  <input
-                    type="number"
-                    min={0}
-                    step="0.0001"
-                    value={freightExchangeRate}
-                    placeholder="可后补"
-                    onChange={(e) => setFreightExchangeRate(e.target.value)}
-                  />
-                </label>
-                <label>
-                  运费单价（JPY）
-                  <input
-                    type="number"
-                    min={0}
-                    step="1"
-                    value={freightUnitPrice}
-                    placeholder="可后补"
-                    onChange={(e) => setFreightUnitPrice(e.target.value)}
-                  />
-                </label>
-                <label>
-                  计费重量
-                  <input
-                    type="number"
-                    min={0}
-                    step="0.01"
-                    value={chargeableWeight}
-                    placeholder="可后补"
-                    onChange={(e) => setChargeableWeight(e.target.value)}
-                  />
-                </label>
-                <label>
-                  发货日期
-                  <input
-                    type="date"
-                    value={invoiceShipDate}
-                    onChange={(e) => setInvoiceShipDate(e.target.value)}
-                  />
-                </label>
-              </div>
-              <label className="inline-check">
+              <label className="full">
+                发货日期
                 <input
-                  type="checkbox"
-                  checked={outboundAllowMissingBarcode}
-                  onChange={(e) => setOutboundAllowMissingBarcode(e.target.checked)}
+                  type="date"
+                  value={invoiceShipDate}
+                  onChange={(e) => setInvoiceShipDate(e.target.value)}
                 />
-                特殊情况：允许无条形码出库
               </label>
-              {outboundAllowMissingBarcode && (
-                <label className="inline-filter">
-                  特殊情况备注 *
+              <label>
+                国际运费单价（日元）
+                <input
+                  type="number"
+                  min={0}
+                  step="1"
+                  value={freightUnitPrice}
+                  placeholder="可后补"
+                  onChange={(e) => setFreightUnitPrice(e.target.value)}
+                />
+              </label>
+              <label>
+                计费重量
+                <input
+                  type="number"
+                  min={0}
+                  step="0.01"
+                  value={chargeableWeight}
+                  placeholder="可后补"
+                  onChange={(e) => setChargeableWeight(e.target.value)}
+                />
+              </label>
+              <label className="full">
+                国际运费汇率
+                <input
+                  type="number"
+                  min={0}
+                  step="0.0001"
+                  value={freightExchangeRate}
+                  placeholder="可后补"
+                  onChange={(e) => setFreightExchangeRate(e.target.value)}
+                />
+              </label>
+            </div>
+            {(draftMissingBarcodeLines.length > 0 || outboundAllowMissingBarcode) && (
+              <div className="missing-box">
+                <p>{draftMissingBarcodeLines.length} 款商品没有条形码。补上后再建批次，或写明原因照常发。</p>
+                <label className="check-inline">
                   <input
-                    value={outboundMissingBarcodeNote}
-                    placeholder="说明为何无条码仍出库"
-                    onChange={(e) => setOutboundMissingBarcodeNote(e.target.value)}
+                    type="checkbox"
+                    checked={outboundAllowMissingBarcode}
+                    onChange={(e) => setOutboundAllowMissingBarcode(e.target.checked)}
                   />
+                  没有条形码也发
                 </label>
-              )}
-              <div className="toolbar">
-                <button type="button" className="btn" onClick={() => void onExportDraftPacking()}>装箱明细 Excel</button>
-                <button type="button" className="btn" disabled={!draftUnits} onClick={() => openGroceryExport()}>导出杂货模板</button>
-                <button type="button" className="btn" onClick={() => exportParcelPlan()}>导出分箱方案</button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => void onExportDraftInv()}
-                >
-                  导出 INV
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => void onExportDraftSf()}
-                >
-                  导出 SF
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => void onCreateOutbound()}
-                  disabled={!draftBoxes.length || outboundSubmitting}
-                >
-                  {outboundSubmitting ? "正在创建…" : "创建出库批次 (" + draftBoxes.length + " 包)"}
-                </button>
+                {outboundAllowMissingBarcode && (
+                  <label>
+                    原因 *
+                    <input
+                      value={outboundMissingBarcodeNote}
+                      onChange={(e) => setOutboundMissingBarcodeNote(e.target.value)}
+                    />
+                  </label>
+                )}
               </div>
-              <p className="muted">
-                建议先核对分箱、包装尺寸与运单后导出 INV / SF，再创建出库批次；已创建批次也可随时导出。
-              </p>
-
-            </section>
-          )}
-
-          {outboundView === "history" && (
-            <section className="panel parcel-history">
-              <h2>已有出库批次</h2>
-              {batches.length === 0 ? <div className="empty">暂无出库批次</div> : batches.map((batch) => (
-                <article className="ship-card" key={batch.id}>
-                  <header>
-                    <div>
-                      <strong>批次 #{batch.id}</strong>
-                      <span className="muted">
-                        {" "}
-                        · {batch.box_count} 箱 · {batch.item_count} 行 ·{" "}
-                        {formatDate(batch.created_at)}
+            )}
+            <div className="side-actions">
+              <button
+                type="button"
+                className="btn btn-primary btn-block"
+                onClick={() => void onCreateOutbound()}
+                disabled={!draftBoxes.length || outboundSubmitting}
+              >
+                {outboundSubmitting ? "正在创建…" : `创建出库批次（${draftBoxes.length} 包）`}
+              </button>
+              <p className="muted">可以先导出 INV / SF 核对，再创建批次。批次建好后也能导出。</p>
+              <div className="btn-row">
+                <button type="button" className="btn" onClick={() => void onExportDraftInv()}>导出 INV</button>
+                <button type="button" className="btn" onClick={() => void onExportDraftSf()}>导出 SF</button>
+                <Menu label="其他导出">
+                  <button type="button" onClick={() => void onExportDraftPacking()}>装箱明细 Excel</button>
+                  <button type="button" disabled={!draftUnits} onClick={() => openGroceryExport()}>杂货模板</button>
+                  <button type="button" onClick={() => exportParcelPlan()}>分箱方案</button>
+                </Menu>
+              </div>
+            </div>
+          </aside>
+        </div>
+      )}
+      {tab === "outbound" && outboundView === "history" && batches.length === 0 && (
+        <section className="panel">
+          <div className="empty">还没有出库批次。小包核对好以后在「核对出库」里创建。</div>
+        </section>
+      )}
+      {tab === "outbound" && outboundView === "history" && batches.length > 0 && (
+        <div className="page-stack">
+          {batches.map((batch) => {
+            const shippedBoxes = batch.boxes.filter((box) => box.status === "shipped").length;
+            const receivable = batch.amount_receivable_cny;
+            const received = batch.amount_received_cny ?? 0;
+            const canEdit = batch.boxes.every((box) => box.status === "shipped");
+            return (
+              <article className="panel batch" key={batch.id}>
+                <header className="batch-head">
+                  <div>
+                    <h2>
+                      批次 #{batch.id}
+                      <span className={`badge ${shippedBoxes ? "outbound_shipped" : "delivered"}`}>
+                        {shippedBoxes ? (shippedBoxes === batch.boxes.length ? "运输中" : `还有 ${shippedBoxes} 箱没签收`) : "已签收"}
                       </span>
                       <span className={`badge ${batch.payment_status}`}>
                         {PAYMENT_LABEL[batch.payment_status] || batch.payment_status}
                       </span>
-                      {batch.note && <div>{batch.note}</div>}
-                      <div className="muted">
-                        货款CNY {moneyText(batch.goods_receivable_cny)} · 运费CNY{" "}
-                        {moneyText(batch.freight_cny)} · 应收{" "}
-                        {moneyText(batch.amount_receivable_cny)} · 已收{" "}
-                        {moneyText(batch.amount_received_cny, "0")} · 未收{" "}
-                        {moneyText(batch.amount_unreceived_cny)}
-                      </div>
-                    </div>
-                    <div className="toolbar">
-                      <button type="button" className="btn" onClick={() => void downloadOutboundPacking(batch.id).catch((err) => setError(errorText(err)))}>
-                        装箱明细 Excel
-                      </button>
-                      <button type="button" className="btn" onClick={() => openGroceryExport(batch)}>导出杂货模板</button>
+                    </h2>
+                    <p className="muted">
+                      {batch.box_count} 箱 {batch.item_count} 款，{formatDate(batch.created_at)} 建
+                      {batch.note && <>，<span className="batch-note">{batch.note}</span></>}
+                    </p>
+                  </div>
+                  <div className="btn-row">
+                    <Menu label="导出">
+                      <button type="button" onClick={() => {
+                        const incomplete = batch.boxes.find(
+                          (box) =>
+                            box.net_weight == null ||
+                            box.gross_weight == null ||
+                            box.length_cm == null ||
+                            box.width_cm == null ||
+                            box.height_cm == null,
+                        );
+                        if (incomplete) {
+                          setError(
+                            `导出 INV 前请先点「编辑批次」，填写第 ${incomplete.box_no} 箱净重、毛重与长宽高（cm）`,
+                          );
+                          return;
+                        }
+                        void downloadOutboundInv(batch.id).catch((err) =>
+                          setError(errorText(err)),
+                        );
+                      }}>INV</button>
+                      <button type="button" onClick={() =>
+                        void downloadOutboundSf(batch.id).catch((err) => setError(errorText(err)))}>SF</button>
+                      <button type="button" onClick={() =>
+                        void downloadOutboundPacking(batch.id).catch((err) => setError(errorText(err)))}>装箱明细 Excel</button>
+                      <button type="button" onClick={() =>
+                        void downloadOutboundFeeDetail(batch.id).catch((err) => setError(errorText(err)))}>费用明细 Excel</button>
+                      <button type="button" onClick={() => openGroceryExport(batch)}>杂货模板</button>
                       {meta?.is_shadow && (
-                        <button type="button" className="btn" onClick={() => exportParcelPlan(batch)}>导出分箱方案</button>
+                        <button type="button" onClick={() => exportParcelPlan(batch)}>分箱方案</button>
                       )}
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() => {
-                          const incomplete = batch.boxes.find(
-                            (box) =>
-                              box.net_weight == null ||
-                              box.gross_weight == null ||
-                              box.length_cm == null ||
-                              box.width_cm == null ||
-                              box.height_cm == null,
-                          );
-                          if (incomplete) {
-                            setError(
-                              `导出 INV 前请先点「编辑批次」，填写第 ${incomplete.box_no} 箱净重、毛重与长宽高（cm）`,
-                            );
-                            return;
-                          }
-                          void downloadOutboundInv(batch.id).catch((err) =>
-                            setError(errorText(err)),
-                          );
-                        }}
-                      >
-                        导出 INV
-                      </button>
+                    </Menu>
+                    {canEdit && (
                       <button
                         type="button"
                         className="btn"
                         onClick={() =>
-                          void downloadOutboundSf(batch.id).catch((err) =>
-                            setError(errorText(err)),
-                          )
+                          editingBatchId === batch.id
+                            ? cancelEditBatch()
+                            : startEditBatch(batch)
                         }
                       >
-                        导出 SF
+                        {editingBatchId === batch.id ? "取消编辑" : "编辑批次"}
                       </button>
+                    )}
+                    {shippedBoxes > 0 && (
                       <button
                         type="button"
-                        className="btn"
-                        onClick={() =>
-                          void downloadOutboundFeeDetail(batch.id).catch((err) =>
-                            setError(errorText(err)),
-                          )
-                        }
+                        className="btn btn-primary"
+                        onClick={() => void onConfirmBatch(batch.id)}
                       >
-                        费用明细 Excel
+                        确认整批签收
                       </button>
-                      {batch.boxes.every((box) => box.status === "shipped") && (
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() =>
-                            editingBatchId === batch.id
-                              ? cancelEditBatch()
-                              : startEditBatch(batch)
-                          }
-                        >
-                          {editingBatchId === batch.id ? "取消编辑" : "编辑批次"}
-                        </button>
-                      )}
-                      {batch.boxes.some((box) => box.status === "shipped") && (
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          onClick={() => void onConfirmBatch(batch.id)}
-                        >
-                          确认整批签收
-                        </button>
-                      )}
-                    </div>
-                  </header>
-                  {editingBatchId === batch.id ? (
+                    )}
+                  </div>
+                </header>
+
+                {editingBatchId === batch.id ? (
                     <div className="batch-edit-panel">
-                      <label className="full">
-                        批次备注
-                        <AutoGrowTextarea
-                          className="box-note-textarea"
-                          value={batchEditNote}
-                          placeholder="批次备注"
-                          onChange={setBatchEditNote}
-                        />
-                      </label>
-                      <label>
-                        发货日期
-                        <input
-                          type="date"
-                          value={batchEditInvoiceShipDate}
-                          onChange={(e) =>
-                            setBatchEditInvoiceShipDate(e.target.value)
-                          }
-                        />
-                      </label>
+                      <p className="list-note">移出的商品和减少的件数会回到在库。已签收的批次不能再改。</p>
+                      <div className="form-grid">
+                        <label className="full">
+                          批次备注
+                          <AutoGrowTextarea
+                            className="box-note-textarea"
+                            value={batchEditNote}
+                            placeholder="批次备注"
+                            onChange={setBatchEditNote}
+                          />
+                        </label>
+                        <label>
+                          发货日期
+                          <input
+                            type="date"
+                            value={batchEditInvoiceShipDate}
+                            onChange={(e) =>
+                              setBatchEditInvoiceShipDate(e.target.value)
+                            }
+                          />
+                        </label>
+                      </div>
                       {batchEditBoxes.map((box, boxIndex) => (
-                        <div className="box-card" key={`edit-${batch.id}-${boxIndex}`}>
+                        <div className="edit-box" key={`edit-${batch.id}-${boxIndex}`}>
                           <div className="form-grid">
                             <label>
                               箱号
@@ -7220,7 +7083,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
                               />
                             </label>
                             <label>
-                              运费 (JPY)
+                              运费（日元）
                               <input
                                 type="number"
                                 min={0}
@@ -7315,41 +7178,43 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
                               />
                             </label>
                           </div>
-                          {box.items.map((item) => (
-                            <div className="order-line-compact" key={item.item_id}>
-                              <span className="mono muted">{item.order_ref}</span>
-                              <span className="ellipsis" title={item.name}>
-                                {item.name}
-                              </span>
-                              <label className="inline-filter">
-                                数量
-                                <input
-                                  type="number"
-                                  min={1}
-                                  value={item.qty}
-                                  onChange={(e) =>
-                                    updateBatchEditItemQty(
-                                      boxIndex,
-                                      item.item_id,
-                                      e.target.value,
-                                    )
+                          <ul className="line-list">
+                            {box.items.map((item) => (
+                              <li className="line-item" key={item.item_id}>
+                                <div className="line-item-name">
+                                  <strong>{item.name}</strong>
+                                  <small>{item.order_ref}</small>
+                                </div>
+                                <label className="line-item-qty">
+                                  数量
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    value={item.qty}
+                                    onChange={(e) =>
+                                      updateBatchEditItemQty(
+                                        boxIndex,
+                                        item.item_id,
+                                        e.target.value,
+                                      )
+                                    }
+                                  />
+                                </label>
+                                <button
+                                  type="button"
+                                  className="btn btn-quiet btn-danger"
+                                  onClick={() =>
+                                    removeBatchEditItem(boxIndex, item.item_id)
                                   }
-                                />
-                              </label>
-                              <button
-                                type="button"
-                                className="btn btn-danger"
-                                onClick={() =>
-                                  removeBatchEditItem(boxIndex, item.item_id)
-                                }
-                              >
-                                移出
-                              </button>
-                            </div>
-                          ))}
+                                >
+                                  移出
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
                         </div>
                       ))}
-                      <div className="toolbar">
+                      <div className="form-foot">
                         <button
                           type="button"
                           className="btn btn-primary"
@@ -7367,95 +7232,116 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
                           取消
                         </button>
                       </div>
-                      <p className="muted">
-                        移出的商品会回到在库；减少的数量也会回到在库。已签收批次不可编辑。
-                      </p>
                     </div>
-                  ) : null}
+                ) : null}
+
+                <div className="batch-money">
                   <form
-                    className="form-grid"
+                    className="batch-fee"
                     onSubmit={(e) => {
                       e.preventDefault();
                       void onSaveBatchFreight(batch, e.currentTarget);
                     }}
                   >
-                    <label>
-                      运费汇率
-                      <input
-                        name="freight_rate"
-                        type="number"
-                        min={0}
-                        step="0.0001"
-                        defaultValue={batch.freight_exchange_rate ?? ""}
-                      />
-                    </label>
-                    <label>
-                      运费单价JPY
-                      <input
-                        name="freight_unit"
-                        type="number"
-                        min={0}
-                        step="1"
-                        defaultValue={batch.freight_unit_price_jpy ?? ""}
-                      />
-                    </label>
-                    <label>
-                      计费重量
-                      <input
-                        name="freight_weight"
-                        type="number"
-                        min={0}
-                        step="0.01"
-                        defaultValue={batch.chargeable_weight ?? ""}
-                      />
-                    </label>
-                    <label className="full">
-                      <button type="submit" className="btn">
-                        保存国际运费
-                      </button>
-                    </label>
+                    <h3>应收 <b className="num">{moneyText(receivable)}</b> 元</h3>
+                    <p className="muted">
+                      货款 {moneyText(batch.goods_receivable_cny)} 元，国际运费 {moneyText(batch.freight_cny)} 元
+                    </p>
+                    <div className="inline-fields">
+                      <label>
+                        运费单价（日元）
+                        <input
+                          name="freight_unit"
+                          type="number"
+                          min={0}
+                          step="1"
+                          defaultValue={batch.freight_unit_price_jpy ?? ""}
+                        />
+                      </label>
+                      <label>
+                        计费重量
+                        <input
+                          name="freight_weight"
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          defaultValue={batch.chargeable_weight ?? ""}
+                        />
+                      </label>
+                      <label>
+                        运费汇率
+                        <input
+                          name="freight_rate"
+                          type="number"
+                          min={0}
+                          step="0.0001"
+                          defaultValue={batch.freight_exchange_rate ?? ""}
+                        />
+                      </label>
+                      <button type="submit" className="btn">保存运费</button>
+                    </div>
                   </form>
-                  <div className="toolbar">
-                    <label className="inline-filter">
-                      已收款（CNY）
-                      <input
-                        type="number"
-                        min={0}
-                        step="0.01"
-                        value={batchReceivedDraft[batch.id] ?? "0"}
-                        onChange={(e) =>
-                          setBatchReceivedDraft((current) => ({
-                            ...current,
-                            [batch.id]: e.target.value,
-                          }))
-                        }
-                      />
-                    </label>
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={() => void onSaveBatchReceived(batch)}
+                  <form className="batch-fee" onSubmit={(e) => { e.preventDefault(); void onSaveBatchReceived(batch); }}>
+                    <h3>
+                      已收 <b className="num">{moneyText(received, "0")}</b> 元
+                    </h3>
+                    <span
+                      className="home-meter"
+                      role="img"
+                      aria-label={`已收 ${moneyText(received, "0")} 元，应收 ${moneyText(receivable)} 元`}
                     >
-                      登记收款
-                    </button>
-                  </div>
+                      <i style={{ width: `${receivable ? Math.min(100, (received / receivable) * 100) : 0}%` }} />
+                    </span>
+                    <p className={(batch.amount_unreceived_cny ?? 0) > 0 ? "alert-text" : "muted"}>
+                      {batch.amount_unreceived_cny == null
+                        ? "还没有应收金额"
+                        : batch.amount_unreceived_cny > 0
+                          ? `还差 ${moneyText(batch.amount_unreceived_cny)} 元`
+                          : "已经收齐"}
+                    </p>
+                    <div className="inline-fields">
+                      <label>
+                        累计已收款（元）
+                        <input
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          value={batchReceivedDraft[batch.id] ?? "0"}
+                          onChange={(e) =>
+                            setBatchReceivedDraft((current) => ({
+                              ...current,
+                              [batch.id]: e.target.value,
+                            }))
+                          }
+                        />
+                      </label>
+                      <button type="submit" className="btn">登记收款</button>
+                    </div>
+                  </form>
+                </div>
+
+                <div className="batch-boxes">
                   {batch.boxes.map((box) => (
-                    <div className="box-card" key={box.id}>
-                      <strong>箱 {box.box_no}</strong> · {CARRIER_LABEL[box.carrier]} · <span className="mono">{box.tracking_no}</span>
-                      {box.freight_jpy != null ? ` · 运费JPY ${moneyText(box.freight_jpy)}` : ""}
-                      {" · "}
-                      <span className={`badge ${box.status === "delivered" ? "delivered" : "outbound_shipped"}`}>{box.status === "delivered" ? "已签收" : "运输中"}</span>
+                    <details className="review-box" key={box.id}>
+                      <summary>
+                        <strong>箱 {box.box_no}</strong>
+                        <span>{box.items.reduce((total, item) => total + item.qty, 0)} 件</span>
+                        <span>{CARRIER_LABEL[box.carrier]} {box.tracking_no}</span>
+                        {box.freight_jpy != null && <span className="muted">运费 {moneyText(box.freight_jpy)} 日元</span>}
+                        <span className={`badge ${box.status === "delivered" ? "delivered" : "outbound_shipped"}`}>{box.status === "delivered" ? "已签收" : "运输中"}</span>
+                        <Icon name="chevron" size={17} />
+                      </summary>
                       {box.note ? (
-                        <div className="muted box-note-display">{box.note}</div>
+                        <p className="list-note">{box.note}</p>
                       ) : null}
                       <OrderGroups groups={box.order_groups} fallback={box.items} />
-                    </div>
+                    </details>
                   ))}
-                </article>
-              ))}
-            </section>
-          )}
-        </section>
+                </div>
+              </article>
+            );
+          })}
+        </div>
       )}
 
       {/* ============================================================
@@ -7467,25 +7353,42 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
           ============================================================ */}
       {tab === "logs" && (
         <section className="panel">
-          <p className="muted">仅可撤回最近一步且尚未被后续状态变更影响的操作。</p>
-          {visibleLogs.length === 0 ? <div className="empty">暂无操作日志</div> : (
-            <div className="table-wrap"><table><thead><tr><th>时间</th><th>操作</th><th>流转</th><th>状态</th><th /></tr></thead><tbody>
-              {visibleLogs.map((log) => {
+          {visibleLogs.length === 0 ? <div className="empty">还没有操作记录。</div> : (
+            <ol className="log-list">
+              {visibleLogs.map((log, index) => {
                 const canUndo = !log.draft && log.undoable && latestLog?.id === log.id;
+                const at = new Date(log.created_at);
+                const day = at.toLocaleDateString("zh-CN", { year: "numeric", month: "long", day: "numeric", weekday: "short" });
+                const previous = index > 0 ? new Date(visibleLogs[index - 1].created_at) : null;
+                const newDay = !previous || previous.toDateString() !== at.toDateString();
                 return (
-                  <tr key={log.id}>
-                    <td className="muted">{formatDate(log.created_at)}</td>
-                    <td>{log.summary}{!log.draft && log.actor_user_id != null ? ` · #${log.actor_user_id}` : ""}</td>
-                    <td>{log.flow_from && log.flow_to ? log.flow_from + " → " + log.flow_to : "—"}</td>
-                    <td>{log.draft ? <span className="badge">本机草稿</span> :
-                      log.undone_at ? <span className="badge cancelled">已撤回</span> :
-                      canUndo ? <span className="badge in_stock">可撤回</span> : "—"}</td>
-                    <td>{canUndo && <button type="button" className="btn" disabled={undoBusy}
-                      onClick={() => void onUndo(log.id)}>撤回</button>}</td>
-                  </tr>
+                  <Fragment key={log.id}>
+                    {newDay && <li className="log-day">{day}</li>}
+                    <li className={!log.draft && log.undone_at ? "is-undone" : ""}>
+                      <time dateTime={log.created_at}>
+                        {at.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false })}
+                      </time>
+                      <div>
+                        <span>{log.summary}</span>
+                        {(log.flow_from && log.flow_to || !log.draft && log.actor_user_id != null) && (
+                          <small>
+                            {log.flow_from && log.flow_to ? `${log.flow_from} 到 ${log.flow_to}` : ""}
+                            {!log.draft && log.actor_user_id != null ? `${log.flow_from && log.flow_to ? "，" : ""}用户 ${log.actor_user_id}` : ""}
+                          </small>
+                        )}
+                      </div>
+                      {log.draft ? <span className="badge">本机草稿</span> :
+                        log.undone_at ? <span className="badge">已撤回</span> :
+                        canUndo ? (
+                          <button type="button" className="btn" disabled={undoBusy} onClick={() => void onUndo(log.id)}>
+                            <Icon name="undo" size={15} />{undoBusy ? "撤回中…" : "撤回"}
+                          </button>
+                        ) : null}
+                    </li>
+                  </Fragment>
                 );
               })}
-            </tbody></table></div>
+            </ol>
           )}
         </section>
       )}
@@ -7498,10 +7401,35 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
           [代码索引] docs/CODE_INDEX.md#feature-user_management
           ============================================================ */}
       {tab === "users" && authUser?.role === "admin" && (
-        <section className="panel">
-          <h3>用户管理</h3>
+        <div className="split">
+          <section className="panel">
+            <ul className="user-list">
+              {users.map((u) => (
+                <li key={u.id} className={u.is_active ? "" : "is-off"}>
+                  <div className="cell-stack">
+                    <strong>{u.display_name || u.email}</strong>
+                    <small>{u.email}</small>
+                  </div>
+                  <span>{ROLE_LABEL[u.role]}</span>
+                  <span className={`badge ${u.is_active ? "in_stock" : ""}`}>{u.is_active ? "启用" : "停用"}</span>
+                  <button
+                    type="button"
+                    className={`btn btn-quiet${u.is_active ? " btn-danger" : ""}`}
+                    onClick={() => {
+                      void setUserActive(u.id, !u.is_active)
+                        .then(() => fetchUsers())
+                        .then(setUsers)
+                        .catch((err) => setError(errorText(err)));
+                    }}
+                  >
+                    {u.is_active ? "停用" : "启用"}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
           <form
-            className="auth-form"
+            className="panel split-side"
             onSubmit={(e) => {
               e.preventDefault();
               void (async () => {
@@ -7523,89 +7451,51 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
               })();
             }}
           >
-            <label>
-              邮箱
-              <input
-                type="email"
-                value={newUserEmail}
-                onChange={(e) => setNewUserEmail(e.target.value)}
-                required
-              />
-            </label>
-            <label>
-              密码
-              <input
-                type="password"
-                value={newUserPassword}
-                onChange={(e) => setNewUserPassword(e.target.value)}
-                required
-                minLength={8}
-              />
-            </label>
-            <label>
-              昵称
-              <input
-                value={newUserName}
-                onChange={(e) => setNewUserName(e.target.value)}
-              />
-            </label>
-            <label>
-              角色
-              <select
-                value={newUserRole}
-                onChange={(e) => setNewUserRole(e.target.value as UserRole)}
-              >
-                <option value="admin">admin</option>
-                <option value="warehouse">warehouse</option>
-                <option value="finance">finance</option>
-                <option value="customer">customer</option>
-              </select>
-            </label>
-            <button type="submit" className="btn primary">
-              创建用户
-            </button>
+            <h2>新建账号</h2>
+            <div className="form-grid">
+              <label className="full">
+                邮箱
+                <input
+                  type="email"
+                  value={newUserEmail}
+                  onChange={(e) => setNewUserEmail(e.target.value)}
+                  required
+                />
+              </label>
+              <label className="full">
+                密码
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={newUserPassword}
+                  onChange={(e) => setNewUserPassword(e.target.value)}
+                  placeholder="至少 8 位"
+                  required
+                  minLength={8}
+                />
+              </label>
+              <label>
+                昵称
+                <input
+                  value={newUserName}
+                  onChange={(e) => setNewUserName(e.target.value)}
+                />
+              </label>
+              <label>
+                角色
+                <select
+                  value={newUserRole}
+                  onChange={(e) => setNewUserRole(e.target.value as UserRole)}
+                >
+                  {(Object.keys(ROLE_LABEL) as UserRole[]).map((role) => (
+                    <option key={role} value={role}>{ROLE_LABEL[role]}</option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <button type="submit" className="btn btn-primary btn-block">创建账号</button>
           </form>
-          <div className="table-wrap" style={{ marginTop: "1rem" }}>
-            <table>
-              <thead>
-                <tr>
-                  <th>ID</th>
-                  <th>邮箱</th>
-                  <th>角色</th>
-                  <th>状态</th>
-                  <th />
-                </tr>
-              </thead>
-              <tbody>
-                {users.map((u) => (
-                  <tr key={u.id}>
-                    <td>{u.id}</td>
-                    <td>
-                      {u.display_name || "—"}
-                      <div className="muted">{u.email}</div>
-                    </td>
-                    <td>{u.role}</td>
-                    <td>{u.is_active ? "启用" : "停用"}</td>
-                    <td>
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() => {
-                          void setUserActive(u.id, !u.is_active)
-                            .then(() => fetchUsers())
-                            .then(setUsers)
-                            .catch((err) => setError(errorText(err)));
-                        }}
-                      >
-                        {u.is_active ? "停用" : "启用"}
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </section>
+        </div>
       )}
     </div>
   );
@@ -7625,6 +7515,7 @@ function OrderCard({
   onShippingFee,
   onExchangeRate,
   onOrderRef,
+  onPreview,
   productKinds,
 }: {
   order: Order;
@@ -7640,6 +7531,7 @@ function OrderCard({
   onShippingFee: (fee: number | null) => void;
   onExchangeRate: (rate: number | null) => void;
   onOrderRef: (orderRef: string) => void;
+  onPreview: (line: Pick<Line, "image_url" | "name">) => void;
   productKinds: string[];
 }) {
   const [editing, setEditing] = useState(false);
@@ -7715,209 +7607,175 @@ function OrderCard({
     setEditing(false);
   }
 
+  const preview =
+    order.lines.find((line) => (line.image_url || "").trim())?.image_url ||
+    order.order_image_url ||
+    "";
+  const late = order.status === "ordered" && isPastDue(order, new Date());
+
   return (
     <article
-      className={`order-row${selected ? " selected" : ""}${editing ? " editing" : ""}`}
+      className={`order-row stage-${order.status}${selected ? " selected" : ""}${expanded ? " expanded" : ""}`}
     >
       <div className="order-row-main">
         <label className="order-check">
-          <input type="checkbox" checked={selected} onChange={onToggleSelect} />
+          <input type="checkbox" aria-label={`勾选 ${order.order_ref || `#${order.id}`}`} checked={selected} onChange={onToggleSelect} />
         </label>
-        <div className="order-cell-ref order-ref-with-thumb">
-          {(() => {
-            const preview =
-              order.lines.find((line) => (line.image_url || "").trim())?.image_url ||
-              order.order_image_url ||
-              "";
-            return preview ? (
-              <img
-                className="order-preview"
-                src={preview}
-                alt=""
-                referrerPolicy="no-referrer"
-              />
-            ) : (
-              <span className="order-preview placeholder" />
-            );
-          })()}
-          {editing ? (
-          <label className="order-ref-inline">
-            <input
-              className="mono"
-              value={refDraft}
-              placeholder={`#${order.id}`}
-              onClick={(e) => e.stopPropagation()}
-              onChange={(e) => setRefDraft(e.target.value)}
-              onBlur={commitOrderRef}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  (e.target as HTMLInputElement).blur();
-                }
-              }}
-            />
-          </label>
-        ) : (
-          <button
-            type="button"
-            className="order-ref-btn mono"
-            onClick={onToggleExpand}
-          >
-            {order.order_ref || `#${order.id}`}
-          </button>
-        )}
-        </div>
-        <span className={`badge ${order.status} order-cell-status`}>
-          {STATUS_LABEL[order.status]}
-        </span>
-        <span className="ellipsis order-cell-shop" title={order.shop || ""}>
-          {order.shop || "—"}
-        </span>
-        <span
-          className="ellipsis order-cell-ip"
-          title={ipSummary.join(" / ") || "—"}
-        >
-          {ipSummary.length ? ipSummary.join(" / ") : "—"}
-          <span className="muted">
-            {" "}
-            · {order.line_count}行/{order.total_qty}件
-          </span>
-        </span>
-        {editing ? (
-          <label className="order-fee-inline order-cell-rate">
-            <input
-              type="number"
-              min={0}
-              step="0.0001"
-              value={rateDraft}
-              placeholder="—"
-              onClick={(e) => e.stopPropagation()}
-              onChange={(e) => setRateDraft(e.target.value)}
-              onBlur={commitRate}
-            />
-          </label>
-        ) : (
-          <span className="order-cell-rate">
-            {order.exchange_rate != null ? order.exchange_rate : "—"}
-          </span>
-        )}
-        <span className="order-cell-goods">
-          {order.goods_total != null ? order.goods_total : "—"}
-          {order.goods_total_cny != null && (
-            <span className="muted block-mini">¥{order.goods_total_cny}</span>
+        <button type="button" className="order-cell-ref" aria-expanded={expanded} onClick={onToggleExpand}>
+          {preview ? (
+            <img className="order-preview" src={preview} alt="" loading="lazy" decoding="async" referrerPolicy="no-referrer" />
+          ) : (
+            <span className="order-preview placeholder" />
           )}
-        </span>
-        {editing ? (
-          <label className="order-fee-inline order-cell-fee">
-            <input
-              type="number"
-              min={0}
-              step="1"
-              value={feeDraft}
-              placeholder="—"
-              onClick={(e) => e.stopPropagation()}
-              onChange={(e) => setFeeDraft(e.target.value)}
-              onBlur={commitFee}
-            />
-          </label>
-        ) : (
-          <span className="order-cell-fee">
-            {order.shipping_fee != null ? order.shipping_fee : 0}
-            {order.shipping_fee_cny != null && (
-              <span className="muted block-mini">¥{order.shipping_fee_cny}</span>
-            )}
+          <span className="cell-stack">
+            <strong>{order.order_ref || `#${order.id}`}</strong>
+            <small>{order.line_count} 款 {order.total_qty} 件</small>
           </span>
-        )}
-        <span className="strong order-cell-total">
-          {order.order_total != null ? order.order_total : "—"}
-          {order.order_total_cny != null && (
-            <span className="muted block-mini">¥{order.order_total_cny}</span>
-          )}
+        </button>
+        <span className="order-cell-shop cell-stack">
+          <span className="ellipsis" title={order.shop || ""}>{order.shop || "没填店铺"}</span>
+          <small className="ellipsis" title={ipSummary.join(" / ")}>{ipSummary.join(" / ")}</small>
         </span>
-        <span className="ellipsis order-cell-ship">
-          {order.expected_ship_at
-            ? formatExpectedShip(order.expected_ship_at, order.expected_ship_period)
-            : "—"}
+        <span className="order-cell-status">
+          <span className={`badge ${order.status}`}>{STATUS_LABEL[order.status]}</span>
+        </span>
+        <span className="order-cell-goods cell-stack">
+          <span>{moneyText(order.goods_total)}</span>
+          {order.goods_total_cny != null && <small>{moneyText(order.goods_total_cny)} 元</small>}
+        </span>
+        <span className="order-cell-fee cell-stack">
+          <span>{moneyText(order.shipping_fee, "0")}</span>
+          {order.shipping_fee_cny != null && <small>{moneyText(order.shipping_fee_cny)} 元</small>}
+        </span>
+        <span className="order-cell-total cell-stack">
+          <strong>{moneyText(order.order_total)}</strong>
+          {order.order_total_cny != null
+            ? <small>{moneyText(order.order_total_cny)} 元</small>
+            : <small className="warn-text">没填汇率</small>}
+        </span>
+        <span className="order-cell-rate">{order.exchange_rate ?? "—"}</span>
+        <span className="order-cell-ship cell-stack">
+          <span>
+            {order.expected_ship_at
+              ? formatExpectedShip(order.expected_ship_at, order.expected_ship_period)
+              : "—"}
+          </span>
+          {late && <small className="alert-text">已过，没到货</small>}
         </span>
         <span className="order-row-actions">
-          {editing ? (
-            <button type="button" className="btn btn-primary" onClick={finishEditing}>
-              完成
-            </button>
-          ) : (
-            <button type="button" className="btn" onClick={startEditing}>
-              编辑
-            </button>
+          {!editing && (
+            <button type="button" className="btn btn-quiet order-edit" onClick={startEditing}>编辑</button>
           )}
-          <button type="button" className="btn" onClick={onToggleExpand}>
-            {expanded ? "收起" : "明细"}
+          <button type="button" className="btn btn-quiet order-toggle" aria-label={expanded ? "收起明细" : "展开明细"}
+            aria-expanded={expanded} onClick={onToggleExpand}>
+            <Icon name="chevron" size={17} />
           </button>
         </span>
       </div>
       {expanded && (
         <div className="order-row-detail">
-          <div className="order-detail-meta">
-            {order.order_image_url && (
-              <a href={order.order_image_url} target="_blank" rel="noreferrer" className="order-shot-mini-link">
-                <img className="order-shot-mini" src={order.order_image_url} alt="订单截图" referrerPolicy="no-referrer" />
-              </a>
-            )}
-            {order.note && <span className="muted">备注：{order.note}</span>}
-            {!editing && (
-              <span className="muted">点「编辑」后可改订单号 / 汇率 / 运费 / 数量 / 条码</span>
-            )}
-          </div>
-          {order.lines.map((line) => (
-            <div className="order-line-compact" key={line.id}>
-              {line.image_url ? (
-                <img src={line.image_url} className="thumb-sm" alt="" referrerPolicy="no-referrer" />
-              ) : (
-                <span className="thumb-sm placeholder" />
-              )}
-              <span
-                className="line-name-cell"
-                title={
-                  line.product_kind
-                    ? `${line.product_kind} · ${line.name}`
-                    : line.name
-                }
-              >
-                <KindSelect
-                  value={line.product_kind || ""}
-                  options={productKinds}
-                  onSave={(product_kind) => onProductKind(line.id, product_kind)}
+          {editing ? (
+            <div className="order-edit-form">
+              <label>
+                订单号
+                <input
+                  value={refDraft}
+                  placeholder={`#${order.id}`}
+                  onChange={(e) => setRefDraft(e.target.value)}
+                  onBlur={commitOrderRef}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      (e.target as HTMLInputElement).blur();
+                    }
+                  }}
                 />
-                <span className="ellipsis">{line.name}</span>
-              </span>
-              {editing ? (
-                <QtyInput value={line.qty} onSave={(qty) => onQty(line.id, qty)} />
-              ) : (
-                <span className="item-quantity">× {line.qty}</span>
-              )}
-              <span>{line.unit_cost != null ? `¥${line.unit_cost}` : "—"}</span>
-              <span className="ellipsis">{line.ip || "—"}</span>
-              <span className={`badge ${line.status}`}>{STATUS_LABEL[line.status]}</span>
-              <BarcodeInput
-                value={line.barcode || ""}
-                editable={editing}
-                onSave={(value) => onBarcode(line.id, value)}
-              />
-              {line.source_url ? (
-                <a className="link" href={line.source_url} target="_blank" rel="noreferrer">链接</a>
-              ) : (
-                <span />
-              )}
-              {editing &&
-              line.status !== "cancelled" &&
-              line.status !== "delivered" ? (
-                <button type="button" className="btn btn-danger" onClick={() => onCancelLine(line.id)}>
-                  取消行
-                </button>
-              ) : (
-                <span />
-              )}
+              </label>
+              <label>
+                下单汇率
+                <input
+                  type="number"
+                  min={0}
+                  step="0.0001"
+                  value={rateDraft}
+                  placeholder="如 0.048"
+                  onChange={(e) => setRateDraft(e.target.value)}
+                  onBlur={commitRate}
+                />
+              </label>
+              <label>
+                整单运费（日元）
+                <input
+                  type="number"
+                  min={0}
+                  step="1"
+                  value={feeDraft}
+                  onChange={(e) => setFeeDraft(e.target.value)}
+                  onBlur={commitFee}
+                />
+              </label>
+              <button type="button" className="btn btn-primary" onClick={finishEditing}>完成编辑</button>
             </div>
-          ))}
+          ) : (
+            <div className="order-detail-meta">
+              {order.order_image_url && (
+                <a href={order.order_image_url} target="_blank" rel="noreferrer">
+                  <img className="order-shot-mini" src={order.order_image_url} alt="订单截图" referrerPolicy="no-referrer" />
+                </a>
+              )}
+              <span className="order-detail-money">
+                商品 {moneyText(order.goods_total)} 日元，运费 {moneyText(order.shipping_fee, "0")} 日元，汇率 {order.exchange_rate ?? "没填"}
+              </span>
+              {order.note && <span>备注：{order.note}</span>}
+              <button type="button" className="btn order-detail-edit" onClick={startEditing}>编辑</button>
+            </div>
+          )}
+          <ul className="line-list">
+            {order.lines.map((line) => (
+              <li className="line-item" key={line.id}>
+                <ProductThumb src={line.image_url} name={line.name} onPreview={() => onPreview(line)} />
+                <div className="line-item-name">
+                  <strong>{line.name}</strong>
+                  <small>
+                    <KindSelect
+                      value={line.product_kind || ""}
+                      options={productKinds}
+                      onSave={(product_kind) => onProductKind(line.id, product_kind)}
+                    />
+                    {line.ip && <span>{line.ip}</span>}
+                    {line.source_url && (
+                      <a href={line.source_url} target="_blank" rel="noreferrer">商品链接</a>
+                    )}
+                    {line.status !== order.status && (
+                      <span className={`badge ${line.status}`}>{STATUS_LABEL[line.status]}</span>
+                    )}
+                  </small>
+                </div>
+                <span className="line-item-qty">
+                  {editing ? (
+                    <QtyInput value={line.qty} onSave={(qty) => onQty(line.id, qty)} />
+                  ) : (
+                    <><b>{line.qty}</b> 件</>
+                  )}
+                </span>
+                <span className="line-item-price">
+                  {line.unit_cost != null ? `${moneyText(line.unit_cost)} 日元` : "没填单价"}
+                </span>
+                {editing ? (
+                  <BarcodeInput value={line.barcode || ""} onSave={(value) => onBarcode(line.id, value)} />
+                ) : (
+                  <span className={line.barcode ? "line-item-code" : "line-item-code is-missing"}>
+                    {line.barcode || "没有条形码"}
+                  </span>
+                )}
+                {editing && line.status !== "cancelled" && line.status !== "delivered" && (
+                  <button type="button" className="btn btn-quiet btn-danger" onClick={() => onCancelLine(line.id)}>
+                    取消这款
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
         </div>
       )}
     </article>
@@ -7941,6 +7799,18 @@ function CarrierSelect({
       </select>
     </label>
   );
+}
+
+/** 去重后用顿号连起来, 给列表里的店铺和 IP 用. */
+function uniqueText(values: (string | null | undefined)[]) {
+  return [...new Set(values.map((value) => (value || "").trim()).filter(Boolean))].join("、");
+}
+
+function PickThumb({ lines }: { lines: Line[] }) {
+  const src = lines.find((line) => (line.image_url || "").trim())?.image_url;
+  return src
+    ? <img className="order-preview" src={src} alt="" loading="lazy" decoding="async" referrerPolicy="no-referrer" />
+    : <span className="order-preview placeholder" />;
 }
 
 function KindSelect({
@@ -8086,7 +7956,7 @@ function OrderGroups({
             {group.items.map((item) => (
               <li key={item.id}>
                 <span>{item.name}<span className="item-quantity"> × {item.qty} 件</span>
-                  <span className="muted"> · {item.shop || "无店铺"}</span>
+                  {item.shop && <span className="muted"> {item.shop}</span>}
                 </span>
                 {barcode && <BarcodeInput value={item.barcode || ""} onSave={(value) => barcode(item.id, value)} />}
               </li>

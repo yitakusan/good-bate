@@ -144,26 +144,27 @@ export default function MePage() {
       </header>
 
       <section className="apply-panel">
-        <div className="row">
-          <label>
-            状态
+        <div className="apply-list-head">
+          <h2>申请进度</h2>
+          <div className="toolbar apply-list-toolbar">
             <select
+              aria-label="状态"
               value={statusFilter}
               onChange={(e) => {
                 setStatusFilter(e.target.value);
                 void loadRequests(e.target.value);
               }}
             >
-              <option value="">全部</option>
+              <option value="">全部状态</option>
               <option value="pending_payment">待付定金</option>
               <option value="submitted">已提交</option>
               <option value="ordered">已下单</option>
               <option value="rejected">已拒绝</option>
             </select>
-          </label>
-          <button type="button" className="btn" onClick={() => void loadRequests()}>
-            刷新
-          </button>
+            <button type="button" className="btn" onClick={() => void loadRequests()}>
+              刷新
+            </button>
+          </div>
         </div>
         {message ? <p className="ok-msg">{message}</p> : null}
         {listError ? <p className="error">{listError}</p> : null}
@@ -174,12 +175,14 @@ export default function MePage() {
             {requests.map((req) => (
               <li key={req.request_code} className="request-card">
                 <div className="request-title">
-                  <strong>{req.account_order_no || req.request_code}</strong> ·{" "}
-                  {req.status_label}
+                  <span className="muted">{req.account_order_no || req.request_code}</span>
+                  <span className={`pill status-${req.status}`}>{req.status_label}</span>
                 </div>
-                <div>{req.name}</div>
-                <div className="muted">
-                  {req.shop || "—"} · ×{req.qty} · {formatYen(req.amount ?? req.unit_cost)}
+                <strong className="request-name">{req.name}</strong>
+                <div className="request-facts">
+                  <span>{req.qty} 件</span>
+                  <span>{formatYen(req.amount ?? req.unit_cost)}</span>
+                  {req.shop ? <span className="muted">{req.shop}</span> : null}
                 </div>
                 {req.status === "pending_payment" ? (
                   <div className="me-deposit-row">

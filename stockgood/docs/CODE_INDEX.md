@@ -286,7 +286,7 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 
 ### 前端
 
-- `frontend/src/App.tsx`（`tab === "orders"`；`onSearch`、`createOrder`、`updateOrder`、`updateItem`）
+- `frontend/src/App.tsx`（`tab === "orders"`；`createOrder`、`updateOrder`、`updateItem`）
 - `frontend/src/api.ts`：`fetchOrders`、`createOrder`、`updateOrder`、`fetchItems`、`updateItem`、`fetchStats`、`fetchShops`、`fetchProductKinds`
 
 ### 后端接口
@@ -997,10 +997,12 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 | `backend/app/models.py` | Pydantic 请求/响应 | 全部 API |
 | `frontend/src/api-types.generated.ts` | OpenAPI 生成的 TS 类型 | `api.ts` |
 | `frontend/src/api.ts` | 浏览器 `fetch` 封装（类型引用生成文件） | 全部前端 |
-| `frontend/src/staff-ui.css` | 员工主界面配色变量、侧栏、页头、主页和响应式样式（限定 `.app`） | 员工端各 Tab |
-| `frontend/src/icons.tsx` | 员工界面线性图标 | 侧栏、页头、主页 |
+| `frontend/src/staff-ui.css` | 员工主界面配色变量、侧栏、页头、各页面版式和响应式样式（限定 `.app`） | 员工端各 Tab |
+| `frontend/src/ui.tsx` | `Menu` 弹出菜单、`ActionBar` 勾选后的操作条、`MonthPicker` 月份选择 | 员工端各 Tab |
+| `frontend/src/customer-ui.css` | `/apply`、`/me` 的外观（限定 `.apply-page`） | ORDER_REQUEST / CUSTOMER_PORTAL |
+| `frontend/src/icons.tsx` | 员工界面线性图标 | 员工端各 Tab |
 | `frontend/src/assets/barlow-numerals.woff2` | 大号数字用的字体子集（OFL） | 员工端 |
-| `frontend/src/styles.css` | 全局共享基础样式与客户页面样式 | 全部前端 |
+| `frontend/src/styles.css` | 全局共享基础样式和 `:root` 颜色 | 全部前端 |
 | `backend/app/settings.py` | 环境变量、库模式、CORS | SYSTEM / AUTH |
 | `backend/app/services/order_status.py` | 订单状态由明细汇总 | ORDER / INBOUND / OUTBOUND |
 | `backend/app/tracking_links.py` | 承运商查询 URL | INBOUND / OUTBOUND |
