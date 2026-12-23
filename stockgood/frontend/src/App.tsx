@@ -1,7 +1,7 @@
 // ============================================================
 // SHARED MODULE（员工主界面）
 //
-// [用途] 单页分区导航：库存（抓取导入→模板加购→进库→订单→库存→出库）/ 顾客 / 账目 / 系统
+// [用途] 主页 + 分区导航：进货（抓取导入/模板加购/订单）/ 仓库（到货扫码/进库/库存）/ 发货（分包/出库）/ 顾客 / 账目 / 系统
 // [页面] frontend/src/App.tsx（无独立 *Page.tsx 出库页）
 // [前端 API] frontend/src/api.ts
 // [后端] backend/app/main.py
@@ -119,8 +119,11 @@ import {
 import { batchScrapeDelayMs, waitForBatchScrape } from "./scrapeDelay";
 import ArrivalDesk from "./ArrivalDesk";
 import ForwarderImport from "./ForwarderImport";
+import HomeDesk, { HOME_BATCH_LIMIT, type HomeData, type OrderFilter } from "./HomeDesk";
+import Icon from "./icons";
 
 type Tab =
+  | "home"
   | "orders"
   | "finance"
   | "reports"
@@ -135,82 +138,95 @@ type Tab =
   | "logs"
   | "users";
 
-const STAFF_PAGE_PATHS: Partial<Record<Tab, string>> = {
+const STAFF_PAGE_PATHS: Record<Tab, string> = {
+  home: "/",
+  scrape: "/import",
+  "retailer-cart": "/cart",
+  orders: "/orders",
   arrival: "/arrival",
+  inbound: "/inbound",
   inventory: "/inventory",
   packing: "/packing",
   outbound: "/outbound",
+  requests: "/requests",
+  finance: "/finance",
+  reports: "/reports",
   logs: "/logs",
+  users: "/users",
 };
 
 function staffTabFromLocation(): Tab {
   const path = window.location.pathname.replace(/\/+$/, "") || "/";
   const page = (Object.keys(STAFF_PAGE_PATHS) as Tab[]).find((key) => STAFF_PAGE_PATHS[key] === path);
-  return page ?? "orders";
+  return page ?? "home";
 }
 
+/** 侧栏按货走的方向分组. 每项: 页面, 名称, 页头说明. */
 const NAV_SECTIONS: {
   id: string;
   label: string;
-  hint: string;
-  items: [Tab, string][];
+  items: [Tab, string, string][];
 }[] = [
+  { id: "home", label: "", items: [["home", "主页", ""]] },
   {
-    id: "flow",
-    label: "库存",
-    hint: "库存箱里的商品可先分包，再去出库核对。",
+    id: "buy",
+    label: "进货",
     items: [
-      ["scrape", "抓取导入"],
-      ["retailer-cart", "模板加购"],
-      ["arrival", "到货扫码"],
-      ["inbound", "进库"],
-      ["orders", "订单"],
-      ["inventory", "库存"],
-      ["packing", "分包工作台"],
-      ["outbound", "出库"],
+      ["scrape", "抓取导入", "粘贴店铺链接或订单页，整批生成订单。"],
+      ["retailer-cart", "模板加购", "把模板里的商品放进对方购物车，付款后再生成订单。"],
+      ["orders", "订单", "所有进货订单，以及它们走到了哪一步。"],
+    ],
+  },
+  {
+    id: "warehouse",
+    label: "仓库",
+    items: [
+      ["arrival", "到货扫码", "拿到快递后扫单号和条码，对好件数再进库。"],
+      ["inbound", "进库", "不扫码时，在这里勾选到货的商品进库。"],
+      ["inventory", "库存", "已经在仓库里的商品和库存箱。"],
+    ],
+  },
+  {
+    id: "ship",
+    label: "发货",
+    items: [
+      ["packing", "分包工作台", ""],
+      ["outbound", "出库", ""],
     ],
   },
   {
     id: "customer",
     label: "顾客",
-    hint: "处理顾客在 /apply 提交的申请。",
-    items: [["requests", "申请单"]],
+    items: [["requests", "申请单", "处理顾客在申请页提交的单子。"]],
   },
   {
     id: "money",
     label: "账目",
-    hint: "查看金额和数量汇总。",
     items: [
-      ["finance", "财务"],
-      ["reports", "统计"],
+      ["finance", "财务", "按月查看下单、出库和收款金额。"],
+      ["reports", "统计", "顾客申请的数量、热门链接和 IP。"],
     ],
   },
   {
     id: "system",
     label: "系统",
-    hint: "查看操作记录，管理员可管理账号。",
     items: [
-      ["logs", "操作日志"],
-      ["users", "用户"],
+      ["logs", "操作日志", "每一步操作的记录，最近一步可以撤回。"],
+      ["users", "用户", "添加和停用账号。"],
     ],
   },
 ];
 
-const NAV_ICONS: Record<Tab, string> = {
-  scrape: "⌕",
-  "retailer-cart": "▣",
-  inbound: "⇥",
-  arrival: "⌸",
-  orders: "▤",
-  inventory: "▧",
-  packing: "▦",
-  outbound: "⇤",
-  requests: "♧",
-  finance: "◫",
-  reports: "▥",
-  logs: "≡",
-  users: "♙",
-};
+const NAV_ITEMS = NAV_SECTIONS.flatMap((section) => section.items);
+
+/** 手机底栏: 仓库里常用的几页, 其余在菜单里. */
+const MOBILE_TABS: [Tab, string][] = [
+  ["home", "主页"],
+  ["orders", "订单"],
+  ["arrival", "扫码"],
+  ["packing", "分包"],
+  ["outbound", "出库"],
+];
 
 function tabAllowed(key: Tab, role: string | undefined): boolean {
   if (key === "users") return role === "admin";
@@ -864,6 +880,10 @@ export default function App() {
   const [warehouseNameDraft, setWarehouseNameDraft] = useState("");
   const [tunnelCopied, setTunnelCopied] = useState(false);
   const [tunnelBusy, setTunnelBusy] = useState(false);
+  const [navOpen, setNavOpen] = useState(false);
+  const [globalQ, setGlobalQ] = useState("");
+  const [homeData, setHomeData] = useState<HomeData | null>(null);
+  const [submittedRequests, setSubmittedRequests] = useState(0);
   const [stats, setStats] = useState<Stats | null>(null);
   const [orders, setOrders] = useState<Order[]>([]);
   const [shops, setShops] = useState<string[]>([]);
@@ -1166,24 +1186,52 @@ export default function App() {
       setWarehouseId(picked);
       setWarehouseIdState(String(picked));
     }
-    const [nextStats, nextLog, kinds] = await Promise.all([
+    const [nextStats, nextLog, kinds, submitted] = await Promise.all([
       fetchStats(),
       fetchLatestActionLog(),
       fetchProductKinds().catch(() => ({ labels: [] as string[], aliases: {} })),
+      fetchOrderRequests("submitted").catch(() => [] as OrderRequest[]),
     ]);
+    setSubmittedRequests(submitted.length);
     setStats(nextStats);
     setLatestLog(nextLog);
     setProductKinds(kinds.labels || []);
     return nextMeta;
   }
 
-  async function loadOrders() {
+  // FEATURE: HOME — 主页只读汇总。单项读取失败不影响其他部分，失败的名称写进错误提示。
+  async function loadHome(role: string | undefined) {
+    const failed: string[] = [];
+    const part = async <T,>(tabKey: Tab, label: string, load: () => Promise<T>) => {
+      if (!tabAllowed(tabKey, role)) return null;
+      try {
+        return await load();
+      } catch {
+        failed.push(label);
+        return null;
+      }
+    };
+    const [list, pending, existing, requests, finance, recent] = await Promise.all([
+      fetchOrders({}),
+      part("inbound", "在途包裹", () => fetchShipments({ direction: "inbound", status: "shipped" })),
+      part("outbound", "出库批次", () => fetchOutboundBatches(HOME_BATCH_LIMIT)),
+      part("requests", "申请单", () => fetchOrderRequests()),
+      part("finance", "账目", () => fetchFinanceSummary(currentYearMonth())),
+      part("logs", "操作日志", () => fetchActionLogs(6)),
+      part("inventory", "库存", () => loadInventory()),
+    ]);
+    setHomeData({ orders: list, shipments: pending, batches: existing, requests, finance, logs: recent });
+    if (failed.length) setError(`这些数据没有读到：${failed.join("、")}。刷新页面可以重试。`);
+  }
+
+  async function loadOrders(filter?: { status: string; shop: string; month: string; q: string }) {
+    const active = filter ?? { status: statusFilter, shop: shopFilter, month: shipMonthFilter, q };
     const [list, shopList] = await Promise.all([
       fetchOrders({
-        status: statusFilter || undefined,
-        shop: shopFilter || undefined,
-        q: q.trim() || undefined,
-        expected_ship_month: shipMonthFilter || undefined,
+        status: active.status || undefined,
+        shop: active.shop || undefined,
+        q: active.q.trim() || undefined,
+        expected_ship_month: active.month || undefined,
       }),
       fetchShops(),
     ]);
@@ -1249,13 +1297,30 @@ export default function App() {
   }
 
   function goToTab(next: Tab) {
+    setNavOpen(false);
     if (next === tab) return;
-    const path = STAFF_PAGE_PATHS[next] ?? "/";
+    const path = STAFF_PAGE_PATHS[next];
     if (path !== window.location.pathname) window.history.pushState(null, "", path);
     setTab(next);
     setError("");
     setMessage("");
     window.scrollTo(0, 0);
+  }
+
+  /** 从主页、状态条或搜索框打开订单页：先换掉全部筛选条件，再载入。 */
+  function openOrders(filter: OrderFilter) {
+    const next = { status: filter.status || "", shop: "", month: filter.month || "", q: filter.q || "" };
+    const reloads =
+      tab !== "orders" ||
+      next.status !== statusFilter || next.shop !== shopFilter || next.month !== shipMonthFilter;
+    setStatusFilter(next.status);
+    setShopFilter(next.shop);
+    setShipMonthFilter(next.month);
+    setQ(next.q);
+    if (next.month || next.q) setOrderSearchOpen(true);
+    goToTab("orders");
+    // 只换了关键词时，筛选的 effect 不会触发，这里直接载入。
+    if (!reloads) void loadOrders(next).catch((err) => setError(errorText(err)));
   }
 
   function goToOutboundReview() {
@@ -1265,11 +1330,9 @@ export default function App() {
 
   useEffect(() => {
     const onPopState = () => {
-      // Preserve whichever internal tab was already showing at this path.
-      const page = STAFF_PAGE_PATHS[tab];
-      const path = window.location.pathname.replace(/\/+$/, "") || "/";
-      if ((page ?? "/") === path) return;
-      setTab(staffTabFromLocation());
+      const next = staffTabFromLocation();
+      if (next === tab) return;
+      setTab(next);
       setError("");
       setMessage("");
     };
@@ -1277,15 +1340,25 @@ export default function App() {
     return () => window.removeEventListener("popstate", onPopState);
   }, [tab]);
 
+  useEffect(() => {
+    if (!navOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setNavOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [navOpen]);
+
   async function refresh() {
     setLoading(true);
     setError("");
     try {
       const chrome = await loadChrome();
       if (chrome && !tabAllowed(tab, chrome.user?.role)) {
-        goToTab("orders");
+        goToTab("home");
         return;
       }
+      if (tab === "home") await loadHome(chrome?.user?.role);
       if (tab === "orders") await loadOrders();
       if (tab === "finance") await loadFinance();
       if (tab === "reports") await loadApplyReport();
@@ -4034,8 +4107,20 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
       .map((log) => ({ ...log, draft: true as const })),
   ].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)).slice(0, 80) : [];
 
+  const navCounts: Partial<Record<Tab, number>> = {
+    requests: submittedRequests,
+    inbound: stats?.inbound_shipments_shipped,
+    outbound: draftBoxes.length,
+  };
+
+  function switchTab(key: Tab) {
+    const doc = document as Document & { startViewTransition?: (cb: () => void) => void };
+    if (typeof doc.startViewTransition === "function") doc.startViewTransition(() => goToTab(key));
+    else goToTab(key);
+  }
+
   return (
-    <div className={tab === "packing" ? "app parcel-mode" : "app"}>
+    <div className={tab === "packing" ? "app parcel-mode" : "app"} data-tab={tab}>
       <dialog ref={groceryDialog} className="grocery-dialog" aria-labelledby="grocery-export-title"
         onClose={() => { groceryDrag.current = null; setGroceryExport(null); }}
         onCancel={(event) => { if (groceryBusy) event.preventDefault(); }}>
@@ -4138,205 +4223,39 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
           <span className="muted"> · {meta.database}</span>
         </div>
       )}
-      <header className="top">
-        <div className="brand">
-          <h1>Stockgood{meta?.is_shadow ? " · 测试" : ""}</h1>
-          <p className="brand-flow">按步骤处理库存</p>
-          {warehouses.length > 0 && (
-            <div className="warehouse-switch">
-              <label>
-                仓库
-                <select
-                  value={warehouseId}
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    setWarehouseId(Number(next));
-                    setWarehouseIdState(next);
-                    void refresh();
-                  }}
-                >
-                  {warehouses.map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              {warehouseNaming ? (
-                <form
-                  className="warehouse-create"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const name = warehouseNameDraft.trim();
-                    if (!name) return;
-                    void (async () => {
-                      try {
-                        const created = await createWarehouse(name);
-                        setWarehouseId(created.id);
-                        setWarehouseIdState(String(created.id));
-                        setWarehouseNaming(false);
-                        setWarehouseNameDraft("");
-                        setMessage(`已切换到仓库 ${created.name}。这个仓库目前是空的。`);
-                        await refresh();
-                      } catch (err) {
-                        setError(errorText(err));
-                      }
-                    })();
-                  }}
-                >
-                  <input
-                    autoFocus
-                    value={warehouseNameDraft}
-                    placeholder="仓库名称"
-                    onChange={(e) => setWarehouseNameDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Escape") {
-                        setWarehouseNaming(false);
-                        setWarehouseNameDraft("");
-                      }
-                    }}
-                  />
-                  <button type="submit" className="btn">
-                    确定
-                  </button>
-                </form>
-              ) : (
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setWarehouseNaming(true)}
-                >
-                  新建仓库
-                </button>
-              )}
-            </div>
+      <header className="topbar">
+        <button type="button" className="topbar-menu" aria-label="打开菜单" aria-expanded={navOpen}
+          aria-controls="staff-nav" onClick={() => setNavOpen(true)}>
+          <Icon name="menu" size={20} />
+        </button>
+        <div className="topbar-title">
+          <h1>{NAV_ITEMS.find(([key]) => key === tab)?.[1]}</h1>
+          <p>
+            {tab === "home"
+              ? new Date().toLocaleDateString("zh-CN", { month: "long", day: "numeric", weekday: "long" })
+              : NAV_ITEMS.find(([key]) => key === tab)?.[2]}
+          </p>
+        </div>
+        <form className="topbar-search" role="search" onSubmit={(event) => {
+          event.preventDefault();
+          openOrders({ q: globalQ.trim() });
+        }}>
+          <Icon name="search" size={17} />
+          <input type="search" value={globalQ} aria-label="搜索订单"
+            placeholder="搜订单号、商品、IP、条形码" onChange={(event) => setGlobalQ(event.target.value)} />
+        </form>
+        <div className="topbar-actions">
+          {tabAllowed("arrival", authUser?.role) && tab !== "arrival" && (
+            <button type="button" className="btn" onClick={() => goToTab("arrival")}>
+              <Icon name="arrival" size={17} />到货扫码
+            </button>
           )}
-          {meta && !meta.is_shadow && (
-          <div className="tunnel-panel">
-            {/* FEATURE: TUNNEL — 页头 Cloudflare 临时隧道开关；docs/CODE_INDEX.md#feature-tunnel */}
-            <div className="tunnel-controls" aria-label="隧道开关">
-              <button
-                type="button"
-                className="btn tunnel-toggle"
-                disabled={tunnelBusy || !!tunnel?.running}
-                onClick={() => void onTunnelStart()}
-                title="开启 Cloudflare 临时隧道"
-              >
-                {tunnelBusy && !tunnel?.running ? "开启中…" : "开启"}
-              </button>
-              <button
-                type="button"
-                className="btn tunnel-toggle"
-                disabled={
-                  tunnelBusy || (!tunnel?.running && !tunnel?.stale && !tunnel?.url)
-                }
-                onClick={() => void onTunnelStop()}
-                title="关闭隧道"
-              >
-                {tunnelBusy && tunnel?.running ? "关闭中…" : "关闭"}
-              </button>
-            </div>
-            <div className="tunnel-stack">
-              <div
-                className={`tunnel-badge${tunnel?.running ? " on" : " off"}${tunnel?.stale ? " stale" : ""}`}
-                title={
-                  tunnel?.running
-                    ? "Cloudflare 临时隧道运行中"
-                    : tunnel?.stale
-                      ? "隧道已断开（仍保留上次链接）"
-                      : "隧道未开启"
-                }
-              >
-                <span className="tunnel-dot" aria-hidden />
-                <span className="tunnel-label">
-                  {tunnel == null
-                    ? "隧道检测中…"
-                    : tunnel.running
-                      ? "隧道开启"
-                      : tunnel.stale
-                        ? "隧道已断开"
-                        : "隧道关闭"}
-                </span>
-                {tunnel?.url ? (
-                  <a
-                    className="tunnel-url"
-                    href={tunnel.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    title="隧道入口"
-                  >
-                    {tunnel.url.replace(/^https:\/\//, "").replace(/\/+$/, "")}
-                  </a>
-                ) : null}
-              </div>
-              <div className="tunnel-apply-row">
-                <span className="tunnel-apply-label">顾客申请页</span>
-                <a
-                  className="tunnel-url"
-                  href={applyShareUrl(tunnel?.url)}
-                  target="_blank"
-                  rel="noreferrer"
-                  title="发给朋友的申请页链接"
-                >
-                  {tunnel?.url
-                    ? applyShareUrl(tunnel.url).replace(/^https:\/\//, "")
-                    : "/apply"}
-                </a>
-                {tunnel?.url ? (
-                  <button
-                    type="button"
-                    className="btn tunnel-copy"
-                    onClick={() => {
-                      void navigator.clipboard
-                        .writeText(applyShareUrl(tunnel.url))
-                        .then(() => {
-                          setTunnelCopied(true);
-                          window.setTimeout(() => setTunnelCopied(false), 1500);
-                        });
-                    }}
-                  >
-                    {tunnelCopied ? "已复制" : "复制"}
-                  </button>
-                ) : null}
-              </div>
-            </div>
-          </div>
+          {tabAllowed("scrape", authUser?.role) && tab !== "scrape" && (
+            <button type="button" className="btn btn-primary" onClick={() => goToTab("scrape")}>
+              <Icon name="scrape" size={17} />导入订单
+            </button>
           )}
         </div>
-        {tab !== "packing" && tab !== "outbound" && (
-          <div className="workspace-heading">
-            <p className="workspace-kicker">工作空间</p>
-            <h2>
-              {NAV_SECTIONS.flatMap((section) => section.items).find(([key]) => key === tab)?.[1] || "库存"}
-            </h2>
-            <p>
-              {NAV_SECTIONS.find((section) => section.items.some(([key]) => key === tab))?.hint}
-            </p>
-          </div>
-        )}
-        {tab !== "packing" && tab !== "outbound" && stats &&
-        NAV_SECTIONS.find((section) =>
-          section.items.some(([key]) => key === tab),
-        )?.id === "flow" && (
-          <div className="stats">
-            {(
-              [
-                "ordered",
-                "inbound_shipped",
-                "in_stock",
-                "outbound_shipped",
-                "delivered",
-              ] as ItemStatus[]
-            ).map(
-              (status) => (
-                <div className="stat" key={status}>
-                  <b>{stats[status]}</b>
-                  <span>{STATUS_LABEL[status]}</span>
-                </div>
-              ),
-            )}
-          </div>
-        )}
       </header>
 
       {/* TEMP: 员工登录先关掉。恢复时改回 meta?.auth_required && */}
@@ -4359,33 +4278,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
         />
       ) : null}
 
-      {authUser &&
-      (authUser.role === "admin" ||
-        authUser.role === "warehouse" ||
-        authUser.role === "finance") ? (
-        <div className="admin-token-bar panel">
-          <span className="muted">
-            {authUser.display_name || authUser.email} · {authUser.role}
-          </span>
-          <a href="/me" className="muted">
-            客户门户
-          </a>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => {
-              void logout().then(() => {
-                setAuthUser(null);
-                setAdminToken("");
-                setMessage("已退出");
-                void refresh();
-              });
-            }}
-          >
-            退出
-          </button>
-        </div>
-      ) : false && meta?.auth_required ? (
+      {false && meta?.auth_required ? (
         <div className="admin-token-bar panel">
           <label>
             管理口令（兼容）
@@ -4411,75 +4304,189 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
         </div>
       ) : null}
 
-      <nav className="app-nav" aria-label="功能分区">
+      {navOpen && <div className="nav-backdrop" onClick={() => setNavOpen(false)} />}
+      <nav id="staff-nav" className={navOpen ? "app-nav is-open" : "app-nav"} aria-label="功能分区">
         <div className="staff-nav-brand">
           <span className="staff-nav-mark" aria-hidden="true">S</span>
           <span>
-            <strong>stockgood</strong>
-            <small>INVENTORY WORKSPACE{meta?.version ? ` · v${meta.version}` : ""}</small>
+            <strong>Stockgood{meta?.is_shadow ? " · 测试" : ""}</strong>
+            {meta?.version && <small>v{meta.version}</small>}
           </span>
+          <button type="button" className="nav-icon-btn nav-close" aria-label="关闭菜单" onClick={() => setNavOpen(false)}>
+            <Icon name="close" size={18} />
+          </button>
         </div>
-        {(() => {
-          const role = authUser?.role;
-          const sections = NAV_SECTIONS.map((section) => ({
-            ...section,
-            items: section.items.filter(([key]) => tabAllowed(key, role)),
-          })).filter((section) => section.items.length > 0);
-          const current =
-            sections.find((section) => section.items.some(([key]) => key === tab)) ||
-            sections[0];
-          const switchTab = (key: Tab) => {
-            const apply = () => goToTab(key);
-            const doc = document as Document & {
-              startViewTransition?: (cb: () => void) => void;
-            };
-            if (typeof doc.startViewTransition === "function") {
-              doc.startViewTransition(apply);
-            } else {
-              apply();
-            }
-          };
-          if (!current) return null;
-          return (
-            <>
-              <div className="nav-sections">
-                {sections.map((section) => (
-                  <div className="staff-nav-group" key={section.id}>
-                    <button
-                      type="button"
-                      className={section.id === current.id ? "active" : ""}
-                      onClick={() => {
-                        if (section.items.some(([key]) => key === tab)) return;
-                        switchTab(section.items[0][0]);
-                      }}
-                    >
-                      {section.label}
-                    </button>
-                    <div className="nav-steps">
-                      {section.items.map(([key, label]) => (
-                        <span className="nav-step" key={key}>
-                          <button
-                            type="button"
-                            className={tab === key ? "active" : ""}
-                            aria-current={tab === key ? "page" : undefined}
-                            onClick={() => switchTab(key)}
-                          >
-                            <span className="staff-nav-icon" aria-hidden="true">{NAV_ICONS[key]}</span>
-                            {label}
-                          </button>
-                        </span>
-                      ))}
-                    </div>
-                  </div>
+        {warehouses.length > 0 && (
+          <div className="warehouse-switch">
+            <label>
+              <span>当前仓库</span>
+              <select
+                value={warehouseId}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setWarehouseId(Number(next));
+                  setWarehouseIdState(next);
+                  void refresh();
+                }}
+              >
+                {warehouses.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.name}
+                  </option>
                 ))}
+              </select>
+            </label>
+            {warehouseNaming ? (
+              <form
+                className="warehouse-create"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const name = warehouseNameDraft.trim();
+                  if (!name) return;
+                  void (async () => {
+                    try {
+                      const created = await createWarehouse(name);
+                      setWarehouseId(created.id);
+                      setWarehouseIdState(String(created.id));
+                      setWarehouseNaming(false);
+                      setWarehouseNameDraft("");
+                      setMessage(`已切换到仓库 ${created.name}。这个仓库目前是空的。`);
+                      await refresh();
+                    } catch (err) {
+                      setError(errorText(err));
+                    }
+                  })();
+                }}
+              >
+                <input
+                  autoFocus
+                  value={warehouseNameDraft}
+                  placeholder="仓库名称"
+                  onChange={(e) => setWarehouseNameDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      setWarehouseNaming(false);
+                      setWarehouseNameDraft("");
+                    }
+                  }}
+                />
+                <button type="submit" className="btn">
+                  确定
+                </button>
+              </form>
+            ) : (
+              <button
+                type="button"
+                className="nav-icon-btn"
+                aria-label="新建仓库"
+                title="新建仓库"
+                onClick={() => setWarehouseNaming(true)}
+              >
+                <Icon name="plus" size={16} />
+              </button>
+            )}
+          </div>
+        )}
+        <div className="nav-sections">
+          {NAV_SECTIONS.map((section) => ({
+            ...section,
+            items: section.items.filter(([key]) => tabAllowed(key, authUser?.role)),
+          })).filter((section) => section.items.length > 0).map((section) => (
+            <div className="staff-nav-group" key={section.id} role="group" aria-label={section.label || undefined}>
+              {section.label && <p className="staff-nav-label">{section.label}</p>}
+              {section.items.map(([key, label]) => {
+                const count = navCounts[key] ?? 0;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    className={tab === key ? "active" : ""}
+                    aria-current={tab === key ? "page" : undefined}
+                    onClick={() => switchTab(key)}
+                  >
+                    <Icon name={key} />
+                    <span>{label}</span>
+                    {count > 0 && <b className="num" title={`${count} 项待处理`}>{count}</b>}
+                  </button>
+                );
+              })}
+            </div>
+          ))}
+        </div>
+        <div className="nav-foot">
+          {meta && !meta.is_shadow && (
+            // FEATURE: TUNNEL — Cloudflare 临时隧道开关和顾客申请页链接；docs/CODE_INDEX.md#feature-tunnel
+            <div className={`nav-tunnel${tunnel?.running ? " on" : ""}${tunnel?.stale ? " stale" : ""}`}>
+              <div className="nav-tunnel-row">
+                <span className="tunnel-dot" aria-hidden />
+                <span>
+                  {tunnel == null
+                    ? "隧道检测中…"
+                    : tunnel.running
+                      ? "隧道已开启"
+                      : tunnel.stale
+                        ? "隧道已断开"
+                        : "隧道未开启"}
+                </span>
+                {!tunnel?.running && (
+                  <button type="button" disabled={tunnelBusy} title="开启 Cloudflare 临时隧道"
+                    onClick={() => void onTunnelStart()}>
+                    {tunnelBusy ? "开启中…" : "开启"}
+                  </button>
+                )}
+                {(tunnel?.running || tunnel?.stale || tunnel?.url) && (
+                  <button type="button" disabled={tunnelBusy} title="关闭隧道" onClick={() => void onTunnelStop()}>
+                    {tunnelBusy && tunnel?.running ? "关闭中…" : "关闭"}
+                  </button>
+                )}
               </div>
-              <p className="nav-hint">{current.hint}</p>
-            </>
-          );
-        })()}
+              <div className="nav-tunnel-row">
+                <a href={applyShareUrl(tunnel?.url)} target="_blank" rel="noreferrer" title={applyShareUrl(tunnel?.url)}>
+                  顾客申请页
+                </a>
+                {tunnel?.url ? (
+                  <>
+                    <a href={tunnel.url} target="_blank" rel="noreferrer" title={tunnel.url}>隧道入口</a>
+                    <button type="button" onClick={() => {
+                      void navigator.clipboard.writeText(applyShareUrl(tunnel.url)).then(() => {
+                        setTunnelCopied(true);
+                        window.setTimeout(() => setTunnelCopied(false), 1500);
+                      });
+                    }}>
+                      {tunnelCopied ? "已复制" : "复制申请链接"}
+                    </button>
+                  </>
+                ) : null}
+              </div>
+            </div>
+          )}
+          {authUser && (authUser.role === "admin" || authUser.role === "warehouse" || authUser.role === "finance") && (
+            <div className="nav-tunnel-row">
+              <span title={authUser.role}>{authUser.display_name || authUser.email}</span>
+              <a href="/me">客户门户</a>
+              <button type="button" onClick={() => {
+                void logout().then(() => {
+                  setAuthUser(null);
+                  setAdminToken("");
+                  setMessage("已退出");
+                  void refresh();
+                });
+              }}>退出</button>
+            </div>
+          )}
+        </div>
+      </nav>
+      <nav className="mobile-tabs" aria-label="常用页面">
+        {MOBILE_TABS.filter(([key]) => tabAllowed(key, authUser?.role)).map(([key, label]) => (
+          <button key={key} type="button" className={tab === key ? "active" : ""}
+            aria-current={tab === key ? "page" : undefined} onClick={() => switchTab(key)}>
+            <Icon name={key} size={21} />
+            {label}
+          </button>
+        ))}
       </nav>
 
-      {latestLog?.undoable && tab !== "packing" && (tab !== "outbound" || outboundView === "history") && (
+      {latestLog?.undoable && tab !== "home" && tab !== "packing" && (tab !== "outbound" || outboundView === "history") && (
         <div className="undo-banner">
           <span>
             最近操作：{latestLog.summary}
@@ -4497,7 +4504,38 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
       )}
       {error && <div className="error">{error}</div>}
       {message && <div className="ok-msg">{message}</div>}
-      {loading && <div className="muted">加载中…</div>}
+      {loading && <div className="loading-note" role="status">加载中…</div>}
+
+      {/* ============================================================
+          FEATURE: HOME
+          [功能] 主页：货在哪一步 / 要处理的事 / 预计发货 / 本月账目 / 最近操作（只读，点击跳到对应页面）
+          [组件] HomeDesk.tsx；取数在 loadHome()
+          [代码索引] docs/CODE_INDEX.md#feature-home
+          ============================================================ */}
+      {tab === "home" && (
+        <HomeDesk
+          data={homeData}
+          packing={tabAllowed("packing", authUser?.role) ? {
+            waitingUnits: stockLines.reduce((total, line) => total + Math.max(0, remaining(line)), 0),
+            waitingOrders: new Set(stockLines.filter((line) => remaining(line) > 0).map((line) => line.order_id)).size,
+            missingBarcode: missingBarcodeLines.length,
+            draftBoxes: draftBoxes.length,
+            draftUnits,
+          } : null}
+          undoableId={latestLog?.undoable ? latestLog.id : null}
+          undoBusy={undoBusy}
+          canOpen={{ finance: tabAllowed("finance", authUser?.role) }}
+          onUndo={(id) => void onUndo(id)}
+          onOrders={openOrders}
+          onRequests={() => { setRequestStatusFilter("submitted"); goToTab("requests"); }}
+          onInbound={() => goToTab("inbound")}
+          onInventory={() => goToTab("inventory")}
+          onPacking={() => goToTab("packing")}
+          onOutbound={(view) => { setOutboundView(view); goToTab("outbound"); }}
+          onFinance={() => goToTab("finance")}
+          onLogs={() => goToTab("logs")}
+        />
+      )}
 
       {/* ============================================================
           FEATURE: ORDER
@@ -4506,6 +4544,19 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
           [后端] GET|POST /api/orders  PATCH /api/orders/{id}
           [代码索引] docs/CODE_INDEX.md#feature-order
           ============================================================ */}
+      {tab === "orders" && stats && (
+        <div className="stage-strip" role="group" aria-label="按状态筛选订单">
+          {([
+            ["", "全部", stats.orders_total],
+            ...(Object.keys(STATUS_LABEL) as ItemStatus[]).map((status) => [status, STATUS_LABEL[status], stats[status]] as const),
+          ] as const).map(([status, label, count]) => (
+            <button key={status || "all"} type="button" className={status ? `stage-${status}` : ""}
+              aria-pressed={statusFilter === status} onClick={() => setStatusFilter(status)}>
+              {label}<b className="num">{count}</b>
+            </button>
+          ))}
+        </div>
+      )}
       {tab === "orders" && (
         <section className="panel">
           <form className="toolbar" onSubmit={onSearch}>

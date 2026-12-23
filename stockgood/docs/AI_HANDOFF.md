@@ -1,6 +1,6 @@
 # Stockgood AI Handoff
 
-新会话的第一份地图. 原地图日期: 2026-10-14. 正式版: **0.16.0**; 较新修改以 `docs/CHANGELOG_AI.md` 和实际代码为准.
+新会话的第一份地图. 原地图日期: 2026-10-14. 正式版: **0.17.0**; 较新修改以 `docs/CHANGELOG_AI.md` 和实际代码为准.
 
 本文件只记决策和路径. 细节以 `docs/CODE_INDEX.md` 的单个 FEATURE 为准, 原因以 `docs/CHANGELOG_AI.md` 为准. 不要把这里的摘要当成比代码更新的事实.
 
@@ -29,7 +29,7 @@ Effort 规则在 `AGENTS.md`. 单 FEATURE 常规改动用 Medium 或 High. 不�
 
 | 项 | 值 |
 |---|---|
-| 版本 | `0.16.0`, 落点: `VERSION`, `backend/app/main.py` 的 `APP_VERSION`, `frontend/package.json` |
+| 版本 | `0.17.0`, 落点: `VERSION`, `backend/app/main.py` 的 `APP_VERSION`, `frontend/package.json` |
 | 分包测试 | http://127.0.0.1:8017/packing , 专用影子库 `backend/data/stockgood.parcels-trial.sqlite` , 沿用该地址上的浏览器草稿 |
 | 界面 | http://localhost:5174 |
 | API | http://localhost:8002 , 文档 http://localhost:8002/docs |
@@ -85,15 +85,18 @@ cd backend
 
 ## 4. 当前界面分区
 
-数量统计只在「库存」分区显示. 角色: `users` 仅 `admin`. `finance` 角色看不到抓取导入, 模板加购, 进库, 库存, 出库. 员工登录当前关掉时, 未登录也能进员工 API (见第 6 节).
+数量统计在主页和订单页状态条. 角色: `users` 仅 `admin`. `finance` 角色看不到抓取导入, 模板加购, 进库, 库存, 出库. 员工登录当前关掉时, 未登录也能进员工 API (见第 6 节).
 
 ### 员工端 `NAV_SECTIONS` (`frontend/src/App.tsx`)
 
-0.13.1 起员工端使用侧边分区导航, 各分区 Tab 可直接访问; 入口及角色筛选仍由 `NAV_SECTIONS` / `tabAllowed` 控制. 员工界面样式在 `frontend/src/staff-ui.css`, 限定于 `.app`.
+0.17.0 起打开 `/` 是主页, 每个 Tab 有自己的路径 (`STAFF_PAGE_PATHS`). 入口及角色筛选仍由 `NAV_SECTIONS` / `tabAllowed` 控制. 员工界面样式在 `frontend/src/staff-ui.css`, 限定于 `.app`.
 
 | 分区 id | 标签 | 页面 (tab) | 主要文件 |
 |---|---|---|---|
-| `flow` | 库存 | 抓取导入 `scrape`, 模板加购 `retailer-cart`, 进库 `inbound`, 订单 `orders`, 库存 `inventory`, 出库 `outbound` | `App.tsx`; 服务 `orders.py` `items.py` `shipments.py` `stock_boxes.py` `outbound_batches.py`; 抓取 `scrapers/preview.py`, 加购 `retailer_cart.py` |
+| `home` | (无) | 主页 `home` | `HomeDesk.tsx`, `App.tsx` 的 `loadHome()` |
+| `buy` | 进货 | 抓取导入 `scrape`, 模板加购 `retailer-cart`, 订单 `orders` | `App.tsx`; `scrapers/preview.py`, `retailer_cart.py`, `orders.py` `items.py` |
+| `warehouse` | 仓库 | 到货扫码 `arrival`, 进库 `inbound`, 库存 `inventory` | `ArrivalDesk.tsx`, `App.tsx`; `shipments.py` `stock_boxes.py` |
+| `ship` | 发货 | 分包工作台 `packing`, 出库 `outbound` | `App.tsx`, `ForwarderImport.tsx`; `outbound_batches.py` |
 | `customer` | 顾客 | 申请单 `requests` | `App.tsx`; `order_requests.py` |
 | `money` | 账目 | 财务 `finance`, 统计 `reports` | `finance.py`, `apply_stats.py` |
 | `system` | 系统 | 操作日志 `logs`, 用户 `users` | `action_log.py`, `auth.py` |
@@ -135,8 +138,8 @@ cd backend
 | FEE_DETAIL | 出库「费用明细 Excel」 | `downloadOutboundFeeDetail` | `GET .../fee-detail.xlsx` | `outbound_batches.py`, 模板 `fee_detail.xlsx`. 财务可下, 仓库 403 |
 | FINANCE | 账目 / 财务; 出库上的运费收款 | `App.tsx` `finance` | `GET /api/finance/summary`, `PATCH .../finance` | `finance.py` |
 | APPLY_STATS | 账目 / 统计 | `App.tsx` `reports` | `GET /api/reports/apply` | `apply_stats.py` |
-| ACTION_LOG | 顶栏撤回; 系统 / 操作日志 | `App.tsx` `logs` | `/api/action-logs` | `action_log.py` |
-| TUNNEL | 页头隧道 | `App.tsx` | `/api/tunnel` | `tunnel_status.py`, `docs/tunnel.md` |
+| ACTION_LOG | 主页和各页的撤回; 系统 / 操作日志 | `App.tsx` `logs` | `/api/action-logs` | `action_log.py` |
+| TUNNEL | 侧栏底部隧道开关 | `App.tsx` | `/api/tunnel` | `tunnel_status.py`, `docs/tunnel.md` |
 | SYSTEM | 启动 `fetchMeta` | `App.tsx`, `ApplyPage.tsx` | `/api/health` `/api/meta` `/api/product-kinds` | `main.py`, `settings.py`, `schema_migrations.py`, `product_kind.py` |
 
 共享: `database.py`, `models.py`, `frontend/src/api.ts`, `frontend/src/api-types.generated.ts`.

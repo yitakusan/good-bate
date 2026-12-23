@@ -1,5 +1,15 @@
 # AI Development Changelog
 
+## 2026-12-23 · FEATURE: HOME · 员工主页与界面框架重构
+
+- 用户要求按设计判断重构整体 UI 逻辑和风格，先做主页。本次范围是主页、侧栏、页头、配色和订单页状态条；其他页面只换了共用配色，内部布局和操作流程没有改。用户看过主页后再决定是否推广到其他页面。
+- `/` 从订单列表改为主页，订单在 `/orders`。`STAFF_PAGE_PATHS` 现在覆盖全部 Tab，不认识的路径回到主页。
+- 主页只读，在 `App.tsx` 的 `loadHome()` 里并行调用现有列表接口，不新增后端接口。单项失败时显示名称，其余照常显示。财务角色不请求仓库数据。
+- 口径：单数按 `orders.status`；件数按明细状态，在库取 `stock_qty`，已发出和已签收同时参考出库箱件数，取较大值。「过了预计发货时间」指整段时间已过（上旬到 10 日，中旬到 20 日，下旬和整月到月底）且订单仍是已下单。
+- 侧栏分组按货走的方向：进货（抓取导入、模板加购、订单）、仓库（到货扫码、进库、库存）、发货（分包、出库）。这取代 0.10.8 和 0.10.9 的「库存」单组顺序。
+- 五个状态颜色 `--s-*` 和提醒色 `--alert` 统一定义在 `staff-ui.css` 开头。延续 0.13.1 用户确认过的低眩光绿色，不用纯白底。
+- 数字字体是 Barlow Semi Condensed 的数字子集（5 KB，OFL 许可，`frontend/src/assets/`），随包发布，不联网。
+
 ## 2026-12-12 · FEATURE: OUTBOUND_BATCH · 分包草稿存库
 
 - 新表 `outbound_drafts`（全站一份，scope=default）和接口 `GET/PUT /api/outbound-draft`（`backend/app/services/outbound_draft.py`）。PUT 带 `base_rev`，与库里不一致返回 409，防止旧页面覆盖。
