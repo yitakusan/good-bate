@@ -102,7 +102,7 @@ from app.settings import get_settings
 from app.tunnel_status import get_tunnel_status, start_tunnel, stop_tunnel
 
 ITEM_IMAGES_DIR = DATA_DIR / "item_images"
-APP_VERSION = "0.18.1"
+APP_VERSION = "0.19.0"
 
 # ============================================================
 # SHARED MODULE
@@ -441,8 +441,11 @@ def tunnel_stop(_: dict = Depends(require_admin_role)) -> dict[str, object]:
     summary="公开抓取预览",
 )
 async def public_scrape(payload: ScrapeRequest, request: Request) -> dict:
-    """顾客端预览商品：传 `url`，或粘贴整页 `html`（如 zozo.jp 被拦截时）。有频率限制。"""
-    rate_limit(request, limit=15, window=60.0)
+    """顾客端预览商品：传 `url`，或粘贴整页 `html`（如 zozo.jp 被拦截时）。
+
+    有频率限制。超过时返回 429，Retry-After 是还要等几秒，申请页会照着等完再继续。
+    """
+    rate_limit(request, limit=30, window=60.0)
     try:
         if (payload.html or "").strip():
             return apply_catalog(await scrape_html_document(payload.html or "", payload.url or ""))

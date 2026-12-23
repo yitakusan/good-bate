@@ -1,4 +1,6 @@
-/** Shared helpers: detect URL list vs HTML/JSON paste for scrape import. */
+/** Shared helpers for scrape import: tell a URL list from an HTML/JSON paste, merge scraped rows. */
+
+import type { ScrapeProduct } from "./api";
 
 /** Strip accidental `https://` before raw HTML (causes Invalid IPv6 URL). */
 export function normalizeHtmlPaste(raw: string): string {
@@ -17,15 +19,8 @@ export function looksLikeHtmlOrJsonPaste(raw: string): boolean {
   const lower = head.toLowerCase();
   const trimmed = text.trimStart();
 
-  // &mall / zozo Network JSON
-  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-    if (
-      /mallskuid|itemname|shop-order-skus|mall_sku_id/i.test(head) &&
-      /quantity|itemname|mallproductcodeid/i.test(head)
-    ) {
-      return true;
-    }
-  }
+  // Network JSON: &mall, Yostar, STORES
+  if (/^(?:\{|\[\s*\{)/.test(trimmed)) return true;
 
   if (
     lower.startsWith("<!doctype html") ||
@@ -54,164 +49,165 @@ export function looksLikeHtmlOrJsonPaste(raw: string): boolean {
     return true;
   }
 
-  return false;
+  // Copied from the middle of the source: does not start with a tag, but is full of them.
+  return (head.match(/<\/[a-z][\w-]*>/gi) ?? []).length >= 5;
 }
 
-/** Parse URL list; never treat HTML/JSON paste as URLs. */
-export function parseScrapeUrls(raw: string): string[] {
-  if (looksLikeHtmlOrJsonPaste(raw)) return [];
-  const seen = new Set<string>();
-  const urls: string[] = [];
-  for (const part of raw.split(/[\n\r,;\t]+/)) {
-    let text = part.trim();
-    if (!text) continue;
-    text = text.replace(/^\d+[\.\)、]\s*/, "").replace(/^[-*•]\s*/, "");
-    // Do not prefix https:// onto HTML/markup blobs.
-    if (text.startsWith("<") || text.includes("</") || /mallskuid=/i.test(text)) {
-      continue;
+// 两个链接之间漏了换行时，在下一个 https:// 处断开
+const URL_IN_LINE_RE = /https?:\/\/(?:(?![,;]*https?:\/\/)[^\s<>"'，；、（）【】「」])+/gi;
+const BARE_URL_RE = /^(?:[a-z0-9-]+\.)+[a-z]{2,6}(?:\/\S*)?$/i;
+const MARKUP_RE = /<\/?[a-z!]|\/>|="|mallskuid=/i;
+
+/** 一行里的链接。前后带了序号、品名也能认出来；省略 https:// 时整行都得是网址。 */
+function linksInLine(line: string): string[] {
+  if (MARKUP_RE.test(line)) return [];
+  const full = line.match(URL_IN_LINE_RE);
+  if (full) return full.map((link) => link.replace(/[,;.)]+$/, ""));
+  const words = line.replace(/^(?:\d+[.)、]|[-*•])\s*/, "").split(/[,;\s]+/).filter(Boolean);
+  return words.every((word) => BARE_URL_RE.test(word)) ? words.map((word) => `https://${word}`) : [];
+}
+
+/** 没有链接的行放进 `notLinks`，不当成网址去抓。Never treats HTML/JSON paste as URLs. */
+export function splitScrapeLines(raw: string): { urls: string[]; notLinks: string[] } {
+  const urls = new Map<string, string>();
+  const notLinks: string[] = [];
+  if (looksLikeHtmlOrJsonPaste(raw)) return { urls: [], notLinks };
+  for (const line of raw.split(/[\n\r]+/).map((text) => text.trim()).filter(Boolean)) {
+    const links = linksInLine(line);
+    if (!links.length) notLinks.push(line);
+    for (const url of links) {
+      const key = url.toLowerCase();
+      if (!urls.has(key)) urls.set(key, url);
     }
-    if (!/^https?:\/\//i.test(text) && text.includes(".")) {
-      text = `https://${text}`;
-    }
-    if (!/^https?:\/\//i.test(text)) continue;
-    if (/^https?:\/\/\s*</i.test(text)) continue;
-    const key = text.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    urls.push(text);
   }
-  return urls;
+  return { urls: [...urls.values()], notLinks };
+}
+
+export function parseScrapeUrls(raw: string): string[] {
+  return splitScrapeLines(raw).urls;
+}
+
+/** 混在链接里的其他文字没有抓取，要告诉用户是哪几行。都是链接时返回空字符串。 */
+export function notLinksText(notLinks: string[]): string {
+  if (!notLinks.length) return "";
+  const shown = notLinks.slice(0, 3).map((line) => `「${line.slice(0, 40)}」`);
+  const more = notLinks.length > shown.length ? ` 等 ${notLinks.length} 行` : "";
+  return `${shown.join("")}${more}不是链接，没有抓取。`;
+}
+
+// 同一家店的另一个域名
+const SAME_SHOP: Record<string, string> = {
+  "a.sofmap.com": "sofmap.com",
+  "medicos-e.net": "medicos-e-shop.net",
+  "shop.starfolio.co.jp": "shop.yostar.co.jp",
+};
+// 商品链接里的商品编号。同一商品从分类页、推荐栏点进去，链接后面会多出不同的尾巴
+const PRODUCT_ID_PATHS = [
+  /\/products\/detail\/([\w-]+)/i, // EC-CUBE: amnibus, vvstore, eeo, MEDICOS, Yostar
+  /\/(?:shopdetail|view\/item)\/(\d+)/i, // MakeShop: GK Store, THEキャラ, ツインクル, プリンセスカフェ
+  /\/shop\/g\/g([^/]+)/i, // ecbeing: movic, KADOKAWA, JUMP CS
+  /\/pd\/(\d+)/i, // animate, gamers
+  /\/goods(?:-sale)?\/(\d+)/i, // ZOZO
+  /\/items\/([0-9a-f]{6,})/i, // STORES, BASE
+  /\/products\/([^/]+)/i, // Shopify, EDITH
+  /^\/(.+)\.html$/i, // Yahoo!, Aniplex, フェリシモ
+];
+const PRODUCT_ID_PARAMS = ["sku", "pid", "product_id", "scode", "gcode"];
+// 链接里指定款式的参数：Shopify, ZOZO
+const STYLE_PARAMS = ["variant", "did"];
+const TRACKING_PARAM_RE = /^(?:utm_|_|fbclid|gclid|yclid|srsltid|ref$|category_page_id$)/i;
+
+function parseProductUrl(raw: string | null | undefined): URL | null {
+  const text = (raw || "").trim();
+  if (!text) return null;
+  try {
+    return new URL(/^https?:\/\//i.test(text) ? text : `https://${text}`);
+  } catch {
+    return null;
+  }
 }
 
 /**
- * Match key for scrape-collection merge (dedupe / JAN backfill).
- * vvstore product detail URLs collapse to product id so order HTML and PDP match.
+ * Match key for scrape-collection merge (dedupe / JAN backfill): which product page a row is from.
+ * Several styles can share one page, so rows with the same key still need `isSameStyle`.
  */
 export function scrapeProductMatchKey(product: {
   source_url?: string | null;
   name?: string | null;
 }): string {
-  const rawUrl = (product.source_url || "").trim();
-  if (rawUrl) {
-    try {
-      const withScheme = /^https?:\/\//i.test(rawUrl)
-        ? rawUrl
-        : `https://${rawUrl}`;
-      const u = new URL(withScheme);
-      const host = u.hostname.replace(/^www\./i, "").toLowerCase();
-      const path = (u.pathname || "").replace(/\/+$/, "");
-      const amnibusPd = path.match(/\/products\/detail\/(\d+)/i);
-      if (amnibusPd && host.includes("amnibus.com")) {
-        return `amnibus:product:${amnibusPd[1]}`;
-      }
-      const vv = path.match(/\/products\/detail\/(\d+)$/i);
-      if (vv && host.includes("vvstore")) {
-        return `vvstore:product:${vv[1]}`;
-      }
-      const sku = u.searchParams.get("sku");
-      if (
-        sku &&
-        host.includes("sofmap") &&
-        /product_detail/i.test(path)
-      ) {
-        return `sofmap:product:${sku}`;
-      }
-      const cystorePid =
-        u.searchParams.get("pid") || u.searchParams.get("product_id");
-      if (
-        cystorePid &&
-        host.includes("cystore") &&
-        /ProductDetail/i.test(path)
-      ) {
-        return `cystore:product:${cystorePid}`;
-      }
-      const animatePd = path.match(/\/pd\/(\d+)/i);
-      if (animatePd && host.includes("animate-onlineshop")) {
-        return `animate:product:${animatePd[1]}`;
-      }
-      if (animatePd && host.includes("gamers.co.jp")) {
-        return `gamers:product:${animatePd[1]}`;
-      }
-      const eeoPd = path.match(/\/products\/detail\/(\d+)/i);
-      if (eeoPd && host.includes("eeo.today")) {
-        return `eeo:product:${eeoPd[1]}`;
-      }
-      const lafaryPd = path.match(/\/products\/([^/?#]+)/i);
-      if (lafaryPd && host.includes("lafary.shop")) {
-        return `lafary:product:${lafaryPd[1]}`;
-      }
-      const medicosPd = path.match(/\/products\/detail\/(\d+)/i);
-      if (
-        medicosPd &&
-        (host.includes("medicos-e-shop.net") || host.includes("medicos-e.net"))
-      ) {
-        return `medicos:product:${medicosPd[1]}`;
-      }
-      const yostarPd = path.match(/\/products\/detail\/(\d+)/i);
-      if (yostarPd && host.includes("yostar.co.jp")) {
-        return `yostar:product:${yostarPd[1]}`;
-      }
-      const storesItem = path.match(/\/items\/([0-9a-f]+)/i);
-      if (storesItem && host.endsWith("stores.jp")) {
-        return `stores:item:${storesItem[1]}`;
-      }
-      // BASE custom-domain receipts use /items/{numeric id}. The same id can
-      // be two variations, so the name stays in the key.
-      const baseItem = path.match(/\/items\/(\d{6,})$/i);
-      if (baseItem && !host.endsWith("stores.jp")) {
-        const name = (product.name || "").trim().toLowerCase();
-        return name
-          ? `base:${host}:item:${baseItem[1]}:${name}`
-          : `base:${host}:item:${baseItem[1]}`;
-      }
-      // ZOZO: same goods id can have multiple color variants via ?did=
-      // (dropping query would collapse その他7 / その他8 into one row).
-      const makeshopId = path.match(/\/shopdetail\/(\d+)/i);
-      if (makeshopId && host.includes("the-chara.com")) {
-        return `thechara:goods:${makeshopId[1]}`;
-      }
-      if (makeshopId && host.includes("store-gk.com")) {
-        return `storegk:goods:${makeshopId[1]}`;
-      }
-      if (makeshopId && host.includes("shop.twincre.com")) {
-        return `twincre:goods:${makeshopId[1]}`;
-      }
-      const movicGoods = path.match(/\/shop\/g\/g([^/]+)/i);
-      if (movicGoods && host.includes("movic.jp")) {
-        return `movic:goods:${movicGoods[1].toLowerCase()}`;
-      }
-      if (movicGoods && host.includes("kadokawa.co.jp")) {
-        return `kadokawa:goods:${movicGoods[1].toLowerCase()}`;
-      }
-      const yahooItem = path.match(/^\/([^/]+)\/([^/]+)\.html$/i);
-      if (yahooItem && host === "store.shopping.yahoo.co.jp") {
-        const name = (product.name || "").trim().toLowerCase();
-        return name
-          ? `yahoo:${yahooItem[1]}:${yahooItem[2]}:${name}`
-          : `yahoo:${yahooItem[1]}:${yahooItem[2]}`;
-      }
-      const zozoGoods = path.match(/\/shop\/[^/]+\/goods\/(\d+)/i);
-      if (zozoGoods && host.includes("zozo.jp")) {
-        const did = u.searchParams.get("did") || "";
-        return did
-          ? `zozo:goods:${zozoGoods[1]}:did:${did}`
-          : `zozo:goods:${zozoGoods[1]}`;
-      }
-      // WEGO: 同一商品页里柄1～柄4是不同 SKU（链接相同），名字要进 key，否则会合并成一行。
-      if (host.includes("wego.jp") && /\/products\//i.test(path)) {
-        const name = (product.name || "").trim().toLowerCase();
-        return name ? `wego:${path.toLowerCase()}:${name}` : `wego:${path.toLowerCase()}`;
-      }
-      return `${host}${path}`.toLowerCase();
-    } catch {
-      return rawUrl
-        .toLowerCase()
-        .replace(/\/+$/, "")
-        .split("?")[0]
-        .split("#")[0];
+  const url = parseProductUrl(product.source_url);
+  if (!url) return (product.source_url || product.name || "").trim().toLowerCase();
+  let host = url.hostname.replace(/^www\./i, "").toLowerCase();
+  host = host.endsWith(".stores.jp") ? "stores.jp" : SAME_SHOP[host] ?? host;
+  const id =
+    PRODUCT_ID_PARAMS.map((key) => url.searchParams.get(key)).find(Boolean) ??
+    PRODUCT_ID_PATHS.map((pattern) => url.pathname.match(pattern)?.[1]).find(Boolean);
+  if (id) return `${host}#${id}`.toLowerCase();
+  const query = [...url.searchParams]
+    .filter(([key]) => !TRACKING_PARAM_RE.test(key))
+    .map(([key, value]) => `${key}=${value}`)
+    .sort()
+    .join("&");
+  return `${host}${url.pathname.replace(/\/+$/, "")}?${query}`.toLowerCase();
+}
+
+function styleInLink(product: ScrapeProduct): string {
+  const url = parseProductUrl(product.source_url);
+  return STYLE_PARAMS.map((key) => url?.searchParams.get(key)).find(Boolean) ?? "";
+}
+
+/** 订单页写「品名 (白 / M)」，商品页写「品名 - 白 / M」，去掉这些符号再比。 */
+function styleName(product: ScrapeProduct): string {
+  return product.name.normalize("NFKC").toLowerCase().replace(/[\s()/-]+/g, "");
+}
+
+function isSameStyle(a: ScrapeProduct, b: ScrapeProduct, onlyOnEachSide: boolean): boolean {
+  const styleA = styleInLink(a);
+  const styleB = styleInLink(b);
+  if (styleA && styleB) return styleA === styleB;
+  if (styleName(a) === styleName(b)) return true;
+  // 同一件商品，订单页和商品页的品名可能不同。两行都来自订单页时是两个款式，不能合并
+  return onlyOnEachSide && !styleA && !styleB && !(a.qty && b.qty);
+}
+
+/** 抓取结果并进清单：同一款不重复加；已有的行缺条码时补上。 */
+export function mergeScrapeProducts(
+  existing: ScrapeProduct[],
+  incoming: ScrapeProduct[],
+  typedBarcodes: Record<number, string> = {},
+): { next: ScrapeProduct[]; added: number[]; janFilled: { index: number; barcode: string }[] } {
+  const next = existing.map((product) => ({ ...product }));
+  const added: number[] = [];
+  const janFilled: { index: number; barcode: string }[] = [];
+  const rowsByKey = new Map<string, number[]>();
+  next.forEach((product, index) => {
+    const key = scrapeProductMatchKey(product);
+    rowsByKey.set(key, [...(rowsByKey.get(key) ?? []), index]);
+  });
+  const incomingCount = new Map<string, number>();
+  for (const product of incoming) {
+    const key = scrapeProductMatchKey(product);
+    incomingCount.set(key, (incomingCount.get(key) ?? 0) + 1);
+  }
+
+  for (const product of incoming) {
+    const key = scrapeProductMatchKey(product);
+    const rows = rowsByKey.get(key) ?? [];
+    const onlyOnEachSide = rows.length === 1 && incomingCount.get(key) === 1;
+    const same = rows.find((index) => isSameStyle(next[index], product, onlyOnEachSide));
+    if (same === undefined) {
+      rowsByKey.set(key, [...rows, next.length]);
+      added.push(next.length);
+      next.push(product);
+      continue;
+    }
+    const barcode = (product.barcode || "").trim();
+    if (barcode && !next[same].barcode.trim() && !(typedBarcodes[same] || "").trim()) {
+      next[same].barcode = barcode;
+      janFilled.push({ index: same, barcode });
     }
   }
-  return (product.name || "").trim().toLowerCase();
+  return { next, added, janFilled };
 }
 
 /** Scrape-tab help: one row per site, listing accepted paste types. */
@@ -227,7 +223,13 @@ export const SCRAPE_SITE_GUIDE: ScrapeSiteGuide[] = [
     id: "shopify",
     name: "Shopify 商品",
     supports: ["商品 URL", "系列 URL", "店铺 URL", "商品页源代码"],
-    note: "链接可批量。bushiroad-store 单价按税抜再乘 1.1。",
+    note: "链接可批量。同一商品有几个款式时每款一行，请勾选要的。bushiroad-store 单价按税抜再乘 1.1。",
+  },
+  {
+    id: "listing",
+    name: "其他店的列表页",
+    supports: ["分类、作品、搜索结果 URL", "整页源代码"],
+    note: "只读这一页，最多 120 件，请勾选要的。靠脚本加载的列表读不到（&mall、EDITH、ufotable、Yostar），请贴单个商品的链接。",
   },
   {
     id: "shopify-order",
@@ -244,20 +246,26 @@ export const SCRAPE_SITE_GUIDE: ScrapeSiteGuide[] = [
   {
     id: "the-chara",
     name: "the-chara.com",
-    supports: ["订单页源代码"],
+    supports: ["商品 URL", "订单页源代码"],
     note: "THEキャラ「注文履歴」整页源代码。单价按税抜再乘 1.1。一页多笔时只勾选同一注文番号。",
   },
   {
     id: "twincre",
     name: "shop.twincre.com",
-    supports: ["订单页源代码"],
+    supports: ["商品 URL", "订单页源代码"],
     note: "ツインクル「注文履歴」整页源代码。小计标税込，单价不再乘 1.1。不读取送付先。",
   },
   {
     id: "storegk",
     name: "store-gk.com",
-    supports: ["订单页源代码"],
+    supports: ["商品 URL", "订单页源代码"],
     note: "注文履歴整页源代码。单价按税抜再乘 1.1。一页多笔时只勾选同一注文番号。",
+  },
+  {
+    id: "pricafe",
+    name: "pricafe.shop",
+    supports: ["商品 URL", "订单页源代码"],
+    note: "プリンセスカフェ「注文履歴」整页源代码。单价按税抜再乘 1.1。每件商品的发货时间从品名里读。",
   },
   {
     id: "zozo",
@@ -268,8 +276,8 @@ export const SCRAPE_SITE_GUIDE: ScrapeSiteGuide[] = [
   {
     id: "mall",
     name: "&mall",
-    supports: ["Elements HTML", "订单 JSON"],
-    note: "不要用查看源代码。点完もっと見る后复制列表，或贴 shop-order-skus JSON。",
+    supports: ["商品 URL", "Elements HTML", "订单 JSON"],
+    note: "订单不要用查看源代码。点完もっと見る后复制列表，或贴 shop-order-skus JSON。",
   },
   {
     id: "vvstore",
@@ -286,74 +294,74 @@ export const SCRAPE_SITE_GUIDE: ScrapeSiteGuide[] = [
   {
     id: "cystore",
     name: "cystore.com",
-    supports: ["订单页源代码"],
-    note: "「購入履歴詳細」整页源代码。含单价、数量、运费、注文番号。通常无 JAN。",
+    supports: ["商品页源代码", "订单页源代码"],
+    note: "「購入履歴詳細」整页源代码。含单价、数量、运费、注文番号。通常无 JAN。商品链接会被网站拒绝，改贴源代码。",
   },
   {
     id: "amnibus",
     name: "amnibus.com",
-    supports: ["订单卡片 HTML"],
-    note: "粘贴一笔注文的 historyCard。价格是税込单价。无标价的景品按 0。订单页无条形码。多笔卡片请分开贴。",
+    supports: ["商品 URL", "订单卡片 HTML"],
+    note: "商品页的単品和 BOX 各一行。订单粘贴一笔注文的 historyCard。价格是税込单价。无标价的景品按 0。没有条形码。多笔卡片请分开贴。",
   },
   {
     id: "aniplex",
     name: "online.aniplex.co.jp",
-    supports: ["订单详情源代码"],
-    note: "「購入履歴」里打开一笔注文后，粘贴整页源代码。単価（税込）是单价。商品代码不是条形码。",
+    supports: ["商品 URL", "订单详情源代码"],
+    note: "商品页的 Blu-ray / DVD 各一行。订单在「購入履歴」里打开一笔注文后，粘贴整页源代码。単価（税込）是单价。商品代码不是条形码。",
   },
   {
     id: "movic",
     name: "movic.jp",
-    supports: ["订单详情源代码"],
+    supports: ["商品 URL", "订单详情源代码"],
     note: "「購入履歴詳細」整页源代码。行内合计除以数量得到税込单价。購入履歴列表没有数量和单价。订单页无条形码。会再打开商品页，取主图。",
   },
   {
     id: "yahoo-shopping",
     name: "Yahoo!购物",
-    supports: ["订单页源代码"],
+    supports: ["商品 URL", "订单页源代码"],
     note: "「注文履歴詳細」整页源代码。单价为税込。同链接不同规格分开。订单页无条形码。",
   },
   {
     id: "animate",
     name: "animate-onlineshop.jp",
-    supports: ["订单页源代码"],
-    note: "「注文履歴」整页源代码。行内金额是小计，单价=小计除以数量。特典行跳过。商品图文件名校验通过时填入条形码。",
+    supports: ["商品页源代码", "订单页源代码"],
+    note: "「注文履歴」整页源代码。行内金额是小计，单价=小计除以数量。特典行跳过。商品图文件名校验通过时填入条形码。商品链接常要排队，改贴源代码。",
   },
   {
     id: "gamers",
     name: "gamers.co.jp",
-    supports: ["订单页源代码"],
+    supports: ["商品 URL", "订单页源代码"],
     note: "「注文履歴」里展开一笔注文后粘贴。N点旁边的金额是小计。会再打开商品页，取店舗予約用バーコード作为条形码。",
   },
   {
     id: "eeo",
     name: "eeo.today",
-    supports: ["订单页源代码"],
+    supports: ["商品 URL", "订单页源代码"],
     note: "「ご注文履歴詳細」整页源代码。邮件里的商品コード可回填 JAN。",
   },
   {
     id: "medicos",
     name: "medicos-e-shop.net",
-    supports: ["订单页源代码"],
+    supports: ["商品 URL", "订单页源代码"],
     note: "「購入履歴詳細」整页源代码。邮件 BOXJAN 可回填 JAN。",
   },
   {
     id: "yostar",
     name: "shop.yostar.co.jp",
     supports: ["商品 URL", "订单页已渲染 HTML", "订单 JSON", "商品 JSON"],
-    note: "商品链接可直接抓。查看源代码是空壳。已打开的订单详情可整页复制。也可贴 Network 的 order/detail JSON。单价是单价行，小计不是单价。",
+    note: "现名 StarFolio SHOP，新旧网址的商品链接都能直接抓。查看源代码是空壳。已打开的订单详情可整页复制。也可贴 Network 的 order/detail JSON。单价是单价行，小计不是单价。",
   },
   {
     id: "base",
-    name: "BASE 购买确认",
-    supports: ["收据页源代码"],
-    note: "c.thebase.in 的「ご注文情報照会」整页源代码。单价为税込。同链接不同规格分开。不读取购买者和运单号。",
+    name: "BASE",
+    supports: ["商品 URL", "收据页源代码"],
+    note: "商品链接含 shop.chara-pic.com。收据是 c.thebase.in 的「ご注文情報照会」整页源代码。单价为税込。同链接不同规格分开。不读取购买者和运单号。",
   },
   {
     id: "stores",
     name: "*.stores.jp",
     supports: ["商品 URL", "商品页源代码", "已渲染订单 HTML", "订单 JSON"],
-    note: "注文用已渲染「購入詳細」，或 Network 的订单 JSON。行金额是小计。",
+    note: "注文用已渲染「購入詳細」，或 Network 的订单 JSON。行金额是小计。商品链接常被拦，改贴源代码。",
   },
   {
     id: "futureshop",
@@ -364,8 +372,8 @@ export const SCRAPE_SITE_GUIDE: ScrapeSiteGuide[] = [
   {
     id: "miraithings",
     name: "miraithings.com",
-    supports: ["商品 URL", "商品页源代码"],
-    note: "商品页直接抓取。",
+    supports: ["商品 URL", "订单页源代码"],
+    note: "「注文履歴」整页源代码。",
   },
   {
     id: "asobi",
@@ -376,13 +384,43 @@ export const SCRAPE_SITE_GUIDE: ScrapeSiteGuide[] = [
   {
     id: "hobbysearch",
     name: "1999.co.jp",
-    supports: ["商品 URL"],
-    note: "商品链接直接抓取，含 JAN。",
+    supports: ["商品 URL", "商品页源代码"],
+    note: "含 JAN。商品链接常被拦，改贴源代码。",
   },
   {
     id: "hmv",
     name: "HMV / Bic Camera",
     supports: ["商品 URL", "商品页源代码"],
     note: "走通用商品页解析。访问过频时稍后重试。",
+  },
+  {
+    id: "edith",
+    name: "edith-online.com",
+    supports: ["商品 URL", "订单页源代码"],
+    note: "条形码取自商品链接。订单页没有商品链接，先抓过商品页的会自动补上链接和条形码。",
+  },
+  {
+    id: "ufotable",
+    name: "webshop.ufotable.co.jp",
+    supports: ["商品 URL"],
+    note: "Blu-ray / DVD 等不同版本各一行。订单页尚未接入。",
+  },
+  {
+    id: "other-orders",
+    name: "还支持订单页的店",
+    supports: ["订单页源代码"],
+    note: "canime.jp（ポニーキャニオン）、camos-store.com、hmv.co.jp、hobbystock.jp、wego.jp、p-bandai.jp、felissimo.co.jp、tohoentertainmentonline.com，以及 bushiroad-store 等旧版 Shopify。粘贴单笔订单详情页的整页源代码。",
+  },
+  {
+    id: "other-products",
+    name: "其他可直接抓的店",
+    supports: ["商品 URL"],
+    note: "canime.jp、hobbystock.jp、felissimo.co.jp、goods.hakusensha-shop.jp、karaokemanekineko-onlineshop.com。",
+  },
+  {
+    id: "source-only",
+    name: "会拒绝自动抓取的店",
+    supports: ["商品页源代码"],
+    note: "tohoentertainmentonline.com、p-bandai.jp、amiami.jp。用浏览器打开商品页，查看网页源代码，全选复制后粘贴。",
   },
 ];

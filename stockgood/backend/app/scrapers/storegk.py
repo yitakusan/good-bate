@@ -6,6 +6,7 @@ Page template: templates/store-gk.com.order-history.md
 from __future__ import annotations
 
 import re
+from datetime import date
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urljoin
@@ -13,12 +14,28 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup, Tag
 
 from app.release_date import map_release_to_expected_ship
+from app.scrapers.release_text import extract_release, nearest_year, today_jst
 
 SHOP = "store-gk.com"
 BASE = "https://www.store-gk.com/"
 
 # CDN shop id or host text -> public shop. Order pages often omit the domain.
+# "item" is the product page path when it is not shopdetail/{id}/.
 _MAKESHOP_SHOPS: tuple[dict[str, str], ...] = (
+    {
+        "shop": "pricafe.shop",
+        "base": "https://www.pricafe.shop/",
+        "label": "プリンセスカフェ",
+        "markers": "pricafe",
+        "item": "view/item/{id}",
+    },
+    {
+        "shop": "miraithings.com",
+        "base": "https://miraithings.com/",
+        "label": "miraithings",
+        "markers": "quarasmirai,miraithings.com",
+        "item": "view/item/{id}",
+    },
     {
         "shop": "shop.twincre.com",
         "base": "https://shop.twincre.com/",
@@ -82,7 +99,11 @@ def _brand_id_from_href(href: str) -> str:
     return m.group(1) if m else ""
 
 
-def _guess_ship_from_name(name: str, ordered_year: Optional[int]) -> tuple[Optional[str], Optional[str]]:
+def _guess_ship_from_name(name: str, ordered_on: date) -> tuple[Optional[str], Optional[str]]:
+    # e.g. 「7月中旬頃以降発送」「【 07/13 発送予定】」. No year in the name: closest to the order date.
+    ship_at, ship_period = map_release_to_expected_ship(extract_release(name, today=ordered_on))
+    if ship_at:
+        return ship_at, ship_period
     # e.g. 「2026年10月発送」「2026年10月中旬…発送」
     dated = re.search(
         r"(\d{4})年\s*(\d{1,2})月\s*(上旬|中旬|下旬)?.{0,16}発送",
@@ -95,29 +116,33 @@ def _guess_ship_from_name(name: str, ordered_year: Optional[int]) -> tuple[Optio
     m = re.search(r"(\d{1,2})月\s*(上旬|中旬|下旬)", name)
     if not m:
         return None, None
-    year = ordered_year or 2026
     month = int(m.group(1))
     period = {"上旬": "early", "中旬": "mid", "下旬": "late"}[m.group(2)]
-    return f"{year:04d}-{month:02d}", period
+    return f"{nearest_year(month, ordered_on):04d}-{month:02d}", period
 
 
-def _ordered_year(text: str) -> Optional[int]:
-    m = re.search(r"(\d{4})年", text or "")
-    return int(m.group(1)) if m else None
+def _ordered_on(text: str) -> date:
+    m = re.search(r"(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日", text or "")
+    return date(int(m[1]), int(m[2]), int(m[3])) if m else today_jst()
 
 
-def detect_makeshop_order_shop(html: str) -> Optional[dict[str, str]]:
-    text = html or ""
-    if "orderBlock" not in text or "注文番号" not in text or "orderList" not in text:
-        return None
-    lower = text.lower()
+def makeshop_shop_in(html: str) -> Optional[dict[str, str]]:
+    """MakeShop pages use relative links. Tell the shop from its CDN id or name in the source."""
+    lower = html.lower()
     for shop in _MAKESHOP_SHOPS:
         if any(marker in lower for marker in shop["markers"].split(",")):
             return shop
     return None
 
 
-def _line_from_row(row: Tag, base: str = BASE) -> Optional[dict[str, Any]]:
+def detect_makeshop_order_shop(html: str) -> Optional[dict[str, str]]:
+    text = html or ""
+    if "orderBlock" not in text or "注文番号" not in text or "orderList" not in text:
+        return None
+    return makeshop_shop_in(text)
+
+
+def _line_from_row(row: Tag, shop: dict[str, str]) -> Optional[dict[str, Any]]:
     item = row.select_one("dl.orderItem")
     if not item:
         return None
@@ -136,7 +161,8 @@ def _line_from_row(row: Tag, base: str = BASE) -> Optional[dict[str, Any]]:
         bid = _brand_id_from_href(href)
         if bid:
             brand_id = bid
-            source_url = urljoin(base, f"shopdetail/{bid}/")
+            path = shop.get("item", "shopdetail/{id}/").format(id=bid)
+            source_url = urljoin(shop["base"], path)
         if not text:
             continue
         if text in ("再購入", "再購入不可", "詳細") or text.startswith("再購入"):
@@ -192,7 +218,7 @@ def _line_from_row(row: Tag, base: str = BASE) -> Optional[dict[str, Any]]:
 
 
 def is_storegk_order_history_html(html: str) -> bool:
-    """MakeShop 注文履歴 for known shops (store-gk, THEキャラ)."""
+    """MakeShop 注文履歴 for the shops in `_MAKESHOP_SHOPS`."""
     return detect_makeshop_order_shop(html) is not None
 
 
@@ -205,7 +231,6 @@ def parse_order_history_html(
     if shop_info is None:
         return []
     shop = shop_info["shop"]
-    base = shop_info["base"]
     label = shop_info["label"]
     soup = BeautifulSoup(html, "html.parser")
     results: list[dict[str, Any]] = []
@@ -227,14 +252,14 @@ def parse_order_history_html(
         day = block.select_one("dl.orderDaytime dd")
         if day:
             ordered_at = day.get_text(" ", strip=True)
-        year = _ordered_year(ordered_at)
+        ordered_on = _ordered_on(ordered_at)
 
         lines: list[dict[str, Any]] = []
         for row in block.select("table.orderList tbody tr"):
             classes = row.get("class") or []
             if "orderCharge" in classes or "orderTotal" in classes:
                 continue
-            line = _line_from_row(row, base)
+            line = _line_from_row(row, shop_info)
             if line:
                 lines.append(line)
 
@@ -250,13 +275,9 @@ def parse_order_history_html(
             if "合計" in row_label:
                 order_total = amount
 
-        ship_at = None
-        ship_period = None
-        for line in lines:
-            ship_at, ship_period = _guess_ship_from_name(line["name"], year)
-            if ship_at:
-                break
-            ship_at, ship_period = map_release_to_expected_ship(None)
+        # 每件商品的发货时间写在自己的品名里；没写的按这笔订单里第一个写了的算
+        ships = [_guess_ship_from_name(line["name"], ordered_on) for line in lines]
+        ship_at, ship_period = next((ship for ship in ships if ship[0]), (None, None))
 
         results.append(
             {
@@ -280,10 +301,10 @@ def parse_order_history_html(
                         "image_url": line["image_url"],
                         "source_url": line["source_url"],
                         "ip": "",
-                        "expected_ship_at": ship_at,
-                        "expected_ship_period": ship_period,
+                        "expected_ship_at": ship[0] or ship_at,
+                        "expected_ship_period": ship[1] if ship[0] else ship_period,
                     }
-                    for line in lines
+                    for line, ship in zip(lines, ships)
                 ],
             }
         )

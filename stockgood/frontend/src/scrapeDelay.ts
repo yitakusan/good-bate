@@ -35,5 +35,23 @@ export function batchScrapeDelayMs(
 }
 
 export function waitForBatchScrape(ms: number): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** 公开抓取有频率限制。后端说要等几秒（Retry-After）就等完再抓，最多等 5 次。 */
+export async function retryWhenRateLimited<T>(
+  scrape: () => Promise<T>,
+  onWait: (seconds: number) => void,
+  wait: (ms: number) => Promise<void> = waitForBatchScrape,
+): Promise<T> {
+  for (let waited = 0; ; waited += 1) {
+    try {
+      return await scrape();
+    } catch (error) {
+      const seconds = (error as { retryAfter?: number }).retryAfter ?? 0;
+      if (!seconds || waited >= 5) throw error;
+      onWait(seconds);
+      await wait(seconds * 1000);
+    }
+  }
 }

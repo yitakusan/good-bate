@@ -44,7 +44,7 @@
 - `GET /api/order-requests/{request_id}`：员工列表多用列表接口；**前端未调用详情接口**
 - `POST /api/shipments`：通用建单；**进库 UI 走** `POST /api/orders/{id}/inbound`
 - `frontend/src/api.ts` 中 `createItem()`、`fetchOrderRequestByCode()`：**已封装，页面未调用**
-- 前端单元测试：未见 `*.test.ts` / `*.spec.ts`
+- 前端单元测试：`frontend/tests/*.test.mjs`，在 `frontend/` 下运行 `node --test tests/*.test.mjs`
 
 ### 待实现 / 旧行为（不是 bug）
 
@@ -348,9 +348,9 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 
 ### 前端
 
-- `frontend/src/App.tsx`（`tab === "scrape"`；`appendScrapeProducts` 同商品可回填 JAN）
-- `frontend/src/scrapePaste.ts`（HTML/JSON 粘贴识别、`scrapeProductMatchKey`；ZOZO 分色须带 `?did=`，键为 `zozo:goods:{gid}:did:{did}`）
-- `frontend/src/scrapeDelay.ts`
+- `frontend/src/App.tsx`（`tab === "scrape"`；`onScrape`、`appendScrapeProducts`；`needs_choice` 的行不自动勾选，没抓到的链接留在输入框）
+- `frontend/src/scrapePaste.ts`（HTML/JSON 粘贴识别；`splitScrapeLines` 从每一行挑网址；`scrapeProductMatchKey` = `域名#商品编号`；`mergeScrapeProducts` 按款式去重并回填 JAN；`SCRAPE_SITE_GUIDE` 各店说明）
+- `frontend/src/scrapeDelay.ts`（抓取间隔；`retryWhenRateLimited` 供 `/apply` 使用）
 - `frontend/src/api.ts`：`scrapeUrl`、`createOrder`（抓取 Tab 导入）；`createItemsBatch` 仍可用但当前 Tab 未调用
 - `extension/`：浏览器插件。点一下把当前页已渲染 HTML 交给 `POST /api/scrape`，不另记到货地址。本机 `127.0.0.1:8002` 没开时提示先运行 `启动.bat`；已执行 `extension/注册拉起.bat` 后，插件会自己拉起服务。
 
@@ -362,30 +362,42 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 
 ### 后端实现
 
-- `backend/app/scrapers/preview.py`（`scrape_url`、`scrape_html_document`；商品页通用 `extract_jan_from_html`）
+- `backend/app/scrapers/preview.py`（`scrape_url` → `_scrape_link`、`scrape_html_document`；Shopify 商品接口；通用商品页规则 `parse_product_html`）
+- `backend/app/scrapers/page.py`（读网页，链接抓取和粘贴共用：`open_page` 打开，`read_page` 分清商品页和列表页，`_PARSERS` 登记各店商品页的解析）
+- `backend/app/scrapers/listing.py`（列表页 → 这一页的全部商品，不按店写规则）
+- `backend/app/scrapers/product_links.py`（各店商品链接的写法：`is_product_link`、`product_id_in_link`、`clean_product_url`；新店在这里登记域名）
+- `backend/app/scrapers/page_status.py`（不是链接、已下架、被拒绝、要排队时的提示；公开接口不打开 localhost 和 IP）
+- `backend/app/scrapers/release_text.py`（发售日 / 发货时间，各站共用）
+- `backend/app/scrapers/makeshop.py`（GK Store、THEキャラ、ツインクル、プリンセスカフェ 等 MakeShop 店的商品页）
+- `backend/app/services/product_catalog.py`（商品库：记住条码、图片，下次补空字段；同一链接有几个款式时按款式名对上才补）
 - `backend/app/scrapers/*.py`（站点特化：zozo、andmall/&mall、vvstore、sofmap、cystore、animate、eeo、lafary、medicos、hmv、hobbysearch、futureshop 等）
   - &mall：整页 SSR HTML、Elements 列表 outerHTML、Network `shop-order-skus` JSON；相同 SKU 合并数量。Ctrl+U 不含もっと見る结果。
   - vvstore：ご注文履歴詳細整页 HTML；含单价/数量/运费/注文番号，无 JAN；相同商品 URL 合并数量。订单后再抓 `/products/detail/{id}` 商品页，前端按商品 ID 回填 JAN。
   - sofmap：`product_detail.aspx?sku=` 商品页；JANコード / JSON-LD。另支持「お取引の詳細」订单 HTML（数量/运费/注文番号；图 URL 常含 JAN）；前端按 sku 匹配。
   - cystore：購入履歴詳細整页 HTML；含单价/数量/运费/注文番号；订单页通常无 JAN；商品 ID 取自图片路径；相同 pid 合并数量。
   - animate：注文履歴整页 HTML；行内金额为小计（单价=小计÷点数）；含运费/注文番号；跳过特典；商品 ID 取自 `/pd/{id}/`；相同 pid 合并数量；JAN 取自商品图 `image=` 文件名且须通过校验位。详见 [`docs/ORDER_IMPORT_ANIMATE.md`](ORDER_IMPORT_ANIMATE.md)。
-  - gamers：ゲーマーズ注文履歴（`gamers.py`）。N点旁边金额为行小计。不读お届け先和运单号。图文件名不是 JAN。异步打开商品页，取店舗予約用バーコード。前端键 `gamers:product:{id}`。
+  - gamers：ゲーマーズ注文履歴（`gamers.py`）。N点旁边金额为行小计。不读お届け先和运单号。图文件名不是 JAN。异步打开商品页，取店舗予約用バーコード。
   - eeo：ご注文履歴詳細整页 HTML；含单价/数量/运费/注文番号；邮件正文商品コード可回填 JAN；商品 ID 取自 `/products/detail/{id}`；相同 pid 合并数量。
   - lafary：Shopify 顾客「注文 #…」整页 HTML；含单价/数量/运费/注文番号；订单页通常无 JAN；按品名合并数量。
   - shopify_account：新版顾客账户已渲染「注文アイテム」（`role=row`、`￥n/ユニット`、配送/合計）。单价税込。同名不同规格不合并。Ctrl+U 空壳不解析。片段可不带店铺域名。
-  - yahoo_shopping：Yahoo!ショッピング「注文履歴詳細」整页 HTML。`.elPrice` 为税込单价，`×N` 为数量。同链接不同规格不合并。订单页无 JAN。前端键 `yahoo:{store}:{item}:{品名}`。
-  - movic：ムービック与カドスト「購入履歴詳細」整页 HTML（`movic.py`）。行合计÷数量为税込单价。手数料不算运费。送料只取订单金额表。不读 cart_item，不把配送表再计一遍。13 位商品代码校验通过才填 JAN。列表页不解析。订单页无图时再打开商品页，取 `img.js-img-source` 的 `/img/goods/L/`（没有则用 og:image）。前端键 `movic:goods:{code}` / `kadokawa:goods:{code}`。
-  - storegk：MakeShop「注文履歴」（`storegk.py`）。`store-gk.com` 与 THEキャラ `the-chara.com`（图床 `thechara55`）单价为税抜×1.1。ツインクル `shop.twincre.com`（图床 `TwinCre`）小计已标税込，单价不再乘 1.1。一页多笔不合成一个订单号。不读送付先。前端键 `storegk:goods:{id}` / `thechara:goods:{id}` / `twincre:goods:{id}`。
-  - amnibus：`historyCard` 订单卡片（`amnibus.py`）。数量旁价格为税込单价。无标价景品记 0。多笔卡片不合并。订单页无 JAN。前端键 `amnibus:product:{id}`。
-  - aniplex：online.aniplex.co.jp 注文詳細（`aniplex.py`）。単価（税込）为单价。商品代码不是 JAN。不读配送先。两个注文番号不合并。
-  - thebase：BASE「ご注文情報照会」（`thebase.py`，`c.thebase.in/dynamic_receipts`）。商品単価为税込单价。规格写进品名，同一 `/items/{id}` 不合并。送料与合計金額分开。不读购买者、地址、电话、邮箱、运单号。前端键 `base:{host}:item:{id}:{品名}`。
+  - yahoo_shopping：Yahoo!ショッピング「注文履歴詳細」整页 HTML。`.elPrice` 为税込单价，`×N` 为数量。同链接不同规格不合并。订单页无 JAN。
+  - movic：ムービック与カドスト「購入履歴詳細」整页 HTML（`movic.py`）。行合计÷数量为税込单价。手数料不算运费。送料只取订单金额表。不读 cart_item，不把配送表再计一遍。13 位商品代码校验通过才填 JAN。列表页不解析。订单页无图时再打开商品页，取 `img.js-img-source` 的 `/img/goods/L/`（没有则用 og:image）。
+  - storegk：MakeShop「注文履歴」（`storegk.py`）。`store-gk.com`、THEキャラ `the-chara.com`（图床 `thechara55`）、プリンセスカフェ `pricafe.shop`、`miraithings.com`（图床 `quarasmirai`）、ツインクル `shop.twincre.com`（图床 `TwinCre`）。小计没标税込时单价×1.1，标了（ツインクル）就不乘。每件的发货时间从品名读。一页多笔不合成一个订单号。不读送付先。
+  - edith：EDITH ONLINE。商品页数据在源代码的 `window.__NUXT__`，JAN 是链接最后一段；另支持注文履歴。
+  - ufotable：空壳页，取公开接口 `/UFWE/product/{编号}`；几个版本各一行。订单页尚未接入。
+  - amnibus：`historyCard` 订单卡片（`amnibus.py`）。数量旁价格为税込单价。无标价景品记 0。多笔卡片不合并。订单页无 JAN。商品页的単品和 BOX 各一行。
+  - aniplex：online.aniplex.co.jp 注文詳細（`aniplex.py`）。単価（税込）为单价。商品代码不是 JAN。不读配送先。两个注文番号不合并。商品页的 Blu-ray / DVD 各一行，价格另取。
+  - thebase：BASE「ご注文情報照会」（`thebase.py`，`c.thebase.in/dynamic_receipts`）。商品単価为税込单价。规格写进品名，同一 `/items/{id}` 不合并。送料与合計金額分开。不读购买者、地址、电话、邮箱、运单号。
   - medicos：EC-CUBE「購入履歴詳細」整页 HTML；含单价/数量/运费/注文番号；邮件 BOXJAN 可回填 JAN；商品 ID 取自图片文件名或 `/products/detail/{id}`；相同 pid/品名合并数量。
-  - yostar：SPA + ecshop-api；商品 URL 调 `product/detail`；Ctrl+U 空壳不可用；已渲染ご注文履歴用 `.price-single` 为单价、`xN` 为数量；注文/商品也可粘贴 Network JSON；匹配键 `yostar:product:{id}`。
-  - storesjp：STORES `*.stores.jp`；商品页 URL 优先本机 curl（httpx 常 403）；亦可粘贴 SSR HTML；注文可贴已渲染「購入詳細」HTML（`.order_history_item`）或 Network `/web/customers/orders/{id}` JSON；行小计÷数量；匹配键 `stores:item:{id}`。
+  - yostar：现名 StarFolio SHOP（`shop.starfolio.co.jp`），链接和店名仍记成 `shop.yostar.co.jp`。SPA + ecshop-api；商品 URL 调 `product/detail`；Ctrl+U 空壳不可用；已渲染ご注文履歴用 `.price-single` 为单价、`xN` 为数量；注文/商品也可粘贴 Network JSON。
+  - storesjp：STORES `*.stores.jp`；商品页 URL 优先本机 curl（httpx 常 403）；亦可粘贴 SSR HTML；注文可贴已渲染「購入詳細」HTML（`.order_history_item`）或 Network `/web/customers/orders/{id}` JSON；行小计÷数量。
 - `backend/app/services/items.py`：`create_items_batch`
 
 ### 测试
 
+- `backend/tests/test_scrape_product_pages.py`、`test_scrape_shopify.py`、`test_scrape_lists.py`、`test_scrape_links.py`、`test_scrape_messages.py`、`test_scrape_release_text.py`（用 `fake_web.py` 代替网络）
+- `backend/tests/test_product_catalog.py`
+- `frontend/tests/scrapePaste.test.mjs`
 - `backend/test_retailer_scrapers.py`
 - `backend/test_zozo_order.py`
 - `backend/test_andmall_order.py`
@@ -1072,4 +1084,4 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 | `scripts/start-bg.ps1` | 后台起前后端 |
 | `scripts/backup-db.ps1` | SQLite 备份 |
 | `scripts/tray_app.py` | 托盘 |
-| 前端单元测试 | **未确认**（未见 `*.test.ts`） |
+| 前端单元测试 | `frontend/tests/*.test.mjs`（粘贴识别、分包） |

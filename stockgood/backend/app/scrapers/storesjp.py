@@ -28,9 +28,11 @@ from app.scrapers.preview import (
     _clean_product_name,
     _extract_release_from_text,
     _meta,
+    _page_context,
     _parse_price_text,
     _product_dict,
 )
+from app.scrapers.release_text import nearest_year, today_jst
 
 _ITEM_ID_RE = re.compile(r"/items/([0-9a-f]{20,})", re.I)
 _ORDER_ID_RE = re.compile(r"/mypage/orders/([0-9a-f]{20,})", re.I)
@@ -226,12 +228,8 @@ def _stores_release(html: str) -> Optional[str]:
     year_text, month_text, day_or_period = m.groups()
     if not month_text:
         return None
-    from datetime import datetime, timezone, timedelta
-
-    year = int(year_text) if year_text else datetime.now(
-        timezone(timedelta(hours=9))
-    ).year
     month = int(month_text)
+    year = int(year_text) if year_text else nearest_year(month, today_jst())
     if not day_or_period:
         return f"{year:04d}-{month:02d}"
     if day_or_period.endswith("日"):
@@ -300,7 +298,7 @@ def parse_stores_product_html(html: str, page_url: str = "") -> Optional[dict[st
         shop=shop,
         unit_cost=unit_cost,
         image_url=image_url,
-        search_text=soup.get_text(" ", strip=True)[:2000],
+        search_text=_page_context(soup, {}),
         release_date=_stores_release(html),
     )
     if item_id:

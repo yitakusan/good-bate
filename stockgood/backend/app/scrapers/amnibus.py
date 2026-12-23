@@ -1,8 +1,11 @@
-"""amnibus.com order card HTML (historyCard).
+"""amnibus.com: order card HTML (historyCard) and product page.
 
-The price next to the quantity is the tax-inclusive unit price.
+Order card: the price next to the quantity is the tax-inclusive unit price.
 A blank price on a 景品 row is stored as 0.
 Do not read the address or phone block.
+
+Product page: 単品 and BOX share one link but have their own price, so each is one row,
+named like the order card, for example 「缶バッジ (BOX)」. The page has no JAN and no ship date.
 """
 
 from __future__ import annotations
@@ -11,6 +14,9 @@ import re
 from typing import Any, Optional
 
 from bs4 import BeautifulSoup, Tag  # type: ignore[import-untyped]
+
+from app.scrapers.preview import _guess_product_ip, parse_product_html
+from app.scrapers.product_links import product_id_in_link, shop_host
 
 SHOP = "amnibus.com"
 _PERIOD = {"上旬": "early", "中旬": "mid", "下旬": "late"}
@@ -174,3 +180,32 @@ def parse_amnibus_order_html(html: str) -> dict[str, Any]:
         "raw_line_count": len(lines),
         "multi": False,
     }
+
+
+def is_amnibus_product_url(url: str) -> bool:
+    return shop_host(url) == SHOP and bool(product_id_in_link(url))
+
+
+def parse_amnibus_product_html(html: str, page_url: str = "") -> list[dict[str, Any]]:
+    product = parse_product_html(html, page_url)
+    if not product:
+        return []
+    soup = BeautifulSoup(html, "html.parser")
+    name = _text(soup.select_one(".productDetail__title--product")) or product["name"]
+    work = _text(soup.select_one(".productDetail__title--artwork"))
+    product["ip"] = _guess_product_ip(name, work) or work
+    prices = soup.select(".productDetail__price--incTax")
+    rows: list[dict[str, Any]] = []
+    for price in prices:
+        kind = _text(price.find("span")).rstrip("：:")
+        rows.append(
+            {
+                **product,
+                "name": name if kind in ("", "価格") else f"{name} ({kind})",
+                "unit_cost": _parse_yen(
+                    _text(price.select_one(".productDetail__price--incTaxAmount"))
+                ),
+                "needs_choice": len(prices) > 1,
+            }
+        )
+    return rows or [{**product, "name": name}]

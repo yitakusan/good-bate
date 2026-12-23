@@ -198,6 +198,8 @@ class ScrapeProduct(BaseModel):
     expected_ship_at: Optional[str] = None
     expected_ship_period: Optional[ExpectedShipPeriod] = None
     release_date: Optional[str] = None
+    # 同一商品的几个款式，或列表页上的商品：放进清单，但不自动勾选
+    needs_choice: bool = False
 
 
 class ScrapeResult(BaseModel):

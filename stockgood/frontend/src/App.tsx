@@ -14,10 +14,12 @@ import { FormEvent, Fragment, type PointerEvent as ReactPointerEvent, useEffect,
 import AuthPanel from "./AuthPanel";
 import {
   looksLikeHtmlOrJsonPaste,
+  mergeScrapeProducts,
   normalizeHtmlPaste,
+  notLinksText,
   parseScrapeUrls,
   SCRAPE_SITE_GUIDE,
-  scrapeProductMatchKey,
+  splitScrapeLines,
 } from "./scrapePaste";
 import {
   ActionLog,
@@ -1737,53 +1739,22 @@ export default function App() {
     products: ScrapeProduct[],
     existing: ScrapeProduct[],
   ) {
-    if (!products.length) {
-      return { next: existing, added: [] as ScrapeProduct[], janFilled: 0 };
-    }
-
-    const next = existing.map((p) => ({ ...p }));
-    const keyToIndex = new Map<string, number>();
-    for (let i = 0; i < next.length; i += 1) {
-      const k = scrapeProductMatchKey(next[i]);
-      if (k && !keyToIndex.has(k)) keyToIndex.set(k, i);
-    }
-
-    const added: ScrapeProduct[] = [];
-    const newIndexes: number[] = [];
-    const janUpdates: { index: number; barcode: string }[] = [];
-
-    for (const product of products) {
-      const key = scrapeProductMatchKey(product);
-      const incomingBarcode = (product.barcode || "").trim();
-
-      if (key && keyToIndex.has(key)) {
-        const idx = keyToIndex.get(key)!;
-        const cur = next[idx];
-        const existingBarcode =
-          (cur.barcode || "").trim() || (collectionBarcode[idx] || "").trim();
-        if (incomingBarcode && !existingBarcode) {
-          next[idx] = { ...cur, barcode: incomingBarcode };
-          janUpdates.push({ index: idx, barcode: incomingBarcode });
-        }
-        continue;
-      }
-
-      const index = next.length;
-      next.push(product);
-      added.push(product);
-      newIndexes.push(index);
-      if (key) keyToIndex.set(key, index);
-    }
-
+    const {
+      next,
+      added: newIndexes,
+      janFilled: janUpdates,
+    } = mergeScrapeProducts(existing, products, collectionBarcode);
     const janFilled = janUpdates.length;
-    if (!added.length && !janFilled) {
-      return { next: existing, added, janFilled: 0 };
+    if (!newIndexes.length && !janFilled) {
+      return { next: existing, added: 0, unpicked: 0, janFilled: 0 };
     }
 
     setCollection(next);
 
+    // 列表页和多款式商品由用户自己挑，不自动勾选
+    const toPick = newIndexes.filter((index) => !next[index].needs_choice);
     if (newIndexes.length) {
-      setCollectionPick((pick) => [...pick, ...newIndexes]);
+      setCollectionPick((pick) => [...pick, ...toPick]);
       setCollectionQty((qtyMap) => {
         const copy = { ...qtyMap };
         for (const index of newIndexes) {
@@ -1822,12 +1793,19 @@ export default function App() {
       });
     }
 
-    const withShip = products.find((product) => product.expected_ship_at);
+    const withShip = products.find(
+      (product) => product.expected_ship_at && !product.needs_choice,
+    );
     if (withShip?.expected_ship_at && !batchExpectedShip) {
       setBatchExpectedShip(withShip.expected_ship_at);
       setBatchExpectedPeriod(withShip.expected_ship_period || "");
     }
-    return { next, added, janFilled };
+    return {
+      next,
+      added: newIndexes.length,
+      unpicked: newIndexes.length - toPick.length,
+      janFilled,
+    };
   }
 
   async function onScrape() {
@@ -1853,9 +1831,9 @@ export default function App() {
         setMessage(
           result.message
             ? `${result.message}${janText}`
-            : `已从 HTML 解析，新增 ${added.length} 条商品${janText}`,
+            : `已从 HTML 解析，新增 ${added} 条商品${janText}`,
         );
-        if (added.length || janFilled) setScrapeUrlValue("");
+        if (added || janFilled) setScrapeUrlValue("");
       } catch (err) {
         setError(errorText(err));
       } finally {
@@ -1864,10 +1842,12 @@ export default function App() {
       return;
     }
 
-    const urls = parseScrapeUrls(raw);
+    const { urls, notLinks } = splitScrapeLines(raw);
+    const skipped = notLinksText(notLinks);
     if (!urls.length) {
       setError(
-        "请粘贴网址（每行一个），或粘贴 F12→Elements 的列表 outerHTML / Network JSON（&mall），或整页源代码（zozo.jp 等）",
+        skipped +
+          "请粘贴网址（每行一个），或粘贴 F12→Elements 的列表 outerHTML / Network JSON（&mall），或整页源代码（zozo.jp 等）",
       );
       return;
     }
@@ -1875,10 +1855,13 @@ export default function App() {
     setError("");
     setMessage("");
     let addedTotal = 0;
+    let unpickedTotal = 0;
     let janFilledTotal = 0;
     let ok = 0;
+    let onlyMessage = "";
     let working = collection;
     const failures: string[] = [];
+    const leftover = [...notLinks];
     let previousFailed = false;
     try {
       for (let i = 0; i < urls.length; i += 1) {
@@ -1897,15 +1880,18 @@ export default function App() {
         try {
           const result = await scrapeUrl(url);
           ok += 1;
-          const { next, added, janFilled } = appendScrapeProducts(
+          const { next, added, unpicked, janFilled } = appendScrapeProducts(
             result.products || [],
             working,
           );
           working = next;
-          addedTotal += added.length;
+          addedTotal += added;
+          unpickedTotal += unpicked;
           janFilledTotal += janFilled;
+          if (urls.length === 1) onlyMessage = result.message;
         } catch (err) {
           failures.push(`${url} → ${errorText(err)}`);
+          leftover.push(url);
           previousFailed = true;
         }
       }
@@ -1914,14 +1900,20 @@ export default function App() {
         : "";
       const janText =
         janFilledTotal > 0 ? `，回填 JAN ${janFilledTotal} 条` : "";
+      const pickText = unpickedTotal
+        ? `，其中 ${unpickedTotal} 条是列表页或多款式的商品，请自己勾选要的`
+        : "";
       setMessage(
-        `抓取完成：成功 ${ok}/${urls.length} 个链接，新增 ${addedTotal} 条商品${janText}${failText}`,
+        onlyMessage
+          ? `${onlyMessage}${addedTotal ? "" : "（清单里已经有了）"}${janText}`
+          : `抓取完成：成功 ${ok}/${urls.length} 个链接，新增 ${addedTotal} 条商品${pickText}${janText}${failText}`,
       );
-      if (failures.length) {
-        setError(failures.slice(0, 5).join("\n"));
+      if (failures.length || skipped) {
+        setError([...failures.slice(0, 5), skipped].filter(Boolean).join("\n"));
       }
       if (ok > 0) {
-        setScrapeUrlValue("");
+        // 没抓到的留在输入框里，改好或过会儿可以再抓
+        setScrapeUrlValue(leftover.join("\n"));
       }
     } finally {
       setScrapeBusy(false);

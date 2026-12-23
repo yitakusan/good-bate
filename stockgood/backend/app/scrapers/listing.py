@@ -1,0 +1,227 @@
+"""列表页（分类、作品、搜索结果）→ 这一页上的全部商品。
+
+Shopify 的系列页走商品接口（preview.py），能带出款式和条码；它的搜索结果页、专题页没有接口，
+和其他系统的列表页一样在这里读网页。不按店写规则：
+
+1. 用各系统固定的商品链接写法（product_links.py）找出页面上所有商品链接；
+2. 每个商品取「只含它自己」的最大一块当作它的卡片；
+3. 放在同一种容器里、带价格的卡片最多的那一组才是列表本身，侧栏、页脚、最近浏览不要；
+4. 从卡片里读品名、税込价、图片、发售时间。
+
+只读这一页，不自动翻页。
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from copy import copy
+from typing import Any, Iterator, Optional
+from urllib.parse import urljoin, urlparse
+
+from bs4 import BeautifulSoup, Tag
+
+from app.scrapers.jan import canonicalize_jan, extract_jan_from_labeled_text, jan_in_image
+from app.scrapers.preview import (
+    PRICE_RE,
+    _clean_product_name,
+    _display_price,
+    _extract_release_from_text,
+    _guess_product_ip,
+    _is_generic_site_image,
+    _json_ld_nodes,
+    _json_ld_products,
+    _normalize_image_url,
+    _page_heading,
+    _product_dict,
+)
+from app.scrapers.product_links import (
+    clean_product_url,
+    product_id_in_link,
+    shop_host,
+    shopify_handle,
+)
+from app.scrapers.storegk import makeshop_shop_in
+
+LIST_LIMIT = 120
+
+# 卡片外面这几层只是排版，再往外的容器才说明它属于哪个列表
+_ROW_TAGS = {"a", "li", "tr", "td", "th", "tbody", "thead", "dl", "dt", "dd"}
+_OUTSIDE_TAGS = ("header", "footer", "nav", "aside")
+_SIDE_RE = re.compile(r"viewed|history|checked|recent", re.I)
+
+_NAME_CLASS_RE = re.compile(r"name|title|ttl", re.I)
+_IMAGE_ATTRS = ("data-src", "data-original", "data-lazy", "data-lazy-src", "src")
+_PLACEHOLDER_RE = re.compile(
+    r"loading|spacer|blank|dummy|noimage|no_image|/img/(?:sys|category)/|/icons?[/_]|\.svg|^data:",
+    re.I,
+)
+# 价格、按钮、状态这类短文字不是品名
+_NOT_NAME_RE = re.compile(
+    r"^[\s¥￥\d,.%()（）円]*$|^(?:NEW|予約|再販|在庫|カート|詳細|もっと見る|すべて見る|お気に入り|SOLD)",
+    re.I,
+)
+_SOLD_OUT_RE = re.compile(r"sold\s*out|売り?切れ|品切れ?|完売|在庫(?:なし|切れ)|販売終了", re.I)
+# 有的店把库存、价格和品名写在同一个标签里
+_NAME_TAIL_RE = re.compile(r"\s*(?:在庫\s*[◎○△×]|(?:特別|販売|通常)?価格|[¥￥]\s*\d|\d[\d,]*\s*円).*$", re.S)
+
+
+def _product_anchors(soup: BeautifulSoup, page_url: str) -> dict[str, list[Tag]]:
+    host = shop_host(page_url)
+    found: dict[str, list[Tag]] = {}
+    for anchor in soup.find_all("a", href=True):
+        url = urljoin(page_url, str(anchor["href"]))
+        if shop_host(url) != host:
+            continue
+        product_id = product_id_in_link(url) or shopify_handle(url)
+        if product_id and not anchor.find_parent(_OUTSIDE_TAGS):
+            found.setdefault(product_id, []).append(anchor)
+    return found
+
+
+def _cards(anchors: dict[str, list[Tag]]) -> Iterator[tuple[str, Tag]]:
+    """从每个商品链接往上找，直到再往上就会包含别的商品为止。"""
+    ids_under: dict[int, set[str]] = {}
+    for product_id, tags in anchors.items():
+        for tag in tags:
+            for node in (tag, *tag.parents):
+                ids_under.setdefault(id(node), set()).add(product_id)
+    seen: set[int] = set()
+    for product_id, tags in anchors.items():
+        for tag in tags:
+            card = tag
+            while card.parent is not None and len(ids_under[id(card.parent)]) == 1:
+                card = card.parent
+            if id(card) not in seen:
+                seen.add(id(card))
+                yield product_id, card
+
+
+def _container(card: Tag) -> Optional[Tag]:
+    node = card.parent
+    while node is not None and node.name in _ROW_TAGS:
+        node = node.parent
+    return node
+
+
+def _main_cards(anchors: dict[str, list[Tag]]) -> list[tuple[str, Tag]]:
+    groups: dict[tuple[str, ...], list[tuple[str, Tag]]] = {}
+    for product_id, card in _cards(anchors):
+        box = _container(card)
+        if box is None:
+            continue
+        key = (box.name, *sorted(box.get("class") or []))
+        if not _SIDE_RE.search(" ".join(key)):
+            groups.setdefault(key, []).append((product_id, card))
+
+    def priced(group: list[tuple[str, Tag]]) -> int:
+        return len({pid for pid, card in group if _display_price(card.get_text(" ", strip=True))})
+
+    best = max(groups.values(), key=priced, default=[])
+    return best if priced(best) >= 2 else []
+
+
+def _card_name(card: Tag, own_links: list[Tag]) -> str:
+    tags = [*card.find_all(class_=_NAME_CLASS_RE), *own_links]
+    texts = [tag.get_text(" ", strip=True) for tag in tags]
+    texts += [str(link.get("title") or "") for link in own_links]
+    texts += [str(img.get("alt") or "") for img in card.find_all("img")]
+    names = [_clean_product_name(re.sub(r"\s+", " ", text)) for text in texts]
+    # 先挑只有品名的，都带价格时再把后面的价格去掉
+    for name in [n for n in names if not PRICE_RE.search(n)] + [_NAME_TAIL_RE.sub("", n) for n in names]:
+        if len(name) >= 4 and not _NOT_NAME_RE.search(name):
+            return name
+    return ""
+
+
+def _card_image(card: Tag, own_links: list[Tag], page_url: str) -> str:
+    # 链接里面的图是商品图，外面的常常是「予約」「限定」这类小图标
+    for img in [img for box in (*own_links, card) for img in box.find_all("img")]:
+        for attr in _IMAGE_ATTRS:
+            src = str(img.get(attr) or "").strip()
+            if src and not _PLACEHOLDER_RE.search(src) and not _is_generic_site_image(src):
+                # Shopify 的图片宽度由脚本填
+                return _normalize_image_url(src.replace("{width}", "600"), page_url)
+    return ""
+
+
+def _card_price(card: Tag) -> Optional[float]:
+    """打折的商品旁边还写着原价，取现在的价格。"""
+    current = copy(card)
+    for tag in current.select("del, s, strike, .original_price, [class*='compare' i]"):
+        tag.decompose()
+    price = _display_price(current.get_text(" ", strip=True))
+    return price if price is not None else _display_price(card.get_text(" ", strip=True))
+
+
+def _card_release(name: str, card: Tag) -> Optional[str]:
+    text = card.get_text("\n", strip=True)
+    found = _extract_release_from_text(f"{name}\n{text}")
+    if found:
+        return found
+    # 角川有的卡片只写「2027年3月31日」，前后没有「発売」
+    dates = re.findall(r"^(20\d\d)年(\d{1,2})月(\d{1,2})日$", text, re.M)
+    return "{}-{:0>2}-{:0>2}".format(*dates[0]) if len(dates) == 1 else None
+
+
+def _from_cards(soup: BeautifulSoup, page_url: str) -> list[dict[str, Any]]:
+    anchors = _product_anchors(soup, page_url)
+    heading = _page_heading(soup)
+    rows: dict[str, dict[str, Any]] = {}
+    for product_id, card in _main_cards(anchors):
+        if product_id in rows or len(rows) >= LIST_LIMIT:
+            continue
+        links = [a for a in anchors[product_id] if a is card or card in a.parents]
+        name = _card_name(card, links)
+        if not name:
+            continue
+        text = card.get_text(" ", strip=True)
+        image_url = _card_image(card, links, page_url)
+        rows[product_id] = _product_dict(
+            name=name,
+            source_url=clean_product_url(urljoin(page_url, str(anchors[product_id][0]["href"]))),
+            unit_cost=_card_price(card),
+            image_url=image_url,
+            ip=_guess_product_ip(name, heading),
+            barcode=canonicalize_jan(product_id, require_jp_prefix=True)
+            or extract_jan_from_labeled_text(text)
+            or jan_in_image(image_url),
+            release_date=_card_release(name, card),
+        )
+        rows[product_id]["sold_out"] = bool(_SOLD_OUT_RE.search(text))
+    return list(rows.values())
+
+
+def is_series_page(soup: BeautifulSoup) -> bool:
+    """链接像商品页，其实是系列页：结构化数据里只有一份商品清单（Yahoo!ショッピング）。"""
+    listed = [
+        entry["item"]
+        for node in _json_ld_nodes(soup, "itemlist")
+        for entry in node.get("itemListElement") or []
+        if isinstance(entry, dict)
+        and isinstance(entry.get("item"), dict)
+        and str(entry["item"].get("@type")).lower() == "product"
+    ]
+    return len(listed) >= 2 and len(listed) == len(_json_ld_products(soup))
+
+
+def _guess_page_url(soup: BeautifulSoup, html: str) -> str:
+    """粘贴的列表页没写自己的网址时，用页面里指向最多的商品链接所在的网站。
+
+    MakeShop 的店站内链接都不带域名，从图片服务器上的店铺编号认。
+    """
+    hosts: Counter[str] = Counter()
+    for anchor in soup.find_all("a", href=True):
+        href = str(anchor["href"])
+        if href.startswith("http") and product_id_in_link(href):
+            parts = urlparse(href)
+            hosts[f"{parts.scheme}://{parts.netloc}/"] += 1
+    if hosts:
+        return hosts.most_common(1)[0][0]
+    shop = makeshop_shop_in(html) if "makeshop" in html.lower() else None
+    return shop["base"] if shop else ""
+
+
+def parse_listing_html(html: str, page_url: str = "") -> list[dict[str, Any]]:
+    soup = BeautifulSoup(html or "", "html.parser")
+    return _from_cards(soup, page_url or _guess_page_url(soup, html or ""))

@@ -9,9 +9,11 @@ from __future__ import annotations
 # [代码索引] docs/CODE_INDEX.md#feature-order_import
 # ============================================================
 import asyncio
+import html as html_lib
 import re
+from datetime import date
 from typing import Any, Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -21,6 +23,7 @@ from app.release_date import map_release_to_expected_ship
 from app.scrapers.biccamera import is_biccamera_blocked_page, is_biccamera_url
 from app.scrapers.hmv import is_hmv_empty_shell, is_hmv_url
 from app.scrapers.jan import extract_jan_from_html, extract_jan_from_shopify_product
+from app.scrapers.release_text import extract_release
 from app.settings import get_settings
 
 HEADERS = {
@@ -37,17 +40,34 @@ PRICE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_RELEASE_RE = re.compile(
-    r"(?:商品のお届け|お届け時期|お届け予定日|お届けは|配送時期|配送予定|発送時期|発売予定日|発売日|発送予定|出荷予定)"
-    r"[^。．\n\r]*?(?:(\d{4})年)?\s*(\d{1,2})月\s*(上旬|中旬|下旬|\d{1,2}日)?",
+# 标明「税込」的金额，税込写在前面或后面都有。
+# 「10,000円（税込11,000円）」里前一个是税抜，税込后面紧跟着金额时取后面那个
+_TAX_IN_RE = re.compile(
+    r"(\d[\d,]*)\s*円?\s*"
+    r"(?:[(（\[]\s*税込(?!(?:み|価格)?\s*[:：]?\s*[¥￥]?\s*\d)|税込(?!(?:み|価格)?[:：]?[¥￥]?\d))"
+    r"|税込(?:み|価格)?\s*[)）\]]?\s*[:：]?\s*[¥￥]?\s*(\d[\d,]*)"
 )
+# 打折前的价格。旁边还有别的金额时，实际售价是另一个
+_LIST_PRICE_RE = re.compile(r"(?:標準|通常|希望小売|参考|メーカー)価格|定価")
+
+
+# 订单里记的店名和商品页域名不同的店，统一用订单里的写法，否则同一家店会分成两个
+_SHOP_NAMES = {
+    "a.sofmap.com": "sofmap.com",
+    "canime.jp": "ponycanyon.co.jp",
+    "edith-online.com": "edith-online.jp",
+}
 
 
 def _shop_from_url(url: str) -> str:
-    host = urlparse(url).netloc.lower()
+    parts = urlparse(url)
+    host = parts.netloc.lower()
     if host.startswith("www."):
         host = host[4:]
-    return host
+    if host == "store.shopping.yahoo.co.jp":
+        # 一个网站里有很多家店，网址第一段才是店名
+        return parts.path.strip("/").split("/")[0] or host
+    return _SHOP_NAMES.get(host, host)
 
 
 def _clean_url(url: str) -> str:
@@ -61,8 +81,19 @@ def _guess_ip(text: str) -> str:
     return IpNormalizer(get_settings().ip_alias_path).normalize(text)
 
 
+def _guess_product_ip(name: str, context: str = "") -> str:
+    """先看品名，品名里没有再看品牌、分类、说明。认不出就留空，不猜。"""
+    found = _guess_ip(name)
+    if found or not context.strip():
+        return found
+    # 「ワンピース」也是连衣裙，说明文字里要同时出现原作名才算海贼王
+    if not re.search(r"ONE\s*PIECE|尾田栄一郎", context, re.I):
+        context = context.replace("ワンピース", " ")
+    return _guess_ip(context)
+
+
 def _parse_price_text(text: str) -> Optional[float]:
-    """Pick first yen amount that is not a free-shipping threshold."""
+    """Pick first yen amount that is not zero or a free-shipping threshold."""
     cleaned = text.replace("\u00a0", " ")
     for m in PRICE_RE.finditer(cleaned):
         after = cleaned[m.end() : m.end() + 24]
@@ -75,11 +106,41 @@ def _parse_price_text(text: str) -> Optional[float]:
         raw = next((g for g in m.groups() if g), None)
         if not raw:
             continue
-        try:
-            return float(raw.replace(",", ""))
-        except ValueError:
-            continue
+        value = _to_price(raw)
+        if value is not None:
+            return value
     return None
+
+
+def _to_price(raw: Any) -> Optional[float]:
+    """"1,980" → 1980.0。读不出或是 0 时当作没有价格。"""
+    try:
+        value = float(str(raw).replace(",", "").strip())
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def _tax_included_price(text: str) -> Optional[float]:
+    """第一个标明「税込」的售价；「11,000円(税込)以上で送料無料」这类门槛不算。"""
+    list_price = None
+    for m in _TAX_IN_RE.finditer(text):
+        if re.match(r"\s*[)）]?\s*円?\s*(?:以上|未満)", text[m.end() :]):
+            continue
+        value = _to_price(m.group(1) or m.group(2))
+        if value is None:
+            continue
+        if _LIST_PRICE_RE.search(text[max(0, m.start() - 12) : m.start()]):
+            list_price = list_price or value
+            continue
+        return value
+    return list_price
+
+
+def _display_price(text: str) -> Optional[float]:
+    """同一处并列税抜和税込时取税込。"""
+    value = _tax_included_price(text)
+    return value if value is not None else _parse_price_text(text)
 
 
 def _parse_price_from_page(soup: BeautifulSoup, html: str) -> Optional[float]:
@@ -89,14 +150,9 @@ def _parse_price_from_page(soup: BeautifulSoup, html: str) -> Optional[float]:
         tag = soup.select_one(sel)
         if not tag:
             continue
-        value = _parse_price_text(tag.get_text(" ", strip=True))
+        value = _display_price(tag.get_text(" ", strip=True))
         if value is None:
-            raw = re.sub(r"[^\d.]", "", tag.get_text("", strip=True).replace(",", ""))
-            if raw:
-                try:
-                    value = float(raw)
-                except ValueError:
-                    value = None
+            value = _to_price(re.sub(r"[^\d.]", "", tag.get_text("", strip=True)))
         if value is not None:
             return value
 
@@ -118,44 +174,29 @@ def _parse_price_from_page(soup: BeautifulSoup, html: str) -> Optional[float]:
                 class_=re.compile(r"area_rel_product|shopbox_wrap|related", re.I)
             ):
                 continue
-            content = tag.get("content")
-            if content:
-                try:
-                    return float(str(content).replace(",", "").strip())
-                except ValueError:
-                    pass
-            value = _parse_price_text(tag.get_text(" ", strip=True))
+            value = _to_price(tag.get("content") or "")
+            if value is None:
+                value = _display_price(tag.get_text(" ", strip=True))
             if value is not None:
                 return value
 
     m = re.search(r"price\s*:\s*(\d+)\s*,\s*//\s*商品金額", html)
     if m:
-        try:
-            return float(m.group(1))
-        except ValueError:
-            pass
+        value = _to_price(m.group(1))
+        if value is not None:
+            return value
 
-    return _parse_price_text(html)
+    # 先看页面上看得到的文字，最后才在整份源代码里找
+    value = _display_price(soup.get_text(" ", strip=True))
+    return value if value is not None else _parse_price_text(html)
 
 
-def _extract_release_from_text(text: str) -> Optional[str]:
-    m = _RELEASE_RE.search(text)
-    if not m:
-        return None
-    year_text, month_text, day_or_period = m.groups()
-    if not month_text:
-        return None
-    from datetime import datetime, timezone, timedelta
+def _extract_release_from_text(text: str, *, today: Optional[date] = None) -> Optional[str]:
+    """发售日 / 发货时间。`text` 可以是网页源代码，也可以是分好行的文字。
 
-    year = int(year_text) if year_text else datetime.now(
-        timezone(timedelta(hours=9))
-    ).year
-    month = int(month_text)
-    if not day_or_period:
-        return f"{year:04d}-{month:02d}"
-    if day_or_period.endswith("日"):
-        return f"{year:04d}-{month:02d}-{int(day_or_period[:-1]):02d}"
-    return f"{year:04d}-{month:02d}-{day_or_period}"
+    没写年份时按离 `today` 最近的一年算，默认今天。
+    """
+    return extract_release(text, today=today)
 
 
 def _meta(soup: BeautifulSoup, key: str) -> str:
@@ -165,6 +206,12 @@ def _meta(soup: BeautifulSoup, key: str) -> str:
     if tag and tag.get("content"):
         return str(tag["content"]).strip()
     return ""
+
+
+def _absolute_or_empty(url: str) -> str:
+    """粘贴的页面没写自己的网址时，站内链接和图片补不全。打不开的不留。"""
+    url = url.strip()
+    return url if url.startswith(("http://", "https://")) else ""
 
 
 def _product_dict(
@@ -181,14 +228,15 @@ def _product_dict(
 ) -> dict[str, Any]:
     name = (name or "").strip()
     if not ip:
-        ip = _guess_ip(f"{name} {search_text}".strip())
+        ip = _guess_product_ip(name, search_text)
     ship_at, ship_period = map_release_to_expected_ship(release_date)
+    source_url = _absolute_or_empty(source_url)
     return {
         "name": name,
         "shop": shop or _shop_from_url(source_url),
         "unit_cost": unit_cost,
-        "image_url": image_url.strip(),
-        "source_url": source_url.strip(),
+        "image_url": _absolute_or_empty(image_url),
+        "source_url": source_url,
         "ip": ip,
         "barcode": (barcode or "").strip(),
         "expected_ship_at": ship_at,
@@ -272,24 +320,6 @@ async def _fill_ecbeing_goods_images(products: list[dict[str, Any]]) -> int:
     return filled
 
 
-def _movic_goods_result(parsed: dict[str, Any]) -> dict[str, Any]:
-    product = _product_dict(
-        name=parsed["name"],
-        source_url=parsed.get("source_url") or "",
-        shop=parsed.get("shop") or "movic.jp",
-        unit_cost=parsed.get("unit_cost"),
-        image_url=parsed.get("image_url") or "",
-        barcode=parsed.get("barcode") or "",
-        release_date=parsed.get("release_date"),
-    )
-    extra = "，JAN " + product["barcode"] if product["barcode"] else ""
-    return {
-        "kind": "list",
-        "products": [product],
-        "message": f"已从 movic 商品页抓取 1 件（税込价{extra}），请核对后导入",
-    }
-
-
 class RetailerAccessBlockedError(RuntimeError):
     """A retailer sent a waiting-room, bot-wall, or rate-limit response."""
 
@@ -312,7 +342,7 @@ async def _fetch_retailer_html(
     if not (is_hmv or is_biccamera):
         try:
             return await _fetch(client, url)
-        except httpx.HTTPError:
+        except (httpx.HTTPError, httpx.InvalidURL):
             return None
 
     for attempt in range(3):
@@ -348,7 +378,8 @@ def _shopify_product_json_url(url: str) -> Optional[str]:
     handle = m.group(1)
     if handle.endswith(".json"):
         handle = handle[: -len(".json")]
-    if not handle:
+    if handle in ("", "detail", "list", "title"):
+        # /products/detail/123 是 EC-CUBE 等系统的写法，不是 Shopify
         return None
     return f"{parsed.scheme}://{parsed.netloc}/products/{handle}.json"
 
@@ -361,9 +392,10 @@ def _shopify_collection_json_url(url: str) -> Optional[str]:
         return None
     handle = m.group(1)
     if handle == "all":
-        return f"{parsed.scheme}://{parsed.netloc}/products.json?limit=50"
+        return f"{parsed.scheme}://{parsed.netloc}/products.json?limit={SHOPIFY_LIST_LIMIT}"
     return (
-        f"{parsed.scheme}://{parsed.netloc}/collections/{handle}/products.json?limit=50"
+        f"{parsed.scheme}://{parsed.netloc}/collections/{handle}"
+        f"/products.json?limit={SHOPIFY_LIST_LIMIT}"
     )
 
 
@@ -372,9 +404,10 @@ def _normalize_image_url(url: str, base: str = "") -> str:
     if not text:
         return ""
     if text.startswith("//"):
-        text = "https:" + text
-    elif text.startswith("/") and base:
-        text = urljoin(base.rstrip("/") + "/", text.lstrip("/"))
+        return "https:" + text
+    if base and not re.match(r"[a-z][a-z0-9+.-]*:", text, re.I):
+        # 「/img/…」是从网站根目录算起，不是从商品页所在目录
+        return urljoin(base, text)
     return text
 
 
@@ -413,17 +446,54 @@ def _shopify_image_url(item: dict[str, Any], base: str = "") -> str:
     return ""
 
 
+def _shopify_unit_cost(price: Any, shop_host: str) -> Optional[float]:
+    value = _to_price(price)
+    if value is not None and _is_bushiroad_host(shop_host):
+        return _bushiroad_tax_inclusive(value)
+    return value
+
+
+def _shopify_listed_on(item: dict[str, Any]) -> Optional[date]:
+    """上架日期。商品说明里只写「5月下旬」时，用它推断是哪一年。"""
+    raw = str(item.get("published_at") or item.get("created_at") or "")[:10]
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+# 一次最多读这么多个商品
+SHOPIFY_LIST_LIMIT = 250
+# 行数太多不好挑。超过时多款式的商品只列一行，要看款式再单独抓那个商品
+SHOPIFY_ROW_LIMIT = 300
+
+
+def _shopify_list_result(
+    items: list[dict[str, Any]], shop_host: str, base: str, *, without_details: int = 0
+) -> dict[str, Any]:
+    rows = [row for item in items for row in _shopify_rows(item, shop_host, base)]
+    message = f"已从 {shop_host} 读到 {len(items)} 个商品"
+    if len(items) >= SHOPIFY_LIST_LIMIT:
+        message += f"（一次最多 {SHOPIFY_LIST_LIMIT} 个，后面的没有读）"
+    if len(rows) > SHOPIFY_ROW_LIMIT:
+        rows = [_from_shopify_product(item, shop_host, base) for item in items]
+        message += "，每个商品只列一行。要选款式的，请单独抓那个商品的链接"
+    elif len(rows) > len(items):
+        message += f"，共 {len(rows)} 个款式，每个款式一行。请勾选要的"
+    else:
+        message += "，请勾选要的商品"
+    if without_details:
+        message += f"。商品太多，有 {without_details} 个没有查 JAN，需要时单独抓那个商品的链接"
+    for row in rows:
+        row["needs_choice"] = True
+    return {"kind": "list", "products": rows, "message": message}
+
+
 def _from_shopify_product(item: dict[str, Any], shop_host: str, base: str) -> dict[str, Any]:
     handle = item.get("handle") or ""
     title = str(item.get("title") or handle)
     image_url = _shopify_image_url(item, base)
     variants = item.get("variants") or []
-    unit_cost = None
-    if variants:
-        try:
-            unit_cost = float(variants[0].get("price"))
-        except (TypeError, ValueError):
-            unit_cost = None
     product_type = str(item.get("product_type") or "")
     vendor = str(item.get("vendor") or "")
     tags = item.get("tags") or []
@@ -431,53 +501,111 @@ def _from_shopify_product(item: dict[str, Any], shop_host: str, base: str) -> di
         tags_text = tags
     else:
         tags_text = " ".join(str(t) for t in tags)
-    body = BeautifulSoup(str(item.get("body_html") or ""), "html.parser").get_text(
-        " ", strip=True
-    )
+    body_html = str(item.get("body_html") or "")
+    body = BeautifulSoup(body_html, "html.parser").get_text(" ", strip=True)
     search_text = " ".join(p for p in (vendor, product_type, tags_text, body) if p)
-    release_date = _extract_release_from_text(body) if body else None
-    source_url = f"{base}/products/{handle}" if handle else base
-    barcode = extract_jan_from_shopify_product(item) or ""
-    if _is_bushiroad_host(shop_host) and unit_cost is not None:
-        unit_cost = _bushiroad_tax_inclusive(unit_cost)
+    release_date = _extract_release_from_text(
+        f"<p>{title}</p>{body_html}<p>{tags_text}</p>", today=_shopify_listed_on(item)
+    )
     return _product_dict(
         name=title,
-        source_url=source_url,
+        source_url=f"{base}/products/{handle}" if handle else base,
         shop=shop_host,
-        unit_cost=unit_cost,
+        unit_cost=_shopify_unit_cost(variants[0].get("price"), shop_host) if variants else None,
         image_url=image_url,
-        barcode=barcode,
+        barcode=extract_jan_from_shopify_product(item) or "",
         search_text=search_text,
         release_date=release_date,
     )
 
 
-async def _enrich_bushiroad_preorder(
-    client: httpx.AsyncClient, url: str, product: dict[str, Any]
-) -> dict[str, Any]:
-    """HTML page carries お届け日 for preorders; JSON body_html often does not."""
-    if not _is_bushiroad_host(product.get("shop") or url):
-        return product
-    if product.get("expected_ship_at"):
-        return product
+def _shopify_variant_label(variant: dict[str, Any], variants: list[dict[str, Any]]) -> str:
+    """款式名，例如「柄3(月見ヤチヨVR)」。所有款式都相同的选项（如尺寸只有 F）不写。"""
+    parts: list[str] = []
+    for key in ("option1", "option2", "option3"):
+        value = str(variant.get(key) or "").strip()
+        if value and any(str(other.get(key) or "").strip() != value for other in variants):
+            parts.append(value)
+    return " / ".join(parts)
+
+
+def _shopify_variant_image(
+    variant: dict[str, Any], item: dict[str, Any], base: str
+) -> str:
+    featured = variant.get("featured_image")
+    if isinstance(featured, dict) and featured.get("src"):
+        return _normalize_image_url(str(featured["src"]), base)
+    for image in item.get("images") or []:
+        if (
+            isinstance(image, dict)
+            and image.get("src")
+            and image.get("id") is not None
+            and image.get("id") == variant.get("image_id")
+        ):
+            return _normalize_image_url(str(image["src"]), base)
+    return ""
+
+
+def _shopify_rows(
+    item: dict[str, Any], shop_host: str, base: str, *, variant_id: str = ""
+) -> list[dict[str, Any]]:
+    """一个 Shopify 商品有多个款式时每款一行，各自的价格、条码、图片和链接。
+
+    `variant_id` 是链接里 ?variant= 指定的那一款，有就只返回它。
+    """
+    product = _from_shopify_product(item, shop_host, base)
+    variants = [v for v in item.get("variants") or [] if isinstance(v, dict)]
+    if len(variants) < 2:
+        return [product]
+    chosen = [v for v in variants if variant_id and str(v.get("id")) == variant_id]
+    rows: list[dict[str, Any]] = []
+    for variant in chosen or variants:
+        label = _shopify_variant_label(variant, variants)
+        rows.append(
+            {
+                **product,
+                "name": f"{product['name']} - {label}" if label else product["name"],
+                "unit_cost": _shopify_unit_cost(variant.get("price"), shop_host),
+                "barcode": extract_jan_from_shopify_product({"variants": [variant]}) or "",
+                "image_url": _shopify_variant_image(variant, item, base)
+                or product["image_url"],
+                "source_url": f"{product['source_url']}?variant={variant.get('id')}",
+                "ip": product["ip"] or _guess_ip(label),
+                "needs_choice": not chosen,
+            }
+        )
+    return rows
+
+
+# 发货时间只写在网页上、商品 JSON 里没有的店
+_SHIP_DATE_ON_PAGE_HOSTS = ("bushiroad-store.com", "shop.anique.jp")
+
+
+async def _fill_release_from_page(
+    client: httpx.AsyncClient, url: str, products: list[dict[str, Any]]
+) -> None:
+    """JSON 里没有发货时间时，再打开商品页读一次。"""
+    if not _shop_from_url(url).endswith(_SHIP_DATE_ON_PAGE_HOSTS):
+        return
+    if any(product.get("expected_ship_at") for product in products):
+        return
     try:
         resp = await _fetch(client, url.split("?")[0])
-        if resp.status_code != 200:
-            return product
-        text = BeautifulSoup(resp.text, "html.parser").get_text(" ", strip=True)
-        release = _extract_release_from_text(text)
-        if not release:
-            return product
-        ship_at, ship_period = map_release_to_expected_ship(release)
+    except httpx.HTTPError:
+        return
+    if resp.status_code != 200:
+        return
+    release = _extract_release_from_text(resp.text)
+    ship_at, ship_period = map_release_to_expected_ship(release)
+    if not ship_at:
+        return
+    for product in products:
         product["release_date"] = release
         product["expected_ship_at"] = ship_at
         product["expected_ship_period"] = ship_period
-    except Exception:
-        return product
-    return product
 
 
-async def _scrape_shopify_product(
+async def _fetch_shopify_item(
     client: httpx.AsyncClient, url: str
 ) -> Optional[dict[str, Any]]:
     json_url = _shopify_product_json_url(url)
@@ -491,41 +619,70 @@ async def _scrape_shopify_product(
     except Exception:
         return None
     product = data.get("product") if isinstance(data, dict) else None
-    if not isinstance(product, dict):
-        return None
-    parsed = urlparse(url)
-    base = f"{parsed.scheme}://{parsed.netloc}"
-    return _from_shopify_product(product, _shop_from_url(url), base)
+    return product if isinstance(product, dict) else None
 
 
-async def _enrich_missing_shopify_images(
-    client: httpx.AsyncClient,
-    products: list[dict[str, Any]],
-    *,
-    limit: int = 30,
+async def _scrape_shopify_product(
+    client: httpx.AsyncClient, url: str
 ) -> list[dict[str, Any]]:
-    """List endpoints sometimes omit images; pull product.json for the first N blanks."""
-    filled = 0
-    for product in products:
-        if product.get("image_url"):
-            continue
-        if filled >= limit:
-            break
-        source = product.get("source_url") or ""
-        detail = await _scrape_shopify_product(client, source)
-        filled += 1
-        if detail and detail.get("image_url"):
-            product["image_url"] = detail["image_url"]
-            if not product.get("unit_cost") and detail.get("unit_cost") is not None:
-                product["unit_cost"] = detail["unit_cost"]
-        if detail and not product.get("barcode") and detail.get("barcode"):
-            product["barcode"] = detail["barcode"]
-    return products
+    item = await _fetch_shopify_item(client, url)
+    if not item:
+        return []
+    parsed = urlparse(url)
+    wanted = parse_qs(parsed.query).get("variant") or [""]
+    return _shopify_rows(
+        item,
+        _shop_from_url(url),
+        f"{parsed.scheme}://{parsed.netloc}",
+        variant_id=wanted[0],
+    )
+
+
+SHOPIFY_DETAIL_LIMIT = 60
+SHOPIFY_DETAIL_PROBE = 3
+
+
+async def _with_shopify_details(
+    client: httpx.AsyncClient, base: str, items: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], int]:
+    """系列接口不带条码（有时也缺图）。逐个取商品详情补上，最多 60 个。
+
+    先试 3 个，都没有补到东西就不再取，免得白白多发请求。
+    第二个返回值是超出数量、没有去查的商品有几个。
+    """
+    items = list(items)
+    lacking = [
+        index
+        for index, item in enumerate(items)
+        if item.get("handle")
+        and not (extract_jan_from_shopify_product(item) and _shopify_image_url(item, base))
+    ]
+    todo = lacking[:SHOPIFY_DETAIL_LIMIT]
+    gate = asyncio.Semaphore(4)
+
+    async def one(index: int) -> bool:
+        async with gate:
+            detail = await _fetch_shopify_item(
+                client, f"{base}/products/{items[index]['handle']}"
+            )
+        if not detail:
+            return False
+        better = bool(
+            extract_jan_from_shopify_product(detail)
+            or not _shopify_image_url(items[index], base)
+        )
+        items[index] = detail
+        return better
+
+    if not any(await asyncio.gather(*(one(i) for i in todo[:SHOPIFY_DETAIL_PROBE]))):
+        return items, 0
+    await asyncio.gather(*(one(i) for i in todo[SHOPIFY_DETAIL_PROBE:]))
+    return items, len(lacking) - len(todo)
 
 
 async def _scrape_shopify_collection(
     client: httpx.AsyncClient, url: str
-) -> Optional[list[dict[str, Any]]]:
+) -> Optional[dict[str, Any]]:
     json_url = _shopify_collection_json_url(url)
     if not json_url:
         return None
@@ -537,28 +694,25 @@ async def _scrape_shopify_collection(
     except Exception:
         return None
     products = data.get("products") if isinstance(data, dict) else None
-    if not isinstance(products, list):
+    items = [p for p in products or [] if isinstance(p, dict)]
+    if not items:
         return None
     parsed = urlparse(url)
     base = f"{parsed.scheme}://{parsed.netloc}"
-    shop = _shop_from_url(url)
-    items = [
-        _from_shopify_product(p, shop, base) for p in products if isinstance(p, dict)
-    ]
-    return await _enrich_missing_shopify_images(client, items)
+    items, skipped = await _with_shopify_details(client, base, items)
+    return _shopify_list_result(items, _shop_from_url(url), base, without_details=skipped)
 
 
 async def _scrape_shopify_shop(
     client: httpx.AsyncClient, url: str
-) -> Optional[list[dict[str, Any]]]:
+) -> Optional[dict[str, Any]]:
     """Fetch up to 250 Shopify products from a shop root or /products page."""
     parsed = urlparse(url)
     path = parsed.path.rstrip("/")
     if path not in ("", "/products"):
         return None
     base = f"{parsed.scheme}://{parsed.netloc}"
-    shop = _shop_from_url(url)
-    products: list[dict[str, Any]] = []
+    items: list[dict[str, Any]] = []
     for page in range(1, 6):
         try:
             resp = await _fetch(
@@ -568,20 +722,38 @@ async def _scrape_shopify_shop(
                 break
             data = resp.json()
         except Exception:
-            return None if not products else products
+            break
         batch = data.get("products") if isinstance(data, dict) else None
         if not isinstance(batch, list):
-            return None if not products else products
-        products.extend(
-            _from_shopify_product(product, shop, base)
-            for product in batch
-            if isinstance(product, dict)
-        )
+            break
+        items.extend(product for product in batch if isinstance(product, dict))
         if len(batch) < 50:
             break
-    if not products:
+    if not items:
         return None
-    return await _enrich_missing_shopify_images(client, products)
+    items, skipped = await _with_shopify_details(client, base, items)
+    return _shopify_list_result(items, _shop_from_url(url), base, without_details=skipped)
+
+
+async def _scrape_shopify(client: httpx.AsyncClient, url: str) -> Optional[dict[str, Any]]:
+    """全店、商品、系列链接，从 Shopify 的商品接口读。不是 Shopify 或接口没有时返回 None。"""
+    from app.scrapers.page import product_result
+
+    # Shop roots and /products use the Shopify catalog API, capped at 5 pages.
+    shop = await _scrape_shopify_shop(client, url)
+    if shop:
+        return shop
+
+    # Single product, including /collections/.../products/{handle}
+    if "/products/" in urlparse(url).path:
+        products = await _scrape_shopify_product(client, url)
+        if not products:
+            return None
+        await _fill_release_from_page(client, url, products)
+        return product_result(products, url)
+
+    # Collection / series page (best for multi-character sets)
+    return await _scrape_shopify_collection(client, url)
 
 
 def _is_generic_site_image(url: str) -> bool:
@@ -602,10 +774,10 @@ def _is_generic_site_image(url: str) -> bool:
     return any(token in text for token in bad_tokens)
 
 
-def _json_ld_products(soup: BeautifulSoup) -> list[dict[str, Any]]:
+def _json_ld_nodes(soup: BeautifulSoup, type_name: str) -> list[dict[str, Any]]:
     import json
 
-    products: list[dict[str, Any]] = []
+    found: list[dict[str, Any]] = []
 
     def walk(node: Any) -> None:
         if isinstance(node, list):
@@ -620,8 +792,8 @@ def _json_ld_products(soup: BeautifulSoup) -> list[dict[str, Any]]:
             if isinstance(type_value, str)
             else list(type_value or [])
         )
-        if any(str(t).lower() == "product" for t in types):
-            products.append(node)
+        if any(str(t).lower() == type_name for t in types):
+            found.append(node)
         for value in node.values():
             if isinstance(value, (dict, list)):
                 walk(value)
@@ -635,7 +807,11 @@ def _json_ld_products(soup: BeautifulSoup) -> list[dict[str, Any]]:
         except Exception:
             continue
         walk(data)
-    return products
+    return found
+
+
+def _json_ld_products(soup: BeautifulSoup) -> list[dict[str, Any]]:
+    return _json_ld_nodes(soup, "product")
 
 
 def _first_json_ld_image(product: dict[str, Any]) -> str:
@@ -719,7 +895,7 @@ def _pick_html_product_image(soup: BeautifulSoup, page_url: str) -> str:
 
 
 def _clean_product_name(name: str) -> str:
-    text = (name or "").strip()
+    text = html_lib.unescape(name or "").strip()
     if not text:
         return ""
     # JumpCS title: "商品名: 分类|店名" or og title "商品詳細 | 店名"
@@ -738,35 +914,93 @@ def _clean_product_name(name: str) -> str:
     return text
 
 
-async def _scrape_html(client: httpx.AsyncClient, url: str) -> Optional[dict[str, Any]]:
-    resp = await _fetch_retailer_html(client, url)
-    if resp is None:
-        return None
+_SAVED_FROM_RE = re.compile(r"<!-- saved from url=\(\d+\)(https?://\S+) -->", re.I)
 
-    from app.scrapers.zozo import (
-        classify_fetch,
-        fetch_failure_message,
-        html_looks_gone,
-        is_zozo_url,
+
+def _product_url_from_form(soup: BeautifulSoup, html: str) -> str:
+    """有的店网页里不写自己的网址，从「カートに入れる」的表单里取商品编号。"""
+    actions = {str(form["action"]) for form in soup.select("form[action*='/products/add_cart/']")}
+    if len(actions) == 1:  # EC-CUBE（MEDICOS）；列表页里每个商品各有一个，不能用
+        return actions.pop().replace("/products/add_cart/", "/products/detail/")
+    code = soup.select_one("input[name='brandcode'][value]")
+    if code and "quarasmirai" in html:
+        return f"https://miraithings.com/view/item/{code['value']}"
+    return ""
+
+
+def _page_url_from_html(html: str, soup: Optional[BeautifulSoup] = None) -> str:
+    """粘贴的源代码是哪个网页：og:url、canonical、JSON-LD，或浏览器「另存为」写的来源。"""
+    soup = soup or BeautifulSoup(html or "", "html.parser")
+    link = soup.find("link", attrs={"rel": "canonical"})
+    saved = _SAVED_FROM_RE.search((html or "")[:2000])
+    ld = next(iter(_json_ld_products(soup)), {})
+    offers = ld.get("offers")
+    found = [
+        url
+        for url in (
+            _meta(soup, "og:url"),
+            str(link.get("href") or "").strip() if link else "",
+            str(ld.get("url") or ""),
+            str(offers.get("url") or "") if isinstance(offers, dict) else "",
+            saved.group(1) if saved else "",
+            _product_url_from_form(soup, html or ""),
+        )
+        if url.startswith(("http://", "https://"))
+    ]
+    # 有的店 og:url 全站都写首页，能指到具体页面的优先
+    page_url = next((url for url in found if urlparse(url).path.strip("/")), "") or (
+        found[0] if found else ""
+    )
+    # ecbeing 的 canonical 有时写成同系列的另一件，以要放进购物车的商品编号为准
+    goods = {str(tag.get("value") or "") for tag in soup.select("input[name='goods']")} - {""}
+    if len(goods) == 1:
+        page_url = re.sub(r"(?<=/shop/g/g)[^/?#]+", goods.pop(), page_url)
+    return page_url
+
+
+def _page_heading(soup: BeautifulSoup) -> str:
+    """商品标题的 h1。有的店把店名或 logo 也写成 h1，跳过。"""
+    site = _meta(soup, "og:site_name")
+    for h1 in soup.find_all("h1"):
+        text = _clean_product_name(h1.get_text(strip=True))
+        if text and text != site:
+            return text
+    return ""
+
+
+def _ld_price(ld: dict[str, Any]) -> Optional[float]:
+    offers = ld.get("offers")
+    if isinstance(offers, list):
+        offers = offers[0] if offers else None
+    if not isinstance(offers, dict):
+        return None
+    return _to_price(offers.get("price")) or _to_price(offers.get("lowPrice"))
+
+
+def _page_release(name: str, html: str, ld: dict[str, Any]) -> Optional[str]:
+    """发售日 / 发货时间。HMV 的页面文字里还有别的版本和新闻的日期，所以先看结构化数据里写的。"""
+    stated = re.match(r"20\d\d-\d\d-\d\d", str(ld.get("releaseDate") or "").replace("/", "-"))
+    return (
+        _extract_release_from_text(name)
+        or (stated.group(0) if stated else None)
+        or _extract_release_from_text(html)
     )
 
-    body = resp.text or ""
-    if is_zozo_url(url):
-        kind = classify_fetch(
-            status_code=resp.status_code, body=body, page_url=str(resp.url)
-        )
-        if kind != "ok":
-            raise ValueError(
-                fetch_failure_message(
-                    kind, url=url, status_code=resp.status_code
-                )
-            )
-        if html_looks_gone(body):
-            raise ValueError(fetch_failure_message("gone", url=url))
 
-    if resp.status_code != 200:
-        return None
-    return parse_product_html(body, str(resp.url))
+def _page_context(soup: BeautifulSoup, ld: dict[str, Any]) -> str:
+    """判断 IP 用的文字：品牌、分类、面包屑、页面说明。不看导航栏，那里有全店的作品名。"""
+    brand = ld.get("brand")
+    crumb = soup.select_one(
+        "[class*='breadcrumb' i], [class*='topicpath' i], [class*='pankuzu' i], [id*='breadcrumb' i]"
+    )
+    parts = [
+        str(brand.get("name") or "") if isinstance(brand, dict) else str(brand or ""),
+        str(ld.get("category") or ""),
+        crumb.get_text(" ", strip=True)[:300] if crumb else "",
+        _meta(soup, "og:description"),
+        _meta(soup, "description"),
+    ]
+    return " ".join(part for part in parts if part)
 
 
 def parse_product_html(html: str, page_url: str = "") -> Optional[dict[str, Any]]:
@@ -775,12 +1009,7 @@ def parse_product_html(html: str, page_url: str = "") -> Optional[dict[str, Any]
         return None
 
     soup = BeautifulSoup(html, "html.parser")
-    if not page_url:
-        page_url = _meta(soup, "og:url") or ""
-        if not page_url:
-            link = soup.find("link", attrs={"rel": "canonical"})
-            if link and link.get("href"):
-                page_url = str(link["href"]).strip()
+    page_url = page_url or _page_url_from_html(html, soup)
     page_url = _clean_url(page_url) if page_url else page_url
 
     ld_products = _json_ld_products(soup)
@@ -788,8 +1017,7 @@ def parse_product_html(html: str, page_url: str = "") -> Optional[dict[str, Any]
 
     name = _clean_product_name(str(ld.get("name") or ""))
     if not name:
-        h1 = soup.find("h1")
-        name = _clean_product_name(h1.get_text(strip=True) if h1 else "")
+        name = _page_heading(soup)
     if not name:
         name = _clean_product_name(
             (soup.title.string if soup.title else "") or ""
@@ -805,15 +1033,7 @@ def parse_product_html(html: str, page_url: str = "") -> Optional[dict[str, Any]
         if image_url and _is_generic_site_image(image_url):
             image_url = ""
 
-    unit_cost = None
-    offers = ld.get("offers")
-    if isinstance(offers, list) and offers:
-        offers = offers[0]
-    if isinstance(offers, dict) and offers.get("price") is not None:
-        try:
-            unit_cost = float(str(offers["price"]).replace(",", ""))
-        except ValueError:
-            unit_cost = None
+    unit_cost = _shopify_unit_cost(_ld_price(ld), page_url)
     if unit_cost is None:
         unit_cost = _parse_price_from_page(soup, html)
 
@@ -845,8 +1065,8 @@ def parse_product_html(html: str, page_url: str = "") -> Optional[dict[str, Any]
         unit_cost=unit_cost,
         image_url=image_url,
         barcode=barcode,
-        search_text=soup.get_text(" ", strip=True)[:2000],
-        release_date=_extract_release_from_text(html),
+        search_text=_page_context(soup, ld),
+        release_date=_page_release(name, html, ld),
     )
 
 
@@ -1210,7 +1430,7 @@ async def scrape_html_document(html: str, source_url: str = "") -> dict[str, Any
         orders = parse_order_history_html(html)
         if not orders or not any(order.get("lines") for order in orders):
             raise ValueError(
-                "检测到 MakeShop 注文履歴（store-gk / THEキャラ / ツインクル），但未能解析出商品。"
+                "检测到 MakeShop 注文履歴，但未能解析出商品。"
                 "请确认复制的是マイページ「注文履歴」整页源代码。"
             )
         products = []
@@ -1596,43 +1816,6 @@ async def scrape_html_document(html: str, source_url: str = "") -> dict[str, Any
 
     page_hint = source_url or ""
 
-    from app.scrapers.miraithings import (
-        is_miraithings_url,
-        looks_like_miraithings_html,
-        parse_miraithings_product_html,
-    )
-    from app.scrapers.sofmap import (
-        is_sofmap_url,
-        looks_like_sofmap_html,
-        parse_sofmap_product_html,
-    )
-
-    if is_miraithings_url(page_hint) or looks_like_miraithings_html(html):
-        product = parse_miraithings_product_html(html, page_hint or "https://miraithings.com/")
-        if product and product.get("name"):
-            return {
-                "kind": "list",
-                "products": [product],
-                "message": "已从 miraithings.com 页面源码解析 1 件（主价 p.item-price span）",
-            }
-
-    if is_sofmap_url(page_hint) or looks_like_sofmap_html(html):
-        # Order detail must not fall through to single-product parser.
-        from app.scrapers.sofmap import is_sofmap_order_detail_html
-
-        if is_sofmap_order_detail_html(html):
-            pass  # handled earlier; keep for safety if import order changes
-        else:
-            product = parse_sofmap_product_html(
-                html, page_hint or "https://a.sofmap.com/"
-            )
-            if product and product.get("name"):
-                return {
-                    "kind": "list",
-                    "products": [product],
-                    "message": "已从 sofmap.com 商品页源码解析 1 件（JANコード / JSON-LD）",
-                }
-
     if html_looks_gone(html) and (
         is_zozo_url(page_hint) or "zozo.jp" in (html[:4000].lower())
     ):
@@ -1683,13 +1866,6 @@ async def scrape_html_document(html: str, source_url: str = "") -> dict[str, Any
             "shipping_fee": fee,
             "order_total": total,
         }
-
-    from app.scrapers.movic import is_movic_goods_html, parse_movic_goods_html
-
-    if is_movic_goods_html(html):
-        goods = parse_movic_goods_html(html, source_url if "movic.jp" in (source_url or "") else "")
-        if goods:
-            return _movic_goods_result(goods)
 
     # movic.jp 購入履歴詳細. Line 合計 is subtotal; 手数料 is not shipping.
     from app.scrapers.movic import (
@@ -2124,67 +2300,52 @@ async def scrape_html_document(html: str, source_url: str = "") -> dict[str, Any
             "order_total": total,
         }
 
-    product = parse_product_html(html, source_url)
-    if not product:
-        raise ValueError(
-            "无法从粘贴的 HTML 解析商品。请确认复制的是整页源代码（含 og:title / 价格）。"
-        )
-    return {
-        "kind": "list",
-        "products": [product],
-        "message": "已从粘贴的页面 HTML 解析 1 件，请核对后导入",
-    }
+    # 不是订单页：按商品页或列表页读，规则和直接抓链接一样
+    from app.scrapers.page import read_pasted_page
+
+    return await read_pasted_page(html, source_url)
 
 
 async def scrape_url(url: str) -> dict[str, Any]:
     """
     Always returns a product list so every URL uses batch-import UI.
     """
-    url = _clean_url(url)
+    from app.scrapers.page import clear_past_ship
+    from app.scrapers.page_status import clean_link
 
+    result = await _scrape_link(clean_link(url))
+    clear_past_ship(result["products"])
+    return result
+
+
+async def _scrape_link(url: str) -> dict[str, Any]:
     # HobbySearch / 1999.co.jp — dedicated parser (Cloudflare-hostile to httpx).
     from app.scrapers.hobbysearch import is_1999_url, scrape_1999_product
-    from app.scrapers.asobistore import is_asobi_url, parse_asobi_product_html
-    from app.scrapers.miraithings import (
-        is_miraithings_url,
-        parse_miraithings_product_html,
-    )
-    from app.scrapers.sofmap import (
-        is_sofmap_product_url,
-        parse_sofmap_product_html,
-    )
-    from app.scrapers.yostar import is_yostar_url, scrape_yostar_product
+    from app.scrapers.page import open_page, product_result, read_whole_page
+    from app.scrapers.page_status import PASTE_HINT, member_page_message
+    from app.scrapers.product_links import is_known_shop, product_id_in_link
     from app.scrapers.storesjp import (
         is_stores_url,
         item_id_from_url,
         scrape_stores_product,
     )
-    from app.scrapers.zozo import blocked_message, is_zozo_url
-    from app.scrapers.futureshop import (
-        is_futureshop_product_url,
-        parse_futureshop_product_html,
-    )
+    from app.scrapers.ufotable import is_ufotable_product_url, scrape_ufotable_product
+    from app.scrapers.yostar import is_yostar_url, scrape_yostar_product
 
     if is_stores_url(url) and item_id_from_url(url):
         # httpx 常被 Cloudflare 403；优先 curl（与 1999.co.jp 同策略）
         product = await scrape_stores_product(url)
         if product and product.get("name"):
-            if not product.get("ip"):
-                product["ip"] = _guess_ip(product.get("name") or "")
-            return {
-                "kind": "list",
-                "products": [product],
-                "message": "已从 STORES 商品页抓取 1 件，请核对后导入",
-            }
+            return product_result([product], url)
         raise ValueError(
             "STORES（stores.jp）商品页抓取失败（Cloudflare 或网络）。"
             "请在浏览器打开商品页→查看网页源代码→整页粘贴到抓取框。"
         )
 
     if is_yostar_url(url) and "/products/detail/" in urlparse(url).path:
-        result = await scrape_yostar_product(url)
-        if result and result.get("products"):
-            return result
+        products = await scrape_yostar_product(url)
+        if products:
+            return product_result(products, url)
         raise ValueError(
             "Yostar OFFICIAL SHOP 商品 API 抓取失败。"
             "请确认链接形如 https://shop.yostar.co.jp/products/detail/{id}，或改贴 Network 中 product/detail JSON。"
@@ -2193,145 +2354,24 @@ async def scrape_url(url: str) -> dict[str, Any]:
     if is_1999_url(url):
         product = await scrape_1999_product(url)
         if product:
-            return {
-                "kind": "list",
-                "products": [product],
-                "message": "已从 1999.co.jp（HobbySearch）抓取 1 件，勾选后批量导入",
-            }
-        raise ValueError(
-            "1999.co.jp 抓取失败（可能被 Cloudflare 拦截）。可改用 curl 可访问的网络环境后重试。"
-        )
+            return product_result([product], url)
+        raise ValueError(f"1999.co.jp 没有抓到，可能拒绝了自动访问。请{PASTE_HINT}")
 
-    from app.scrapers.movic import (
-        is_movic_goods_url,
-        is_movic_waiting_room,
-        parse_movic_goods_html,
-    )
+    member_page = member_page_message(url)
+    if member_page:
+        raise ValueError(member_page)
 
     async with httpx.AsyncClient(headers=HEADERS) as client:
-        if is_movic_goods_url(url):
-            try:
-                resp = await _fetch(client, url)
-            except httpx.HTTPError as exc:
-                raise ValueError(f"movic 商品页打不开：{exc}") from exc
-            if resp.status_code == 200 and not is_movic_waiting_room(resp.text):
-                goods = parse_movic_goods_html(resp.text, str(resp.url))
-                if goods:
-                    return _movic_goods_result(goods)
-            if is_movic_waiting_room(resp.text) or resp.status_code == 503:
-                raise ValueError(
-                    "movic 网站现在在排队（ただいま大変混みあっております），程序拿不到商品页。"
-                    "请稍后再试，或在浏览器打开商品页 → 查看网页源代码 → 整页粘贴到抓取框。"
-                )
-        if is_futureshop_product_url(url):
-            try:
-                resp = await _fetch(client, url)
-                if resp.status_code == 200:
-                    product = parse_futureshop_product_html(resp.text, str(resp.url))
-                    if product and product.get("name"):
-                        return {
-                            "kind": "list",
-                            "products": [product],
-                            "message": "已从 FutureShop 商品页抓取 1 件（KADOKAWA / JUMP CS），请核对后导入",
-                        }
-            except Exception:
-                pass
-        if is_miraithings_url(url):
-            try:
-                resp = await _fetch(client, url)
-                if resp.status_code == 200:
-                    product = parse_miraithings_product_html(resp.text, str(resp.url))
-                    if product and product.get("name"):
-                        return {
-                            "kind": "list",
-                            "products": [product],
-                            "message": "已从 miraithings.com 商品页抓取 1 件（主价 p.item-price span）",
-                        }
-            except Exception:
-                pass
-        if is_sofmap_product_url(url):
-            try:
-                resp = await _fetch(client, url)
-                if resp.status_code == 200:
-                    product = parse_sofmap_product_html(resp.text, str(resp.url))
-                    if product and product.get("name"):
-                        return {
-                            "kind": "list",
-                            "products": [product],
-                            "message": "已从 sofmap.com 商品页抓取 1 件（含 JANコード）",
-                        }
-            except Exception:
-                pass
-        if is_asobi_url(url) and "/products/detail/" in urlparse(url).path:
-            try:
-                resp = await _fetch(client, url)
-                if resp.status_code == 200:
-                    product = parse_asobi_product_html(resp.text, str(resp.url))
-                    if product and product.get("unit_cost") is not None:
-                        return {
-                            "kind": "list",
-                            "products": [product],
-                            "message": "已从 asobi store 商品页抓取 1 件（主价 #selling_price）",
-                        }
-            except Exception:
-                pass
-        # Shop roots and /products use the Shopify catalog API, capped at 5 pages.
-        shop_items = await _scrape_shopify_shop(client, url)
-        if shop_items:
-            return {
-                "kind": "list",
-                "products": shop_items,
-                "message": f"已从店铺解析 {len(shop_items)} 件（最多 250 件），勾选后批量导入",
-            }
+        if is_ufotable_product_url(url):
+            products = await scrape_ufotable_product(client, url)
+            if products:
+                return product_result(products, url)
 
-        # Single product first — including /collections/.../products/{handle}
-        path = urlparse(url).path
-        if "/products/" in path:
-            product = await _scrape_shopify_product(client, url)
-            if product:
-                product = await _enrich_bushiroad_preorder(client, url, product)
-                return {
-                    "kind": "list",
-                    "products": [product],
-                    "message": "已从 Shopify 商品页抓取 1 件，勾选后批量导入",
-                }
+        # 商品链接的写法已知的店都不是 Shopify，不用先试商品接口
+        if not (is_known_shop(url) or product_id_in_link(url)):
+            found = await _scrape_shopify(client, url)
+            if found:
+                return found
 
-        # Collection / series page (Shopify first — best for multi-character sets)
-        if "/collections/" in path:
-            items = await _scrape_shopify_collection(client, url)
-            if items:
-                return {
-                    "kind": "list",
-                    "products": items,
-                    "message": f"已从系列页解析 {len(items)} 件（Shopify），勾选后批量导入",
-                }
-
-        # HTML fallback for single product
-        try:
-            product = await _scrape_html(client, url)
-        except RetailerAccessBlockedError as exc:
-            if str(exc) == "HMV.co.jp":
-                raise ValueError(
-                    "HMV.co.jp 返回空白 NetFunnel 等候页（访问过频）。"
-                    "已自动重试，请稍后 1–2 分钟再试。"
-                ) from exc
-            raise ValueError(
-                "Bic Camera 暂时拒绝访问或响应过慢（可能访问过频）。"
-                "已自动重试，请稍后 1–2 分钟再试。"
-            ) from exc
-        if product:
-            if _is_bushiroad_host(url):
-                product = await _enrich_bushiroad_preorder(client, url, product)
-            return {
-                "kind": "list",
-                "products": [product],
-                "message": "已从页面元数据抓取 1 件，价格/IP 可能不准，请核对后批量导入",
-            }
-
-    if is_zozo_url(url):
-        raise ValueError(blocked_message(url))
-
-    raise ValueError(
-        "无法解析该链接。Shopify 店铺、商品/系列页最稳；其他站点依赖 og:title / og:image。"
-        "若浏览器能打开，可复制整页源代码粘贴到抓取框。"
-    )
+        html, final_url = await open_page(client, url)
+        return await read_whole_page(client, html, final_url)

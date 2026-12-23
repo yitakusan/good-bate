@@ -46,9 +46,10 @@ def is_thebase_receipt_html(html: str) -> bool:
     lower = text.lower()
     if "dynamicreceipts" in lower or "dynamic_receipts" in lower:
         return True
-    if "itemlist__titleclamp" not in lower and "itemlist__title" not in lower:
-        return False
-    return "x_uniquekey" in lower or "thebase" in lower or "点" in text or "qty" in lower
+    if "itemlist__titleclamp" in lower:
+        return True
+    # 店铺首页和分类页的商品格子也叫 itemList__title，要有注文 ID 才是订单
+    return "itemlist__title" in lower and ("x_uniquekey" in lower or "注文id" in lower or "order id" in lower)
 
 
 def _text(node: Optional[Tag]) -> str:

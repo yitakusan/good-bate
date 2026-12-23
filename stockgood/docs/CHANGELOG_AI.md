@@ -1,5 +1,20 @@
 # AI Development Changelog
 
+## 2026-12-24 · FEATURE: ORDER_IMPORT · 按真实网页重查商品抓取
+
+- 用户要求审查已有的网站解析逻辑，以商品抓取为主，把记载的店都看一遍。做法：在用户电脑上打开 51 家店的真实网页，逐页和抓取结果对照，改完再抓一遍。41 家核对过；1999、animate、Bic Camera、STORES、p-bandai、TOHO、ZOZO、CyStore、あみあみ 这 9 家拒绝自动访问，没有拿到真实的商品页，规则没有核对过；csmcanvasshp.thebase.in 已关闭。
+- 商品页和列表页集中到 `scrapers/page.py`，链接抓取和粘贴源代码走同一套。原来写在 `scrape_url` 和 `scrape_html_document` 里的各店商品页分支（movic、FutureShop、sofmap、asobi store、miraithings、ZOZO）换成 `_PARSERS` 登记表，各店的解析函数保留。以后加店先登记商品链接，通用规则读错了才写解析。
+- 首页、分类页、购物车以前会变成一件假商品，因为通用规则只看有没有标题。现在先用商品链接的写法（`product_links.py`）分清是不是商品页，不是就读列表，读不到就报错。
+- 同一链接下有几个款式的店很多，所以每款一行，`needs_choice=true`，前端不自动勾选。全部勾上会把不要的款式一起下单，只留第一款会用错价格和条形码。
+- 前端去重从「同一链接」改为「同一商品页 + 同一款」（`mergeScrapeProducts`）。原来按店写的十几种匹配键合成一条规则：`域名#商品编号`。
+- 店名和链接的写法以订单解析和库里已有的为准（例如 canime.jp 记成 ponycanyon.co.jp，StarFolio 仍记成 shop.yostar.co.jp），否则同一家店会分成两个，订单也对不上商品页的条形码。
+- 店铺拒绝自动访问时不绕过：不给更多店加 curl，不解验证码，只提示粘贴源代码。
+- 商品库的链接键只对 `/products/` 解码 `%E3…`（Shopify 的订单页和接口写法不同）。其他店照原样，否则找不到用户库里 animate、gamers 已经记住的条形码。
+- 列表页只读一页，不自动逐个打开商品页补条形码，请求太多容易被封。Shopify 例外，它有接口，最多补 60 个。
+- 公开抓取从每分钟 15 次改为 30 次，返回 429 时带 `Retry-After`，申请页照着等。限流仍按连接 IP 算。
+- 没有改：`orders.py` 的「商品链接相同，默认条形码相同」是用户以前定的规则。
+- 没有做：ufotable 和 asobi store 的订单页，需要一份真实的订单页源代码；靠脚本加载的列表页（&mall 店铺页、canime 搜索、EDITH、ufotable、Yostar）。
+
 ## 2026-12-23 · FEATURE: ORDER_REQUEST · 整张清单一次提交
 
 - 申请页原来每款商品发一次请求，而提交接口按 IP 每分钟限 10 次，所以第 11 款起返回 429。只要有一款成功，页面就清空清单，失败的商品跟着丢失。

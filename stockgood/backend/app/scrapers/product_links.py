@@ -1,0 +1,138 @@
+"""商品链接的写法：判断一个网址是不是商品页、取出商品编号、去掉多余的尾巴。
+
+抓取时用来分清商品页、列表页和首页；同一商品从不同入口点进去，链接也统一成一种，
+这样和订单里已有的链接才对得上。
+
+新增一家店：如果它用的建站系统已在 `_PRODUCT_LINKS` 后半部分，把域名加进 `_KNOWN_SHOPS`；
+否则在 `_PRODUCT_LINKS` 加一行域名和写法。
+Shopify 的 /products/{handle} 没有编号，另由 `shopify_handle` 认。
+"""
+
+from __future__ import annotations
+
+import re
+from urllib.parse import parse_qsl, unquote, urlencode, urlparse
+
+# (域名, 商品链接)。域名为空表示该写法是某个建站系统通用的，任何店都适用
+_PRODUCT_LINKS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("aniplex.co.jp", re.compile(r"^/item(\w+)\.html")),
+    (
+        "shopping.yahoo.co.jp",
+        re.compile(r"^/[\w-]+/(?!(?:info|guide|search|privacypolicy|index)\.html)([\w-]+)\.html"),
+    ),
+    ("felissimo.co.jp", re.compile(r"^/[\w-]+/(\d{6})\.html")),
+    ("sofmap.com", re.compile(r"product_detail(?:_sp)?\.aspx\?(?:.*&)?sku=(\d+)", re.I)),
+    ("cystore.com", re.compile(r"ProductDetail\.aspx\?(?:.*&)?pid=([\w-]+)", re.I)),
+    ("amiami.jp", re.compile(r"/detail/detail\?(?:.*&)?[sg]code=([\w-]+)")),
+    ("1999.co.jp", re.compile(r"^/(?:eng/)?(\d{8})$")),
+    ("hmv.co.jp", re.compile(r"^/product/detail/(\d+)|/item_[^/]*_(\d+)$")),
+    ("zozo.jp", re.compile(r"/goods(?:-sale)?/(\d+)")),
+    ("p-bandai.jp", re.compile(r"^/item/item-(\d+)")),
+    ("biccamera.com", re.compile(r"^/bc/item/(\d+)")),
+    ("mitsui-shopping-park.com", re.compile(r"^/ec/p(?:roduct)?/(\w+)")),
+    ("canime.jp", re.compile(r"^/product/(\w+)")),
+    ("hobbystock.jp", re.compile(r"^/item/view/([\w-]+)")),
+    ("edith-online.com", re.compile(r"^/products/([\w-]+)/?$")),
+    ("ufotable.co.jp", re.compile(r"^/product/detail/([\w-]+)")),
+    ("", re.compile(r"/shop/g/g([^/?#]+)")),  # ecbeing
+    ("", re.compile(r"/(?:view/item|shopdetail)/(\d{6,})", re.I)),  # MakeShop
+    ("", re.compile(r"/products/detail(?:/|\.php\?product_id=)(\w[\w-]*)")),  # EC-CUBE
+    ("", re.compile(r"/pd/(\d+)")),  # animate、gamers
+    ("", re.compile(r"/items/([0-9a-f]{6,})")),  # BASE、STORES
+)
+# 商品链接用上面的通用写法、已经核对过真实页面的店
+_KNOWN_SHOPS = (
+    "animate-onlineshop.jp",
+    "gamers.co.jp",
+    # ecbeing
+    "store.kadokawa.co.jp",
+    "jumpcs.shueisha.co.jp",
+    "movic.jp",
+    "karaokemanekineko-onlineshop.com",
+    "tohoentertainmentonline.com",
+    # MakeShop
+    "store-gk.com",
+    "the-chara.com",
+    "shop.twincre.com",
+    "pricafe.shop",
+    "miraithings.com",
+    # EC-CUBE
+    "vvstore.jp",
+    "eeo.today",
+    "goods.hakusensha-shop.jp",
+    "medicos-e-shop.net",
+    "amnibus.com",
+    "asobistore.jp",
+    "yostar.co.jp",
+    "starfolio.co.jp",
+)
+_SHOPIFY_RE = re.compile(r"/products/(?!(?:detail|list|title)/?$)([^/.]+)/?$")
+_SHOPIFY_COLLECTION_RE = re.compile(r"/collections/[^/]+(?=/products/)")
+# Shopify 给搜索结果和推荐位的链接加的来源记号，每次打开都不一样
+_SHOPIFY_TRACKING_RE = re.compile(r"_(?:pos|sid|ss|psq|v|fid|fids)|pr_\w+")
+_ID_PARAMS = ("sku", "pid", "scode", "gcode", "product_id")
+_MAKESHOP_RE = re.compile(r"/(view/item|shopdetail)/(\d{6,})", re.I)
+# 这几家的注文履歴里是 /shopdetail/{id}/，商品页也统一成这种，同一商品才对得上
+_SHOPDETAIL_HOSTS = ("store-gk.com", "the-chara.com", "shop.twincre.com")
+
+
+def shop_host(url: str) -> str:
+    host = urlparse(url or "").netloc.lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def product_id_in_link(url: str) -> str:
+    """商品链接里的商品编号；不是商品链接时返回空字符串。"""
+    parts = urlparse(url or "")
+    host = shop_host(url)
+    target = parts.path + (f"?{parts.query}" if parts.query else "")
+    for domain, pattern in _PRODUCT_LINKS:
+        if domain and host != domain and not host.endswith("." + domain):
+            continue
+        match = pattern.search(target)
+        if match:
+            return next((group for group in match.groups() if group), "")
+    return ""
+
+
+def is_known_shop(url: str) -> bool:
+    """这家店的商品链接是什么样已经知道，所以认得出哪些页面不是商品页。都不是 Shopify。"""
+    host = shop_host(url)
+    domains = [domain for domain, _ in _PRODUCT_LINKS if domain] + list(_KNOWN_SHOPS)
+    return any(host == domain or host.endswith("." + domain) for domain in domains)
+
+
+def shopify_handle(url: str) -> str:
+    """Shopify 商品链接里的商品名段；不是时返回空字符串。"""
+    match = None if is_known_shop(url) else _SHOPIFY_RE.search(urlparse(url or "").path)
+    return unquote(match.group(1)) if match else ""
+
+
+def is_product_link(url: str) -> bool:
+    return bool(product_id_in_link(url) or shopify_handle(url))
+
+
+def clean_product_url(url: str) -> str:
+    """去掉来源、分类、翻页这些尾巴。认不出的链接原样返回。
+
+    /shopdetail/000000006105/ct269/page1/recommend/ → /shopdetail/000000006105/
+    """
+    product_id = product_id_in_link(url)
+    host = shop_host(url)
+    parts = urlparse(url)
+    base = f"{parts.scheme}://{parts.netloc}"
+    if shopify_handle(url):
+        query = [(k, v) for k, v in parse_qsl(parts.query) if not _SHOPIFY_TRACKING_RE.fullmatch(k)]
+        path = _SHOPIFY_COLLECTION_RE.sub("", parts.path)
+        return f"{base}{path}" + (f"?{urlencode(query)}" if query else "")
+    if not product_id or host == "zozo.jp":
+        # zozo 的 ?did= 是颜色和尺寸，不能去
+        return url
+    if host == "hmv.co.jp":
+        return f"{base}/product/detail/{product_id}"
+    makeshop = _MAKESHOP_RE.search(parts.path)
+    if makeshop:
+        kind = "shopdetail" if host in _SHOPDETAIL_HOSTS else makeshop.group(1).lower()
+        return f"{base}/{kind}/{product_id}{'/' if kind == 'shopdetail' else ''}"
+    kept = [(k, v) for k, v in parse_qsl(parts.query) if k.lower() in _ID_PARAMS and v == product_id]
+    return f"{base}{parts.path}" + (f"?{urlencode(kept)}" if kept else "")

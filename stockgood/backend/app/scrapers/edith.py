@@ -1,17 +1,31 @@
-"""EDITH ONLINE（イーディスオンライン）注文履歴 一覧ページ.
+"""EDITH ONLINE（イーディスオンライン）注文履歴 一覧ページ + 商品ページ.
 
-Each product block: 商品名, 商品金額：¥金額, 数量：N. The 特典（おまけ・抽選特典）block is skipped
+注文履歴: each product block: 商品名, 商品金額：¥金額, 数量：N. The 特典（おまけ・抽選特典）block is skipped
 because it is not bought. Images (groobee CDN) appear in the same order as the products.
 Shipping is not listed on this page; the order is 小計 = ご請求額, so shipping is 0 when they match.
 No JAN and no product links on this page.
+
+商品ページ: the page is drawn by script, but its data is in the source as window.__NUXT__.
+Repeated values are replaced by function parameters there, so `name:l` has to be looked up.
+The JAN is the last part of the product link.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
 from bs4 import BeautifulSoup  # type: ignore[import-untyped]
+
+from app.scrapers.jan import canonicalize_jan
+from app.scrapers.preview import (
+    _extract_release_from_text,
+    _meta,
+    _product_dict,
+    _to_price,
+)
+from app.scrapers.product_links import product_id_in_link, shop_host
 
 SHOP = "edith-online.jp"
 BASE = "https://edith-online.jp"
@@ -81,3 +95,59 @@ def parse_edith_order_html(html: str) -> dict[str, Any]:
         "order_total": _yen(lines[lines.index("ご請求額") + 1]) if "ご請求額" in lines else None,
         "items_total": items_total or None,
     }
+
+
+_STATE_RE = re.compile(
+    r"window\.__NUXT__=\(function\((?P<names>[\w$,]*)\)\{return (?P<body>.*)\}"
+    r"\((?P<values>.*?)\)\);?\s*</script>",
+    re.S,
+)
+_STRING = r'"(?:[^"\\]|\\.)*"'
+_VALUE_RE = re.compile(rf"{_STRING}|[^,]+")
+_TITLE_TAIL_RE = re.compile(r"\s*【EDITH ONLINE[^】]*】\s*$")
+
+
+def is_edith_product_url(url: str) -> bool:
+    return shop_host(url) == "edith-online.com" and bool(product_id_in_link(url))
+
+
+def _product_state(html: str) -> dict[str, str]:
+    """window.__NUXT__ 里这件商品的几项：品名、税込价、说明、发货时间、作品。"""
+    state = _STATE_RE.search(html)
+    if not state:
+        return {}
+    values = dict(zip(state["names"].split(","), _VALUE_RE.findall(state["values"])))
+
+    def read(field: str) -> str:
+        found = re.search(rf"\b{field}({_STRING}|[\w.$]+)", state["body"], re.S)
+        if not found:
+            return ""
+        raw = values.get(found[1], found[1])
+        return str(json.loads(raw)) if raw.startswith('"') else raw
+
+    return {
+        "price": read(r"data:\{base:\{id:[\w$]+,price:"),
+        "name": read(r"data:\{base:\{.*?\bname:"),
+        "description": read(r"data:\{base:\{.*?\bdescription:"),
+        "ship": read(r"expectedShippingDay:\{name:"),
+        "work": read(r"primaryCategory:\[\{.*?\bname:"),
+    }
+
+
+def parse_edith_product_html(html: str, page_url: str = "") -> dict[str, Any] | None:
+    soup = BeautifulSoup(html or "", "html.parser")
+    state = _product_state(html or "")
+    name = state.get("name") or _TITLE_TAIL_RE.sub("", _meta(soup, "og:title"))
+    if not name:
+        return None
+    return _product_dict(
+        name=name,
+        source_url=page_url,
+        shop=SHOP,
+        unit_cost=_to_price(state.get("price")),
+        image_url=_meta(soup, "og:image"),
+        barcode=canonicalize_jan(product_id_in_link(page_url), require_jp_prefix=True) or "",
+        search_text=state.get("work", ""),
+        release_date=_extract_release_from_text(f"発送予定日: {state.get('ship', '')}")
+        or _extract_release_from_text(state.get("description", "")),
+    )

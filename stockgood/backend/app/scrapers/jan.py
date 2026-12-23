@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 
@@ -155,6 +156,17 @@ def extract_jan_from_meta(soup: BeautifulSoup) -> Optional[str]:
     return _pick_best(candidates)
 
 
+def extract_jan_from_keywords(soup: BeautifulSoup) -> Optional[str]:
+    """有的店把条码写在 keywords 里（ホビーストック）。只有一个时才算。"""
+    tag = soup.find("meta", attrs={"name": "keywords"})
+    found = {
+        jan
+        for word in re.split(r"[,、\s]+", str(tag.get("content") or "") if tag else "")
+        if len(word) == 13 and (jan := canonicalize_jan(word, require_jp_prefix=True))
+    }
+    return found.pop() if len(found) == 1 else None
+
+
 def extract_jan_from_labeled_text(text: str) -> Optional[str]:
     candidates = [m.group(1) for m in _LABELED_JAN_RE.finditer(text or "")]
     return _pick_best(candidates)
@@ -217,6 +229,7 @@ def extract_jan_from_html(html: str, soup: Optional[BeautifulSoup] = None) -> Op
       1) JSON-LD / meta gtin*
       2) Labeled table / definition list rows
       3) Labeled text patterns (JANコード：…)
+      4) meta keywords, only when it holds exactly one JAN
     Never picks unlabeled bare 13-digit runs (avoids analytics IDs).
     """
     soup = soup or BeautifulSoup(html or "", "html.parser")
@@ -225,6 +238,7 @@ def extract_jan_from_html(html: str, soup: Optional[BeautifulSoup] = None) -> Op
         lambda: extract_jan_from_meta(soup),
         lambda: extract_jan_from_definition_lists(soup),
         lambda: extract_jan_from_labeled_text(soup.get_text(" ", strip=True)),
+        lambda: extract_jan_from_keywords(soup),
     ):
         try:
             found = getter()
@@ -253,3 +267,12 @@ def extract_jan_near_product_name(text: str, product_name: str) -> Optional[str]
         return canonicalize_jan(m.group(1))
     # Generic: any labeled JAN in the same blob
     return extract_jan_from_labeled_text(text)
+
+
+_JAN_IN_IMAGE_RE = re.compile(r"(?<!\d)(\d{13})(?!\d)")
+
+
+def jan_in_image(image_url: str) -> str:
+    """有的店页面上不写条码，但商品图的文件名就是条码（movic、アソビストア、ソフマップ）。"""
+    found = _JAN_IN_IMAGE_RE.search(urlparse(image_url or "").path)
+    return (canonicalize_jan(found.group(1), require_jp_prefix=True) or "") if found else ""

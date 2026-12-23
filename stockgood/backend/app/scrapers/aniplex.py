@@ -1,17 +1,26 @@
-"""online.aniplex.co.jp order detail (Demandware Order-Details).
+"""online.aniplex.co.jp order detail (Demandware Order-Details) and product page.
 
-Unit price is the tax-inclusive 単価. The line 合計 is qty times that price.
+Order detail: unit price is the tax-inclusive 単価. The line 合計 is qty times that price.
 Product codes such as MD23-0440001 are not JAN codes.
 Do not read the address, name, or phone block.
+
+Product page: when there are several editions (Blu-ray / DVD) the page only shows
+「¥ 27,500 - ¥ 30,800」. Each edition's own price comes from the Product-Variation address the page
+itself calls when an edition is clicked. All editions share one product link.
 """
 
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import Any, Optional
 from urllib.parse import urljoin
 
+import httpx
 from bs4 import BeautifulSoup, Tag  # type: ignore[import-untyped]
+
+from app.scrapers.preview import _to_price, parse_product_html
+from app.scrapers.product_links import product_id_in_link, shop_host
 
 SHOP = "online.aniplex.co.jp"
 BASE = "https://online.aniplex.co.jp/"
@@ -189,3 +198,41 @@ def parse_aniplex_order_html(html: str) -> dict[str, Any]:
         "raw_line_count": len(lines),
         "multi": False,
     }
+
+
+def is_aniplex_product_url(url: str) -> bool:
+    return shop_host(url) == SHOP and bool(product_id_in_link(url))
+
+
+def parse_aniplex_product_html(html: str, page_url: str = "") -> list[dict[str, Any]]:
+    """`edition_url` on a row is where `fill_edition_prices` gets its price."""
+    product = parse_product_html(html, page_url)
+    if not product:
+        return []
+    editions = BeautifulSoup(html, "html.parser").select("li.variation__list-item[data-attr-value]")
+    if len(editions) < 2:
+        return [product]
+    return [
+        {
+            **product,
+            "name": str(edition["data-attr-value"]).strip(),
+            "unit_cost": None,
+            "needs_choice": True,
+            "edition_url": str(edition.get("data-attr-url") or ""),
+        }
+        for edition in editions
+    ]
+
+
+async def fill_edition_prices(client: httpx.AsyncClient, products: list[dict[str, Any]]) -> None:
+    async def one(product: dict[str, Any]) -> None:
+        url = product.pop("edition_url", "")
+        if not url.startswith(BASE):
+            return
+        try:
+            resp = await client.get(url, timeout=15.0)
+            product["unit_cost"] = _to_price(resp.json()["product"]["price"]["sales"]["value"])
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            return
+
+    await asyncio.gather(*(one(product) for product in products))

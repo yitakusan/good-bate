@@ -15,6 +15,7 @@ from bs4 import BeautifulSoup
 from app.scrapers.jan import canonicalize_jan, extract_jan_from_html
 from app.scrapers.preview import (
     _clean_product_name,
+    _extract_release_from_text,
     _json_ld_products,
     _meta,
     _normalize_image_url,
@@ -125,4 +126,5 @@ def parse_futureshop_product_html(html: str, page_url: str = "") -> Optional[dic
         image_url=image,
         barcode=barcode,
         search_text=name,
+        release_date=_extract_release_from_text(name) or _extract_release_from_text(html),
     )
