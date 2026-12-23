@@ -673,6 +673,12 @@ class OrderRequestCreate(BaseModel):
     note: str = ""
 
 
+class OrderRequestBatchCreate(BaseModel):
+    """一次提交的整张清单: 要么全部创建, 要么都不创建."""
+
+    items: list[OrderRequestCreate] = Field(min_length=1, max_length=200)
+
+
 class OrderRequestConfirm(BaseModel):
     shop_order_ref: str = Field(min_length=1)
     staff_note: str = ""

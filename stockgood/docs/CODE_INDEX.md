@@ -464,12 +464,13 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 
 - `frontend/src/ApplyPage.tsx`
 - `frontend/src/App.tsx`（`tab === "requests"`）
-- `frontend/src/api.ts`：`publicScrapeUrl`、`createOrderRequest`、`fetchPublicOrderRequests`、`fetchOrderRequestByCode`、`fetchOrderRequests`、`confirmOrderRequest`、`rejectOrderRequest`、`staffConfirmDeposit`、`confirmDeposit`
+- `frontend/src/api.ts`：`publicScrapeUrl`、`createOrderRequests`、`fetchPublicOrderRequests`、`fetchOrderRequestByCode`、`fetchOrderRequests`、`confirmOrderRequest`、`rejectOrderRequest`、`staffConfirmDeposit`、`confirmDeposit`
 
 ### 后端接口
 
 - `POST /api/public/scrape`
-- `POST /api/public/order-requests`
+- `POST /api/public/order-requests/batch`（申请页用，整张清单一次提交）
+- `POST /api/public/order-requests`（单款，保留给旧页面）
 - `GET /api/public/order-requests`
 - `GET /api/public/order-requests/{code}`
 - `GET /api/order-requests`
@@ -490,6 +491,10 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 ### 依赖关系
 
 `AUTH`、`ORDER_IMPORT`（公开抓取）、确认后可创建 `ORDER`。统计见 `APPLY_STATS`。
+
+### 测试
+
+- `backend/tests/test_order_request_batch.py`（一次提交 25 款、一款不合格全部不创建、限流按提交次数算）
 
 ---
 

@@ -8,7 +8,7 @@
 // frontend/src/ApplyPage.tsx
 //
 // [前端 API]
-// frontend/src/api.ts → publicScrapeUrl / createOrderRequest /
+// frontend/src/api.ts → publicScrapeUrl / createOrderRequests /
 //   fetchPublicOrderRequests / confirmDeposit
 //
 // [后端接口]
@@ -33,7 +33,7 @@ import {
   OrderRequestPublic,
   ScrapeProduct,
   confirmDeposit,
-  createOrderRequest,
+  createOrderRequests,
   fetchMe,
   fetchMeta,
   fetchMyOrderRequests,
@@ -42,6 +42,9 @@ import {
   publicScrapeUrl,
 } from "./api";
 import { batchScrapeDelayMs, waitForBatchScrape } from "./scrapeDelay";
+
+/** 和后端 OrderRequestBatchCreate 的上限一致 */
+const MAX_ITEMS_PER_SUBMIT = 200;
 
 function errorText(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -84,6 +87,7 @@ export default function ApplyPage() {
   const [depositBusy, setDepositBusy] = useState("");
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
+  const errorRef = useRef<HTMLParagraphElement>(null);
   const [applyView, setApplyView] = useState<"order" | "progress">("order");
   const [applyStep, setApplyStep] = useState<"pick" | "review" | "submit">(
     "pick",
@@ -104,6 +108,12 @@ export default function ApplyPage() {
     } finally {
       setListLoading(false);
     }
+  }
+
+  /** 提示在页面上方，清单长的时候按钮在最下面，不滚上去就看不到 */
+  function showError(text: string) {
+    setError(text);
+    window.requestAnimationFrame(() => errorRef.current?.scrollIntoView({ block: "center" }));
   }
 
   async function loadPendingMine(user = authUser) {
@@ -352,59 +362,66 @@ export default function ApplyPage() {
 
   async function onSubmitRequests() {
     if (!authUser) {
-      setError("请先登录后再提交订单");
+      showError("请先登录后再提交订单");
       return;
     }
     if (!collectionPick.length) {
-      setError("请至少勾选一件");
+      showError("请至少勾选一件");
       return;
     }
     if (selectedDepositTotal.missing > 0) {
-      setError("所选商品须填写单价，才能计算 30% 定金");
+      showError("所选商品须填写单价，才能计算 30% 定金");
+      return;
+    }
+    const items = collectionPick.flatMap((index) => {
+      const product = collection[index];
+      if (!product) return [];
+      return [{
+        name: product.name,
+        shop: product.shop,
+        unit_cost: unitAt(index),
+        image_url: product.image_url,
+        source_url: product.source_url,
+        ip: product.ip,
+        barcode: (collectionBarcode[index] || product.barcode || "").trim(),
+        qty: qtyAt(index),
+        contact: contact.trim(),
+        note: note.trim(),
+      }];
+    });
+    // 整张清单一起成败，所以先说清楚哪几款不合格
+    const problems = items.flatMap((item) => {
+      let reason = "";
+      if (!item.name.trim()) reason = "没有商品名";
+      else if (!item.source_url.trim()) reason = "没有商品链接";
+      else if (!Number.isInteger(item.qty)) reason = "数量要填整数";
+      else if ((item.unit_cost ?? 0) < 0) reason = "单价不能是负数";
+      return reason ? [`${item.name || "未命名商品"}：${reason}`] : [];
+    });
+    if (problems.length) {
+      showError(["这几款需要改好或取消勾选，再提交：", ...problems].join("\n"));
+      return;
+    }
+    if (items.length > MAX_ITEMS_PER_SUBMIT) {
+      showError(`一次最多提交 ${MAX_ITEMS_PER_SUBMIT} 款，请分几次提交。`);
       return;
     }
     setScrapeBusy(true);
     setError("");
     setMessage("");
-    let ok = 0;
-    const failures: string[] = [];
     try {
-      for (const index of collectionPick) {
-        const product = collection[index];
-        if (!product) continue;
-        const unitCost = unitAt(index);
-        try {
-          await createOrderRequest({
-            name: product.name,
-            shop: product.shop,
-            unit_cost: unitCost,
-            image_url: product.image_url,
-            source_url: product.source_url,
-            ip: product.ip,
-            barcode: (collectionBarcode[index] || product.barcode || "").trim(),
-            qty: qtyAt(index),
-            contact: contact.trim(),
-            note: note.trim(),
-          });
-          ok += 1;
-        } catch (err) {
-          failures.push(`${product.name} → ${errorText(err)}`);
-        }
-      }
-      if (ok) {
-        setMessage(
-          `已创建 ${ok} 条待付定金申请（需付定金合计约 ${formatYen(selectedDepositTotal.deposit)}）。确认付款后才会正式提交。`,
-        );
-        clearCollection();
-        setScrapeUrlValue("");
-        setApplyStep("pick");
-        setApplyView("progress");
-        await loadPendingMine();
-        await loadRequests();
-      }
-      if (failures.length) {
-        setError(failures.slice(0, 5).join("\n"));
-      }
+      const created = await createOrderRequests(items);
+      setMessage(
+        `已创建 ${created.length} 条待付定金申请（需付定金合计约 ${formatYen(selectedDepositTotal.deposit)}）。确认付款后才会正式提交。`,
+      );
+      clearCollection();
+      setScrapeUrlValue("");
+      setApplyStep("pick");
+      setApplyView("progress");
+      await loadPendingMine();
+      await loadRequests();
+    } catch (err) {
+      showError(`没有提交成功，清单还在，可以再试一次。\n${errorText(err)}`);
     } finally {
       setScrapeBusy(false);
     }
@@ -427,12 +444,12 @@ export default function ApplyPage() {
 
   function openStep(next: "pick" | "review" | "submit") {
     if (next !== "pick" && !collectionPick.length) {
-      setError("请至少勾选一件");
+      showError("请至少勾选一件");
       setApplyStep("pick");
       return;
     }
     if (next === "submit" && selectedDepositTotal.missing > 0) {
-      setError("所选商品须填写单价，才能计算 30% 定金");
+      showError("所选商品须填写单价，才能计算 30% 定金");
       setApplyStep("review");
       return;
     }
@@ -462,7 +479,7 @@ export default function ApplyPage() {
           await confirmDeposit(req.request_code);
           ok += 1;
         } catch (err) {
-          setError(`${req.request_code} → ${errorText(err)}`);
+          showError(`${req.request_code} → ${errorText(err)}`);
           break;
         }
       }
@@ -602,7 +619,7 @@ export default function ApplyPage() {
       </nav>
 
       {error ? (
-        <p className="error" style={{ whiteSpace: "pre-wrap" }}>
+        <p className="error" ref={errorRef} style={{ whiteSpace: "pre-wrap" }}>
           {error}
         </p>
       ) : null}

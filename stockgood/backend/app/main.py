@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import AsyncIterator, Optional
 from urllib.parse import quote
 
-from fastapi import Cookie, Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi import BackgroundTasks, Cookie, Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -49,6 +49,7 @@ from app.models import (
     LoginIn,
     OrderCreate,
     OrderOut,
+    OrderRequestBatchCreate,
     OrderRequestConfirm,
     OrderRequestCreate,
     OrderRequestOut,
@@ -82,6 +83,7 @@ from app.models import (
     WarehouseCreate,
     WarehouseOut,
 )
+from app.notifications import notify_order_request_status
 from app.rate_limit import rate_limit
 from app.scrapers.preview import scrape_html_document, scrape_url
 from app.services.product_catalog import apply_catalog
@@ -100,7 +102,7 @@ from app.settings import get_settings
 from app.tunnel_status import get_tunnel_status, start_tunnel, stop_tunnel
 
 ITEM_IMAGES_DIR = DATA_DIR / "item_images"
-APP_VERSION = "0.18.0"
+APP_VERSION = "0.18.1"
 
 # ============================================================
 # SHARED MODULE
@@ -424,6 +426,7 @@ def tunnel_stop(_: dict = Depends(require_admin_role)) -> dict[str, object]:
 #
 # [接口] POST /api/public/scrape
 #        POST|GET /api/public/order-requests
+#        POST /api/public/order-requests/batch
 #        GET /api/public/order-requests/{code}
 #        GET|POST /api/order-requests*
 # [前端调用] ApplyPage + App.tsx 申请单 Tab
@@ -473,6 +476,29 @@ def public_create_order_request(
     if not user or not user.get("id"):
         raise HTTPException(status_code=401, detail="login required to submit order")
     return order_requests_svc.create_request(payload, user_id=int(user["id"]))
+
+
+@app.post(
+    "/api/public/order-requests/batch",
+    response_model=list[OrderRequestPublicOut],
+    tags=["顾客申请（公开）"],
+    summary="一次提交整张清单（需登录，先待付定金）",
+)
+def public_create_order_requests(
+    payload: OrderRequestBatchCreate,
+    request: Request,
+    background: BackgroundTasks,
+    user: Optional[dict] = Depends(get_optional_user),
+) -> list[dict]:
+    """整张清单算一次提交，全部创建或都不创建。通知邮件在返回后再发。"""
+    rate_limit(request, limit=10, window=60.0)
+    if not user or not user.get("id"):
+        raise HTTPException(status_code=401, detail="login required to submit order")
+    return order_requests_svc.create_requests(
+        payload.items,
+        user_id=int(user["id"]),
+        notify=lambda row, event: background.add_task(notify_order_request_status, row, event),
+    )
 
 
 @app.get(
