@@ -229,7 +229,7 @@ export const SCRAPE_SITE_GUIDE: ScrapeSiteGuide[] = [
     id: "listing",
     name: "其他店的列表页",
     supports: ["分类、作品、搜索结果 URL", "整页源代码"],
-    note: "只读这一页，最多 120 件，请勾选要的。靠脚本加载的列表读不到（&mall、EDITH、ufotable、Yostar），请贴单个商品的链接。",
+    note: "只读这一页，最多 300 件，请勾选要的。会拒绝自动抓取的店，粘贴列表页的整页源代码也能读。靠脚本加载的列表读不到（&mall、EDITH、ufotable、Yostar），请贴单个商品的链接。",
   },
   {
     id: "shopify-order",
@@ -271,7 +271,7 @@ export const SCRAPE_SITE_GUIDE: ScrapeSiteGuide[] = [
     id: "zozo",
     name: "zozo.jp",
     supports: ["商品页源代码", "订单详情源代码"],
-    note: "用「注文内容の詳細」。订单列表页不行。商品链接常被拦，改贴源代码。",
+    note: "用「注文内容の詳細」。订单列表页不行。商品链接常被拦，改贴源代码，颜色和尺码各一行。",
   },
   {
     id: "mall",
@@ -420,7 +420,7 @@ export const SCRAPE_SITE_GUIDE: ScrapeSiteGuide[] = [
   {
     id: "source-only",
     name: "会拒绝自动抓取的店",
-    supports: ["商品页源代码"],
-    note: "tohoentertainmentonline.com、p-bandai.jp、amiami.jp。用浏览器打开商品页，查看网页源代码，全选复制后粘贴。",
+    supports: ["商品页源代码", "列表页源代码"],
+    note: "tohoentertainmentonline.com、p-bandai.jp、amiami.jp。用浏览器打开网页，查看网页源代码，全选复制后粘贴。用浏览器翻译过的网页，请先关掉翻译。",
   },
 ];

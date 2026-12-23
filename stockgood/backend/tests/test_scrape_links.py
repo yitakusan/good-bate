@@ -22,6 +22,7 @@ class ProductLinkTests(unittest.TestCase):
             "https://online.aniplex.co.jp/itemgQlbAkbU.html": "gQlbAkbU",
             "https://store.shopping.yahoo.co.jp/sweets-paradise/spg0003.html": "spg0003",
             "https://mitsui-shopping-park.com/ec/p/4030000006717": "4030000006717",
+            "https://zozo.jp/shop/zozospot/goods/101706018/?did=163766658": "101706018/?did=163766658",
         }
         for url, expected in cases.items():
             with self.subTest(url):
@@ -37,6 +38,10 @@ class ProductLinkTests(unittest.TestCase):
             "https://www.felissimo.co.jp/nekobu",
             "https://edith-online.com/products",
             "https://wego.jp/collections/all",
+            "https://zozo.jp/shop/zozospot/",
+            "https://www.1999.co.jp/list/4422/7/1",
+            "https://shibuyatsutaya.stores.jp/categories/6a227b5d191eb713f1a463da",
+            "https://cystore.com/Form/Error.aspx?404;http://cystore.com:80/Form/Product/ProductDetail.aspx?pid=1",
         ):
             with self.subTest(url):
                 self.assertFalse(is_product_link(url))
@@ -53,6 +58,9 @@ class ProductLinkTests(unittest.TestCase):
             "https://www.pricafe.shop/view/item/000000020353?category_page_id=ct1665": "https://www.pricafe.shop/view/item/000000020353",
             "https://www.hmv.co.jp/artist_x/item_y_16438445": "https://www.hmv.co.jp/product/detail/16438445",
             "https://a.sofmap.com/product_detail.aspx?sku=413080230&gid=1": "https://a.sofmap.com/product_detail.aspx?sku=413080230",
+            "https://zozo.jp/shop/zozospot/goods/107113570/?did=171303491&rid=1006": "https://zozo.jp/shop/zozospot/goods/107113570/?did=171303491",
+            "https://zozo.jp/shop/zozospot/goods-sale/96425001/?did=155672586": "https://zozo.jp/shop/zozospot/goods/96425001/?did=155672586",
+            "https://www.gamers.co.jp/pn/BanG%20Dream%21%20A/pd/10919972/": "https://www.gamers.co.jp/pn/BanG+Dream%21+A/pd/10919972/",
         }
         for url, expected in cases.items():
             with self.subTest(url):

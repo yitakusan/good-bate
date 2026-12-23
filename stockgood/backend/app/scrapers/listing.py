@@ -5,7 +5,8 @@ Shopify 的系列页走商品接口（preview.py），能带出款式和条码�
 
 1. 用各系统固定的商品链接写法（product_links.py）找出页面上所有商品链接；
 2. 每个商品取「只含它自己」的最大一块当作它的卡片；
-3. 放在同一种容器里、带价格的卡片最多的那一组才是列表本身，侧栏、页脚、最近浏览不要；
+3. 放在同一种容器里、带价格的卡片最多的那一组才是列表本身，侧栏、页脚、最近浏览不要。
+   一个列表分成几段时（プレミアムバンダイ 的新着按日期分），各段都要；
 4. 从卡片里读品名、税込价、图片、发售时间。
 
 只读这一页，不自动翻页。
@@ -17,7 +18,7 @@ import re
 from collections import Counter
 from copy import copy
 from typing import Any, Iterator, Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup, Tag
 
@@ -37,13 +38,14 @@ from app.scrapers.preview import (
 )
 from app.scrapers.product_links import (
     clean_product_url,
+    is_known_shop,
     product_id_in_link,
     shop_host,
     shopify_handle,
 )
 from app.scrapers.storegk import makeshop_shop_in
 
-LIST_LIMIT = 120
+LIST_LIMIT = 300
 
 # 卡片外面这几层只是排版，再往外的容器才说明它属于哪个列表
 _ROW_TAGS = {"a", "li", "tr", "td", "th", "tbody", "thead", "dl", "dt", "dd"}
@@ -51,6 +53,7 @@ _OUTSIDE_TAGS = ("header", "footer", "nav", "aside")
 _SIDE_RE = re.compile(r"viewed|history|checked|recent", re.I)
 
 _NAME_CLASS_RE = re.compile(r"name|title|ttl", re.I)
+_IMAGE_TAGS = ("img", "st-lazy-image")  # 后一个是 STORES 自己的标签
 _IMAGE_ATTRS = ("data-src", "data-original", "data-lazy", "data-lazy-src", "src")
 _PLACEHOLDER_RE = re.compile(
     r"loading|spacer|blank|dummy|noimage|no_image|/img/(?:sys|category)/|/icons?[/_]|\.svg|^data:",
@@ -62,6 +65,8 @@ _NOT_NAME_RE = re.compile(
     re.I,
 )
 _SOLD_OUT_RE = re.compile(r"sold\s*out|売り?切れ|品切れ?|完売|在庫(?:なし|切れ)|販売終了", re.I)
+# ZOZO 的卡片上不写品名，只在图片说明里有：「店名（读音）の「品名（分类）」」
+_ALT_NAME_RE = re.compile(r"^[^「]*（[^（）]*）の「(.+)（[^（）]*）」$")
 # 有的店把库存、价格和品名写在同一个标签里
 _NAME_TAIL_RE = re.compile(r"\s*(?:在庫\s*[◎○△×]|(?:特別|販売|通常)?価格|[¥￥]\s*\d|\d[\d,]*\s*円).*$", re.S)
 
@@ -71,7 +76,8 @@ def _product_anchors(soup: BeautifulSoup, page_url: str) -> dict[str, list[Tag]]
     found: dict[str, list[Tag]] = {}
     for anchor in soup.find_all("a", href=True):
         url = urljoin(page_url, str(anchor["href"]))
-        if shop_host(url) != host:
+        # 搜索页有的在子域名上（search.p-bandai.jp），商品在主域名上
+        if shop_host(url) != host and not host.endswith(f".{shop_host(url)}"):
             continue
         product_id = product_id_in_link(url) or shopify_handle(url)
         if product_id and not anchor.find_parent(_OUTSIDE_TAGS):
@@ -114,29 +120,48 @@ def _main_cards(anchors: dict[str, list[Tag]]) -> list[tuple[str, Tag]]:
         if not _SIDE_RE.search(" ".join(key)):
             groups.setdefault(key, []).append((product_id, card))
 
-    def priced(group: list[tuple[str, Tag]]) -> int:
-        return len({pid for pid, card in group if _display_price(card.get_text(" ", strip=True))})
+    def priced(key: tuple[str, ...]) -> int:
+        return len(
+            {pid for pid, card in groups[key] if _display_price(card.get_text(" ", strip=True))}
+        )
 
-    best = max(groups.values(), key=priced, default=[])
-    return best if priced(best) >= 2 else []
+    best = max(groups, key=priced, default=None)
+    if best is None or priced(best) < 2:
+        return []
+
+    def parents(key: tuple[str, ...]) -> set[int]:
+        return {id(_container(card).parent) for _, card in groups[key]}
+
+    def same_list(key: tuple[str, ...]) -> bool:
+        """就是这个列表，或它的另一段：并排放着，标签相同，class 有共同的。"""
+        if key == best:
+            return True
+        alike = key[0] == best[0] and set(key[1:]) & set(best[1:])
+        return bool(alike and parents(key) & parents(best))
+
+    return [item for key, group in groups.items() if same_list(key) for item in group]
 
 
 def _card_name(card: Tag, own_links: list[Tag]) -> str:
     tags = [*card.find_all(class_=_NAME_CLASS_RE), *own_links]
     texts = [tag.get_text(" ", strip=True) for tag in tags]
     texts += [str(link.get("title") or "") for link in own_links]
-    texts += [str(img.get("alt") or "") for img in card.find_all("img")]
-    names = [_clean_product_name(re.sub(r"\s+", " ", text)) for text in texts]
+    alts = [
+        _ALT_NAME_RE.sub(r"\1", str(img.get("alt") or "")) for img in card.find_all(_IMAGE_TAGS)
+    ]
+    names = [_clean_product_name(re.sub(r"\s+", " ", text)) for text in texts + alts]
+    alts = names[len(texts) :]
     # 先挑只有品名的，都带价格时再把后面的价格去掉
     for name in [n for n in names if not PRICE_RE.search(n)] + [_NAME_TAIL_RE.sub("", n) for n in names]:
         if len(name) >= 4 and not _NOT_NAME_RE.search(name):
-            return name
+            # 品名前面多写了厂商或作品名（Bic Camera、CyStore），图片说明里只有品名
+            return next((alt for alt in alts if len(alt) >= 8 and name.endswith(f" {alt}")), name)
     return ""
 
 
 def _card_image(card: Tag, own_links: list[Tag], page_url: str) -> str:
     # 链接里面的图是商品图，外面的常常是「予約」「限定」这类小图标
-    for img in [img for box in (*own_links, card) for img in box.find_all("img")]:
+    for img in [img for box in (*own_links, card) for img in box.find_all(_IMAGE_TAGS)]:
         for attr in _IMAGE_ATTRS:
             src = str(img.get(attr) or "").strip()
             if src and not _PLACEHOLDER_RE.search(src) and not _is_generic_site_image(src):
@@ -209,17 +234,17 @@ def _guess_page_url(soup: BeautifulSoup, html: str) -> str:
     """粘贴的列表页没写自己的网址时，用页面里指向最多的商品链接所在的网站。
 
     MakeShop 的店站内链接都不带域名，从图片服务器上的店铺编号认。
+    animate、プレミアムバンダイ 的商品链接不带域名，看导航里的完整链接指向哪家认识的店。
     """
-    hosts: Counter[str] = Counter()
-    for anchor in soup.find_all("a", href=True):
-        href = str(anchor["href"])
-        if href.startswith("http") and product_id_in_link(href):
-            parts = urlparse(href)
-            hosts[f"{parts.scheme}://{parts.netloc}/"] += 1
-    if hosts:
-        return hosts.most_common(1)[0][0]
+    links = [str(a["href"]) for a in soup.find_all("a", href=re.compile("^https?://"))]
+    products = Counter(urljoin(link, "/") for link in links if product_id_in_link(link))
+    if products:
+        return products.most_common(1)[0][0]
     shop = makeshop_shop_in(html) if "makeshop" in html.lower() else None
-    return shop["base"] if shop else ""
+    if shop:
+        return shop["base"]
+    site, count = next(iter(Counter(urljoin(link, "/") for link in links).most_common(1)), ("", 0))
+    return site if count >= 5 and is_known_shop(site) else ""
 
 
 def parse_listing_html(html: str, page_url: str = "") -> list[dict[str, Any]]:

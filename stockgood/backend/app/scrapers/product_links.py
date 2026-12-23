@@ -22,11 +22,13 @@ _PRODUCT_LINKS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     ("felissimo.co.jp", re.compile(r"^/[\w-]+/(\d{6})\.html")),
     ("sofmap.com", re.compile(r"product_detail(?:_sp)?\.aspx\?(?:.*&)?sku=(\d+)", re.I)),
-    ("cystore.com", re.compile(r"ProductDetail\.aspx\?(?:.*&)?pid=([\w-]+)", re.I)),
+    # 找不到商品时转到 /Form/Error.aspx?404;…/ProductDetail.aspx?pid=…，那不是商品页
+    ("cystore.com", re.compile(r"^[^?]*ProductDetail\.aspx\?(?:.*&)?pid=([\w-]+)", re.I)),
     ("amiami.jp", re.compile(r"/detail/detail\?(?:.*&)?[sg]code=([\w-]+)")),
     ("1999.co.jp", re.compile(r"^/(?:eng/)?(\d{8})$")),
     ("hmv.co.jp", re.compile(r"^/product/detail/(\d+)|/item_[^/]*_(\d+)$")),
-    ("zozo.jp", re.compile(r"/goods(?:-sale)?/(\d+)")),
+    # did 是颜色和尺码。列表页上同一商品的几个颜色各是一件
+    ("zozo.jp", re.compile(r"/goods(?:-sale)?/(\d+(?:/\?did=\d+)?)")),
     ("p-bandai.jp", re.compile(r"^/item/item-(\d+)")),
     ("biccamera.com", re.compile(r"^/bc/item/(\d+)")),
     ("mitsui-shopping-park.com", re.compile(r"^/ec/p(?:roduct)?/(\w+)")),
@@ -65,6 +67,8 @@ _KNOWN_SHOPS = (
     "asobistore.jp",
     "yostar.co.jp",
     "starfolio.co.jp",
+    # STORES 的店都是 {店名}.stores.jp
+    "stores.jp",
 )
 _SHOPIFY_RE = re.compile(r"/products/(?!(?:detail|list|title)/?$)([^/.]+)/?$")
 _SHOPIFY_COLLECTION_RE = re.compile(r"/collections/[^/]+(?=/products/)")
@@ -125,8 +129,7 @@ def clean_product_url(url: str) -> str:
         query = [(k, v) for k, v in parse_qsl(parts.query) if not _SHOPIFY_TRACKING_RE.fullmatch(k)]
         path = _SHOPIFY_COLLECTION_RE.sub("", parts.path)
         return f"{base}{path}" + (f"?{urlencode(query)}" if query else "")
-    if not product_id or host == "zozo.jp":
-        # zozo 的 ?did= 是颜色和尺寸，不能去
+    if not product_id:
         return url
     if host == "hmv.co.jp":
         return f"{base}/product/detail/{product_id}"
@@ -134,5 +137,16 @@ def clean_product_url(url: str) -> str:
     if makeshop:
         kind = "shopdetail" if host in _SHOPDETAIL_HOSTS else makeshop.group(1).lower()
         return f"{base}/{kind}/{product_id}{'/' if kind == 'shopdetail' else ''}"
-    kept = [(k, v) for k, v in parse_qsl(parts.query) if k.lower() in _ID_PARAMS and v == product_id]
-    return f"{base}{parts.path}" + (f"?{urlencode(kept)}" if kept else "")
+    kept = [
+        (k, v)
+        for k, v in parse_qsl(parts.query)
+        if (k == "did" and host == "zozo.jp") or (k.lower() in _ID_PARAMS and v == product_id)
+    ]
+    path = parts.path
+    if path.startswith("/pn/"):
+        # animate、gamers 的订单页和列表页把空格写成 +，商品页写成 %20
+        path = path.replace("%20", "+")
+    elif host == "zozo.jp":
+        # 打折时商品页会转到 /goods-sale/，订单里是 /goods/
+        path = path.replace("/goods-sale/", "/goods/")
+    return f"{base}{path}" + (f"?{urlencode(kept)}" if kept else "")

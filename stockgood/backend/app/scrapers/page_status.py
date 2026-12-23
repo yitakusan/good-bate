@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import html as html_lib
 import re
 from urllib.parse import urlparse
 
@@ -15,6 +16,7 @@ ELEMENTS_HINT = (
     "在浏览器里按 F12，在 Elements 里右键最上面的 <html>，"
     "选 Copy → Copy outerHTML，再粘贴到抓取框。"
 )
+TRANSLATED_HINT = "请关掉浏览器的翻译，再复制一次。"
 
 _LINK_RE = re.compile(r"https?://\S+", re.I)
 _HOST_RE = re.compile(r"(?:[\w-]+\.)+[a-z]{2,}", re.I)
@@ -31,6 +33,15 @@ _MEMBER_PATH_RE = re.compile(
     r"/(?:cart|mypage|login|checkouts?|account|orders?|order_?history|customer)(?:[/._]|$)", re.I
 )
 _ORDER_HEADING_RE = re.compile(r"注文履歴|購入履歴|注文詳細|ご?注文内容|注文番号|注文情報")
+# WOVN.io：网站自己按浏览器语言翻译（プレミアムバンダイ），原文留在注释和 data- 属性里
+_WOVN_TEXT_RE = re.compile(r"<!--wovn-src:(.*?)-->[^<]*", re.S)
+_WOVN_ATTR_RE = re.compile(
+    r"\s([\w-]+)=\"[^\"<>]*\"([^<>]*?)\sdata-wovn-src:-original-\1=\"([^\"]*)\""
+)
+# Edge、Chrome 自带的翻译，原文已经不在页面里
+_BROWSER_TRANSLATED_RE = re.compile(
+    r"_istranslated=|_msthash=|<html[^>]*class=[\"'][^\"'>]*\btranslated-(?:ltr|rtl)\b", re.I
+)
 
 
 def is_site_address(url: str) -> bool:
@@ -54,6 +65,18 @@ def clean_link(text: str) -> str:
             "整页源代码请直接粘贴到抓取框。"
         )
     return url.split("#")[0]
+
+
+def undo_site_translation(html: str) -> str:
+    """网站自己翻成中文的页面 → 还原成日文。没翻译过的原样返回。"""
+    if "wovn-src:" not in html:
+        return html
+    html = _WOVN_TEXT_RE.sub(lambda m: html_lib.escape(m.group(1), quote=False), html)
+    return _WOVN_ATTR_RE.sub(r' \1="\3"\2', html)
+
+
+def is_browser_translated(html: str) -> bool:
+    return bool(_BROWSER_TRANSLATED_RE.search(html or ""))
 
 
 def visible_text(html: str) -> str:
@@ -127,6 +150,8 @@ def looks_like_order_page(headings: str) -> bool:
 def unreadable_message(url: str, html: str, *, pasted: bool) -> str:
     """页面拿到了，但里面没有商品。"""
     shop = shop_host(url) or "这个页面"
+    if pasted and is_browser_translated(html):
+        return f"这一页被浏览器翻译过，价格和品名都不是原文，认不出商品。{TRANSLATED_HINT}"
     if len(visible_text(html)) < 40:
         if pasted:
             return f"粘贴的源代码里没有商品内容，这个网站靠脚本加载。请{ELEMENTS_HINT}"

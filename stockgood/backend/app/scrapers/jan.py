@@ -28,7 +28,8 @@ _LABELED_JAN_RE = re.compile(
     r"|EAN(?:-?13|-?8)?"
     r")"
     r"\s*[:：]?\s*"
-    r"([0-9][0-9\-\s]{6,20}[0-9])",
+    # 条码后面隔着空格还有别的数字时，只取连着的 13 位
+    r"(\d{13}(?!\d)|[0-9][0-9\-\s]{6,20}[0-9])",
     re.IGNORECASE,
 )
 
@@ -167,6 +168,19 @@ def extract_jan_from_keywords(soup: BeautifulSoup) -> Optional[str]:
     return found.pop() if len(found) == 1 else None
 
 
+_STOCK_NUMBER_RE = re.compile(r'"goodsStkNo"\s*:\s*"(\d{13})"')
+
+
+def extract_jan_from_stock_number(html: str) -> Optional[str]:
+    """Bic Camera 的商品页上看不到条码，只写在脚本里。只有一个时才算。"""
+    found = {
+        jan
+        for code in _STOCK_NUMBER_RE.findall(html or "")
+        if (jan := canonicalize_jan(code, require_jp_prefix=True))
+    }
+    return found.pop() if len(found) == 1 else None
+
+
 def extract_jan_from_labeled_text(text: str) -> Optional[str]:
     candidates = [m.group(1) for m in _LABELED_JAN_RE.finditer(text or "")]
     return _pick_best(candidates)
@@ -230,6 +244,7 @@ def extract_jan_from_html(html: str, soup: Optional[BeautifulSoup] = None) -> Op
       2) Labeled table / definition list rows
       3) Labeled text patterns (JANコード：…)
       4) meta keywords, only when it holds exactly one JAN
+      5) the stock number in Bic Camera's page script
     Never picks unlabeled bare 13-digit runs (avoids analytics IDs).
     """
     soup = soup or BeautifulSoup(html or "", "html.parser")
@@ -239,6 +254,7 @@ def extract_jan_from_html(html: str, soup: Optional[BeautifulSoup] = None) -> Op
         lambda: extract_jan_from_definition_lists(soup),
         lambda: extract_jan_from_labeled_text(soup.get_text(" ", strip=True)),
         lambda: extract_jan_from_keywords(soup),
+        lambda: extract_jan_from_stock_number(html),
     ):
         try:
             found = getter()
@@ -273,6 +289,7 @@ _JAN_IN_IMAGE_RE = re.compile(r"(?<!\d)(\d{13})(?!\d)")
 
 
 def jan_in_image(image_url: str) -> str:
-    """有的店页面上不写条码，但商品图的文件名就是条码（movic、アソビストア、ソフマップ）。"""
-    found = _JAN_IN_IMAGE_RE.search(urlparse(image_url or "").path)
+    """有的店页面上不写条码，但商品图的文件名就是条码（movic、アソビストア、ソフマップ、animate）。"""
+    parts = urlparse(image_url or "")
+    found = _JAN_IN_IMAGE_RE.search(f"{parts.path}?{parts.query}")
     return (canonicalize_jan(found.group(1), require_jp_prefix=True) or "") if found else ""

@@ -162,18 +162,12 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 
 ### 5.1 站点专用 (httpx 往往过不了墙, 或网页是空壳)
 
-1. **STORES** `*.stores.jp` 且 URL 能抽出 `/items/{id}`  
-   本机 `curl` 拉 SSR HTML (`scrape_stores_product`), 与 1999 同策略。httpx 常 403。失败提示改贴源代码。
-
-2. **Yostar / StarFolio** `/products/detail/{id}`  
+1. **Yostar / StarFolio** `/products/detail/{id}`  
    不抓 HTML, 调 `POST /ecshop-api/api/v1/product/detail` (`product_id` 为 int)。价取 `sku[].price`。
 
-3. **HobbySearch** `1999.co.jp`  
-   `curl.exe` 拉 HTML; 解析販売価格 / JANコード / 発売日。不要用メーカー希望小売価格。Cloudflare challenge 则失败。
+2. **要登录的页面**: 链接是购物车、会员、订单页时, 直接提示改贴源代码。
 
-4. **要登录的页面**: 链接是购物车、会员、订单页时, 直接提示改贴源代码。
-
-5. **ufotable** `/product/detail/{id}`: 调网站自己的公开商品接口 (`ufotable.py`)。
+3. **ufotable** `/product/detail/{id}`: 调网站自己的公开商品接口 (`ufotable.py`)。
 
 ### 5.2 Shopify 接口
 
@@ -195,6 +189,8 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 
 请求头: 桌面 Chrome UA + `Accept-Language: ja,en;q=0.8,zh;q=0.7`。HMV / Bic Camera 最多 3 次、间隔递增。网站标的编码是 Shift_JIS / EUC-JP 时按带扩展字的版本解码, 否则「髙」「①」「Ⅱ」会变成乱码。读取规则见第 7 节。
 
+`1999.co.jp` 的链接和 STORES 的商品链接常拒绝 httpx, 改用系统自带的 curl 打开 (`curl_fetch.py`, Windows: `curl.exe`), 同样带回状态码和最后到达的网址, 所以下架、拒绝、转到首页也按下表提示。
+
 抓不到时写明原因和下一步 (`page_status.py`):
 
 | 情况 | 提示 |
@@ -214,6 +210,8 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 
 ## 6. 粘贴解析: `scrape_html_document`
 
+先还原网站自己做的翻译 (`undo_site_translation`): プレミアムバンダイ 用 WOVN.io 按浏览器语言把网页翻成中文, 原文留在 `<!--wovn-src:...-->` 和 `data-wovn-src:-original-*` 里。浏览器自带的翻译 (Edge、Chrome) 不留原文, 只能提醒关掉翻译再复制。
+
 **顺序即优先级**: 先识别订单页/JSON, 避免注文 HTML 落到单品解析。缺 `ip` 时用品名补猜。识别条件必须是订单页独有的标记: 店名、价格、「注文番号」这几个字在商品页上也会出现。
 
 | 顺序 | 识别 | 解析 |
@@ -222,7 +220,7 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 | 2 | STORES 購入詳細 HTML (`.order_history_item`) | 行小计 ÷ 数量 |
 | 3 | STORES マイページ SPA 空壳 | 报错, 引导 Elements / Network JSON |
 | 4 | STORES 注文 JSON (`/web/customers/orders/{id}`) | 同上口径 |
-| 5 | STORES 商品 SSR HTML | 单件 |
+| 5 | STORES 商品页和列表页 | 交给 `page.read_pasted_page`, 与第 38 步相同 |
 | 6 | Yostar ご注文履歴已渲染 HTML (`.delivery-item`) | 单价 `.price-single`，数量 xN；送料；不读邮件重复行 |
 | 7 | Yostar `#app` SPA 空壳 | 报错 |
 | 8 | Yostar 注文 JSON `/api/v1/order/detail` | 多行 |
@@ -270,7 +268,7 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 | 页面 | 怎么认 |
 |------|--------|
 | 商品页 | 网址是商品链接 (`product_links.py` 记着各建站系统的写法); 网址认不出时, 页面自己标明是单个商品 (`og:type`、只有一个有价格的 JSON-LD Product、MakeShop 价格标记) |
-| 列表页 | 其余页面里, 同一种容器下带价格的商品卡片有 2 件以上 (`listing.py`) |
+| 列表页 | 其余页面里, 同一种容器下带价格的商品卡片有 2 件以上 (`listing.py`)。页面没写自己的网址时, 看商品链接或导航里的完整链接指向哪家店 |
 | 都不是 | 报错。首页、分类页、购物车不会再变成「一件商品」 |
 
 `product_links.py`: 一家店用的建站系统已经在 `_PRODUCT_LINKS` 里时, 把域名加进 `_KNOWN_SHOPS`; 否则加一行域名和写法。
@@ -283,17 +281,20 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 
 1. 品名: JSON-LD `name` → `h1` (跳过写成 h1 的店名) → `<title>` → `og:title` (会去掉站点后缀噪音)
 2. 主图: 页面画廊优先 (避免 JSON-LD 小图 / 全站 og:image logo)
-3. 价格: JSON-LD `offers.price` → `_parse_price_from_page`  
+3. 价格: JSON-LD `offers.price` → `_parse_price_from_page`。`offers` 里只写了库存、没写价格时 (あみあみ 卖完的商品) 留空, 页面上的金额是别的商品的  
    优先 `#selling_price`, 再若干常见价节点, 最后全文。**税抜和税込并列时取税込**; 標準価格、定価旁边还有售价时取售价; 跳过「以上で送料無料」一类门槛
-4. ZOZO: shop 用 slug; 无图时用 `c.imgz.jp/{后三位}/{gid}/{gid}_{色}_d_500.jpg`
+4. ZOZO (`parse_zozo_product_html` 没读到时): shop 用 slug; 无图时用 `c.imgz.jp/{后三位}/{gid}/{gid}_{色}_d_500.jpg`
 
 读到的内容缺价格、JAN、发货时间时, `message` 写明「没读到: ...」。
 
 ### 7.2 列表页 (`listing.py`)
 
-不按店写规则: 找出页面上所有商品链接, 每个商品取「只含它自己」的最大一块作卡片, 带价格的卡片最多的那一组就是列表; 侧栏、页脚、最近浏览不要。
+不按店写规则: 找出页面上所有商品链接, 每个商品取「只含它自己」的最大一块作卡片, 带价格的卡片最多的那一组就是列表; 侧栏、页脚、最近浏览不要。一个列表分成几段时 (プレミアムバンダイ 的新着按日期分), 各段都要。
 
-- 只读这一页, 最多 120 件, 不自动翻页; 每行 `needs_choice=true`
+- 只读这一页, 最多 300 件, 不自动翻页; 每行 `needs_choice=true`
+- 搜索页在子域名上时 (search.p-bandai.jp), 店名和链接仍用主域名
+- 品名前面多写了厂商或作品名时 (Bic Camera、CyStore), 用图片说明里的品名; ZOZO 的卡片上没有品名, 只在图片说明里
+- 品名被网站截短成「...」的 (プレミアムバンダイ), 提示里写明有几件
 - 打折的商品取现在的价格, 不取划掉的原价
 - 列表页常常不写 JAN 和发货时间, 没有就留空, 需要时再单独抓那个商品的链接
 - 靠脚本加载的列表读不到: canime 搜索、&mall 店铺页、EDITH、ufotable、Yostar、chara-pic 分类页
@@ -309,13 +310,14 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 3. `dt/dd`、`th/td` 标注「JANコード」
 4. meta `keywords` 里只有一个 JAN 时 (ホビーストック)
 5. 正文 `JANコード：…`
-6. 只有一个款式时, 主图文件名就是 JAN (movic、アソビストア、sofmap)
+6. 页面脚本里的 `goodsStkNo` (Bic Camera), 只有一个时才算
+7. 只有一个款式时, 主图文件名就是 JAN (movic、アソビストア、sofmap、animate)
 
 **不扫**无标注的 13 位数字 (避免统计 ID、BASE 页面噪音)。Shopify 变体 `sku` 只有校验通过才当 JAN。
 
 ### 7.4 发售与发货时间 (`release_text.py`)
 
-各站共用。标签和日期同一行、标签单独一行、日期在前 (「3月下旬以降順次発送」)、一段时间 (取开始) 都认。没写年份时取离今天最近的那一年。販売期間、予約期間、受注締切、開催期間 不是发货时间, 不取。
+各站共用。标签和日期同一行、标签单独一行、日期在前 (「3月下旬以降順次発送」)、一段时间 (取开始) 都认。没写年份时取离今天最近的那一年, 「26年07月」是 2026 年。販売期間、予約期間、受注締切、開催期間 不是发货时间, 不取; 「12月25日(金)にお届け」是现货下单后的送达日, 也不取。
 
 商品页的取值顺序: 品名里写的 → JSON-LD `releaseDate` → 页面文字。HMV 的页面文字里还有别的版本和新闻的日期。
 
@@ -345,9 +347,12 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 | 页 | 用法 |
 |----|------|
 | 商品页 URL | 常被 Akamai 403, 引导粘贴 Ctrl+U |
-| 商品 HTML | 落入通用解析; 可用 CDN 补图 |
+| 商品 HTML | `parse_zozo_product_html`: 每个颜色、尺码各一行 |
+| 列表页 HTML | 按 7.2 读, 同一商品的几个颜色各是一件 |
 | **注文内容の詳細 HTML** | 首选导入路径 |
 | 注文履歴列表 | 拒绝, 必须进详情 |
+
+商品页: 每个颜色和尺码是一条 JSON-LD Product (`sku` 就是 did)。尺码和预约商品的お届け时间只写在 `#__NEXT_DATA__` 的 `goodsShelfInfo.shelves` 里, 按 did 对上; 时间是具体的一天, 按页面的写法换成上中下旬。品名 (`品名（颜色 / 尺码）`) 和链接 (`/goods/{gid}/?did={did}`) 与注文行写法相同, 打折时的 `/goods-sale/` 也换回 `/goods/`。页面上没有 JAN。卖完撤下的商品会转到「売り切れなどの理由により表示しておりません」, 报「可能已下架」。
 
 注文行: `.thumbDetail` / `.itemName` / `.colorName` / `.priceNum` / 数量。`source_url` = `/shop/{slug}/goods/{gid}/?did={did}`。品名附颜色。**后端不分色合并; 前端键必须含 did。** 运费/实付从详情表头解析。注文页通常无 JAN。
 
@@ -378,13 +383,13 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 
 ### 8.6 cystore.com (`cystore.py`)
 
-購入履歴詳細 `.cartitem`。商品 id 常从图片路径来。订单页通常无 JAN。合并 pid。有送料与注文番号。商品链接会被网站拒绝, 要贴商品页源代码。
+購入履歴詳細 `.cartitem`。商品 id 常从图片路径来。订单页通常无 JAN。合并 pid。有送料与注文番号。商品链接会被网站拒绝, 要贴商品页源代码。商品页的 pid 就是 JAN。找不到商品时转到 `/Form/Error.aspx?404;…ProductDetail.aspx?pid=…`, 网址里也有 pid, 但不是商品页。
 
 ### 8.7 animate-onlineshop.jp (`animate.py`)
 
 给 AI 的完整说明：[`docs/ORDER_IMPORT_ANIMATE.md`](ORDER_IMPORT_ANIMATE.md)。
 
-マイページ注文履歴 `.order_item`。链接 `/pd/{id}/`。行内「円」多为 **小计**, `unit_cost = 小计 ÷ 点数`。class 含 privilege/tokuten 或特典标题的块 **跳过**。JAN 只取商品图 `image={JAN}_...jpg`，且须通过校验位。ゲーマーズ（`tc-gamers` / `gamers.co.jp`）不走这里。商品链接常被转到排队页, 要贴商品页源代码。
+マイページ注文履歴 `.order_item`。链接 `/pd/{id}/`。行内「円」多为 **小计**, `unit_cost = 小计 ÷ 点数`。class 含 privilege/tokuten 或特典标题的块 **跳过**。JAN 只取商品图 `image={JAN}_...jpg`，且须通过校验位。ゲーマーズ（`tc-gamers` / `gamers.co.jp`）不走这里。商品链接常被转到排队页, 要贴商品页源代码。链接 `/pn/{品名}/pd/{id}/` 里的空格, 订单页和列表页写成 `+`, 商品页写成 `%20`, 统一成 `+` (gamers 相同), 否则订单和商品页的条码对不上。列表页的图片网址 `?image={JAN}_…` 里有条码。
 
 ### 8.7b gamers.co.jp (`gamers.py`)
 
@@ -421,8 +426,9 @@ SPA + `ecshop-api`。Ctrl+U 只有 `#app` 空壳, **不能**当商品/注文解�
 
 | 输入 | 行为 |
 |------|------|
-| `/items/{id}` URL | curl SSR; `h1.item_name` / `product:price:amount` / `p.item_price` |
+| `/items/{id}` URL | curl 打开; `h1.item_name` / `product:price:amount` / `p.item_price` |
 | 商品页源代码 | 同字段 |
+| 店铺首页、分类页 | 按 7.2 读, 图片在 `<st-lazy-image>` 里 |
 | 購入詳細已渲染 HTML | `.order_history_item`; `order_sales_payment_num` 为小计, 单价 = 小计 ÷ 数量 |
 | Network `/web/customers/orders/{id}` JSON | `deliveries[].items` 或 `items`; 同样小计 ÷ 数量 |
 | Captcha / マイページ空壳 | 明确报错 |
@@ -444,7 +450,7 @@ miraithings.com 用 `miraithings.py`: 价必须用 **`p.item-price` 第一个 sp
 
 ### 8.15 1999.co.jp HobbySearch (`hobbysearch.py`)
 
-URL + curl, 常被 Cloudflare 拦下, 拦下时贴商品页源代码。販売価格、`dl.c-spec` 的 JANコード / シリーズタイトル / 発売日。
+URL + curl, 常被 Cloudflare 拦下, 拦下时贴网页源代码。`parse_1999_html`: 販売価格 (不要用メーカー希望小売価格)、`dl.c-spec` 的 JANコード / シリーズタイトル / 発売日。`/list/…` 这类列表页按 7.2 读。没有这个编号时网站转到首页, 报「没有打开这个页面」。
 
 ### 8.16 Yahoo!ショッピング (`yahoo_shopping.py`)
 
@@ -472,7 +478,7 @@ URL + curl, 常被 Cloudflare 拦下, 拦下时贴商品页源代码。販売価
 
 ### 8.21 HMV / Bic Camera (`hmv.py` / `biccamera.py`)
 
-走通用规则。检测空壳 / 等候页后重试。批量抓取前端拉长间隔。HMV 的发售日取 JSON-LD `releaseDate`, 页面文字里有别的版本和新闻的日期。HMV 仍失败则提示 1–2 分钟后再试; Bic Camera 常常不回应自动访问, 提示粘贴源代码。
+走通用规则。检测空壳 / 等候页后重试。批量抓取前端拉长间隔。HMV 的发售日取 JSON-LD `releaseDate`, 页面文字里有别的版本和新闻的日期。HMV 仍失败则提示 1–2 分钟后再试; Bic Camera 常常不回应自动访问, 提示粘贴源代码。Bic Camera 的 JAN 只写在页面脚本的 `goodsStkNo` 里; 发售日取「メーカー発売日」, 「12月25日(金)お届け」是现货的送达日。
 
 ### 8.22 edith-online.com (`edith.py`)
 
@@ -484,7 +490,10 @@ URL + curl, 常被 Cloudflare 拦下, 拦下时贴商品页源代码。販売価
 
 ### 8.24 只能粘贴源代码的店
 
-tohoentertainmentonline.com、p-bandai.jp、amiami.jp、cystore.com、zozo.jp 会拒绝自动访问; animate、*.stores.jp、1999.co.jp、biccamera.com 时常拒绝。粘贴商品页源代码后, STORES 和 1999 用各自的解析, 其余按通用规则读 (第 7 节)。
+tohoentertainmentonline.com、p-bandai.jp、amiami.jp、cystore.com、zozo.jp 会拒绝自动访问; animate、*.stores.jp、1999.co.jp、biccamera.com 时常拒绝。粘贴源代码后, 商品页和列表页都按第 7 节读, ZOZO、STORES 和 1999 的商品页有自己的解析。这 9 家的商品页和 8 家的列表页在浏览器里核对过 (2026-12-24), あみあみ 的列表页弹出安全检查, 没有核对。
+
+- p-bandai.jp: 发货时间取「発送日」。新着页按日期分成几段, 都读。网页会按浏览器语言翻成中文, 自动还原 (第 6 节开头)
+- amiami.jp: 标题后面的「-amiami.jp-あみあみオンライン本店-」去掉。卖完的商品没有价格, 留空。发售日写成「26年07月」
 
 ---
 
@@ -511,16 +520,17 @@ tohoentertainmentonline.com、p-bandai.jp、amiami.jp、cystore.com、zozo.jp �
 ## 11. 已知限制与踩坑
 
 1. **服务端不是浏览器**: 无登录态、少 cookie、不跑 JS。需登录的注文必须用户粘贴。
-2. **Cloudflare / Akamai**: STORES 与 1999 用本机 curl 碰运气; ZOZO 商品 URL 基本放弃, 改粘贴。
+2. **Cloudflare / Akamai**: STORES 的商品链接与 1999 用本机 curl 碰运气; ZOZO 商品 URL 基本放弃, 改粘贴。
 3. **SPA**: Yostar、STORES マイページ Ctrl+U 是空壳。
 4. **&mall もっと見る**: 必须 Elements 或 Network JSON, 不要用「查看网页源代码」。靠脚本加载的列表页 (7.2) 也读不到, 请贴单个商品的链接。
 5. **ZOZO 分色**: 丢掉 `?did=` 会把不同色合成一行。
 6. **单价口径不统一**: 有的站是标价, 有的是小计÷数量 (animate / STORES)。Bushiroad 要加税, MakeShop 订单看小计有没有标税込。
 7. **JAN 经常缺**: 多数注文页没有; 设计是再抓商品页回填。通用提取故意不做「页面上任意 13 位数字」。
 8. **同一链接有几个款式**: 每款一行, 不自动勾选。要认是哪一款, 看 `?variant=` / `?did=` 或品名, 不能只看链接, 也不能拿别的款式的条码来补。
-9. **Shopify 一次最多 250 个商品**, 其中最多查 60 个的 JAN; 其他店的列表页一次一页、最多 120 件。
+9. **Shopify 一次最多 250 个商品**, 其中最多查 60 个的 JAN; 其他店的列表页一次一页、最多 300 件。
 10. **IP 是猜的**, 导入前应看一眼。
-11. **STORES 的自有域名** (例如 internetangel.shop) 不走 `storesjp.py` 的 curl, 直接读网页, 被拒绝时提示粘贴源代码。
+11. **STORES 的自有域名** (例如 internetangel.shop) 不走 curl, 直接读网页, 被拒绝时提示粘贴源代码。
+12. **浏览器翻译过的网页** 价格会变成「日元」, 认不出来, 提示里会请用户关掉翻译再复制。
 
 ---
 
@@ -531,7 +541,8 @@ backend/app/scrapers/preview.py     # 引擎: scrape_url / scrape_html_document 
 backend/app/scrapers/page.py        # 读网页: 分清商品页和列表页, 各店商品页解析的登记表 _PARSERS
 backend/app/scrapers/listing.py     # 列表页
 backend/app/scrapers/product_links.py  # 各店商品链接的写法, 去掉链接的尾巴
-backend/app/scrapers/page_status.py # 抓不到时的原因和下一步
+backend/app/scrapers/page_status.py # 抓不到时的原因和下一步, 还原网站自己的翻译
+backend/app/scrapers/curl_fetch.py  # 用系统 curl 打开 1999 和 STORES 的商品页
 backend/app/scrapers/release_text.py # 从文字里读发售和发货时间
 backend/app/scrapers/jan.py         # JAN 校验与提取
 backend/app/scrapers/{站点}.py      # 各站 is_* / parse_*
@@ -552,6 +563,8 @@ frontend/src/scrapeDelay.ts
 | 文件 | 覆盖 |
 |------|------|
 | `backend/tests/test_scrape_product_pages.py` | 各店商品页: 价格、款式、条码、图片、IP |
+| `backend/tests/test_scrape_refusing_shops.py` | 拒绝自动访问的 9 家店: 商品页、列表页、已下架 |
+| `backend/tests/test_scrape_curl.py` | curl 带回的状态码和最后到达的网址 |
 | `backend/tests/test_scrape_shopify.py` | Shopify 单品、款式、系列、全店、粘贴 |
 | `backend/tests/test_scrape_lists.py` | 列表页 |
 | `backend/tests/test_scrape_links.py` | 商品链接的写法、去尾巴 |

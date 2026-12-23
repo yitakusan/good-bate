@@ -6,7 +6,7 @@ import asyncio
 import unittest
 from pathlib import Path
 
-from app.scrapers.preview import scrape_html_document
+from app.scrapers.preview import scrape_html_document, scrape_url
 from app.scrapers.storesjp import (
     is_stores_mypage_order_shell_html,
     is_stores_order_detail_html,
@@ -17,7 +17,6 @@ from app.scrapers.storesjp import (
     parse_stores_order_detail_html,
     parse_stores_order_json,
     parse_stores_product_html,
-    scrape_stores_product,
 )
 
 TEMPLATES = Path(__file__).resolve().parent / "app" / "scrapers" / "templates"
@@ -36,8 +35,9 @@ class StoresJpScraperTests(unittest.TestCase):
     def test_live_curl_product_url(self) -> None:
         """Live: curl should bypass Cloudflare where httpx cannot."""
         url = "https://shibuyatsutaya.stores.jp/items/6a22862e9d5f2b0605ba1eca"
-        product = asyncio.run(scrape_stores_product(url))
-        if product is None:
+        try:
+            product = asyncio.run(scrape_url(url))["products"][0]
+        except ValueError:
             self.skipTest("STORES curl fetch blocked in this environment")
         self.assertIn("缶バッジ", product["name"])
         self.assertEqual(product["unit_cost"], 2750.0)
@@ -105,7 +105,7 @@ class StoresJpScraperTests(unittest.TestCase):
         result = asyncio.run(scrape_html_document(html))
         self.assertEqual(len(result["products"]), 1)
         self.assertEqual(result["products"][0]["unit_cost"], 2750.0)
-        self.assertIn("STORES", result["message"])
+        self.assertIn("shibuyatsutaya.stores.jp", result["message"])
 
     def test_scrape_html_document_order_json(self) -> None:
         raw = ORDER_JSON_FIXTURE.read_text(encoding="utf-8")

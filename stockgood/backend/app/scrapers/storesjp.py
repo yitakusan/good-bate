@@ -1,7 +1,7 @@
 """STORES（*.stores.jp）商品页 / マイページ注文解析。
 
-商品页为 SSR（og / JSON-LD / h1.item_name）。httpx 常被 Cloudflare 403；
-Windows 下用 curl.exe 拉取通常可过。仍可粘贴浏览器「查看网页源代码」。
+商品页为 SSR（og / JSON-LD / h1.item_name）。httpx 常被 Cloudflare 403，
+所以商品页链接用 curl 打开（curl_fetch.py）；被拒绝时粘贴浏览器「查看网页源代码」。
 
 注文详情：
 1. 已渲染「購入詳細」HTML（含 .order_history_item）可直接粘贴 Elements 外层 HTML；
@@ -13,18 +13,14 @@ Windows 下用 curl.exe 拉取通常可过。仍可粘贴浏览器「查看网�
 
 from __future__ import annotations
 
-import asyncio
 import json
-import os
 import re
-import shutil
 from typing import Any, Optional
 from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 
 from app.scrapers.preview import (
-    HEADERS,
     _clean_product_name,
     _extract_release_from_text,
     _meta,
@@ -52,53 +48,6 @@ def is_stores_url(url: str) -> bool:
 def item_id_from_url(url: str) -> Optional[str]:
     m = _ITEM_ID_RE.search(urlparse(url).path or "")
     return m.group(1) if m else None
-
-
-def _fetch_stores_html_sync(url: str) -> Optional[str]:
-    """httpx 常 403；curl 在本机通常可过 Cloudflare。"""
-    import subprocess
-
-    curl = "curl.exe" if os.name == "nt" else "curl"
-    if not shutil.which(curl):
-        return None
-    try:
-        completed = subprocess.run(
-            [
-                curl,
-                "-sL",
-                "--max-time",
-                "40",
-                "-A",
-                HEADERS["User-Agent"],
-                "-H",
-                "Accept: text/html,application/xhtml+xml",
-                "-H",
-                f"Accept-Language: {HEADERS['Accept-Language']}",
-                url,
-            ],
-            capture_output=True,
-            timeout=45,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if completed.returncode != 0 or not completed.stdout:
-        return None
-    html = completed.stdout.decode("utf-8", errors="replace")
-    if is_stores_captcha_html(html):
-        return None
-    return html
-
-
-async def fetch_stores_html(url: str) -> Optional[str]:
-    return await asyncio.to_thread(_fetch_stores_html_sync, url)
-
-
-async def scrape_stores_product(url: str) -> Optional[dict[str, Any]]:
-    html = await fetch_stores_html(url)
-    if not html:
-        return None
-    return parse_stores_product_html(html, url)
 
 
 def is_stores_captcha_html(html: str) -> bool:

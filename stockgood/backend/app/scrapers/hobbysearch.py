@@ -5,10 +5,7 @@ Page template notes: see templates/1999.co.jp.md
 
 from __future__ import annotations
 
-import asyncio
-import os
 import re
-import shutil
 from typing import Any, Optional
 from urllib.parse import urljoin, urlparse
 
@@ -16,7 +13,6 @@ from bs4 import BeautifulSoup
 
 from app.scrapers.jan import canonicalize_jan, extract_jan_from_html
 from app.scrapers.preview import (
-    HEADERS,
     _clean_product_name,
     _extract_release_from_text,
     _guess_ip,
@@ -44,51 +40,6 @@ def product_id_from_url(url: str) -> Optional[str]:
 def _looks_like_cloudflare(html: str) -> bool:
     lower = html[:4000].lower()
     return any(marker in lower for marker in _CF_MARKERS)
-
-
-def _fetch_1999_html_sync(url: str) -> Optional[str]:
-    """
-    httpx is often blocked by Cloudflare on this host; curl usually works.
-
-    Use sync subprocess (via to_thread) — Windows uvicorn event loops often
-    raise empty NotImplementedError for asyncio.create_subprocess_exec.
-    """
-    import subprocess
-
-    curl = "curl.exe" if os.name == "nt" else "curl"
-    if not shutil.which(curl):
-        return None
-    try:
-        completed = subprocess.run(
-            [
-                curl,
-                "-sL",
-                "--max-time",
-                "40",
-                "-A",
-                HEADERS["User-Agent"],
-                "-H",
-                "Accept: text/html,application/xhtml+xml",
-                "-H",
-                f"Accept-Language: {HEADERS['Accept-Language']}",
-                url,
-            ],
-            capture_output=True,
-            timeout=45,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if completed.returncode != 0 or not completed.stdout:
-        return None
-    html = completed.stdout.decode("utf-8", errors="replace")
-    if _looks_like_cloudflare(html):
-        return None
-    return html
-
-
-async def fetch_1999_html(url: str) -> Optional[str]:
-    return await asyncio.to_thread(_fetch_1999_html_sync, url)
 
 
 def _clean_1999_name(name: str) -> str:
@@ -198,10 +149,3 @@ def parse_1999_html(html: str, page_url: str) -> Optional[dict[str, Any]]:
         search_text=" ".join(bit for bit in search_bits if bit),
         release_date=release_date,
     )
-
-
-async def scrape_1999_product(url: str) -> Optional[dict[str, Any]]:
-    html = await fetch_1999_html(url)
-    if not html:
-        return None
-    return parse_1999_html(html, url)

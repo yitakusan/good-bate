@@ -911,7 +911,8 @@ def _clean_product_name(name: str) -> str:
                 break
     if text in ("商品詳細", "商品详情"):
         return ""
-    return text
+    # 标题里「品名 -amiami.jp-あみあみオンライン本店-」
+    return re.sub(r"\s*-amiami\.jp-.*$", "", text)
 
 
 _SAVED_FROM_RE = re.compile(r"<!-- saved from url=\(\d+\)(https?://\S+) -->", re.I)
@@ -977,6 +978,19 @@ def _ld_price(ld: dict[str, Any]) -> Optional[float]:
     return _to_price(offers.get("price")) or _to_price(offers.get("lowPrice"))
 
 
+_LD_PRICE_KEYS = {"price", "lowprice", "highprice", "pricespecification", "offers"}
+
+
+def _ld_leaves_price_out(ld: dict[str, Any]) -> bool:
+    """卖完的商品有的店不写价格，只写库存状态（あみあみ）。这时页面上的金额都是别的商品的。"""
+    offers = ld.get("offers")
+    return (
+        isinstance(offers, dict)
+        and bool(offers)
+        and _LD_PRICE_KEYS.isdisjoint(key.lower() for key in offers)
+    )
+
+
 def _page_release(name: str, html: str, ld: dict[str, Any]) -> Optional[str]:
     """发售日 / 发货时间。HMV 的页面文字里还有别的版本和新闻的日期，所以先看结构化数据里写的。"""
     stated = re.match(r"20\d\d-\d\d-\d\d", str(ld.get("releaseDate") or "").replace("/", "-"))
@@ -1034,7 +1048,7 @@ def parse_product_html(html: str, page_url: str = "") -> Optional[dict[str, Any]
             image_url = ""
 
     unit_cost = _shopify_unit_cost(_ld_price(ld), page_url)
-    if unit_cost is None:
+    if unit_cost is None and not _ld_leaves_price_out(ld):
         unit_cost = _parse_price_from_page(soup, html)
 
     # ZOZO: shop slug + CDN image fallback when meta image missing.
@@ -1071,6 +1085,8 @@ def parse_product_html(html: str, page_url: str = "") -> Optional[dict[str, Any]
 
 
 async def scrape_html_document(html: str, source_url: str = "") -> dict[str, Any]:
+    from app.scrapers.page import read_pasted_page
+    from app.scrapers.page_status import undo_site_translation
     from app.scrapers.andmall import (
         detect_andmall_page_counts,
         is_andmall_order_history_html,
@@ -1124,7 +1140,6 @@ async def scrape_html_document(html: str, source_url: str = "") -> dict[str, Any
         looks_like_stores_order_json,
         parse_stores_order_detail_html,
         parse_stores_order_json,
-        parse_stores_product_html,
     )
     from app.scrapers.zozo import (
         gone_message,
@@ -1135,6 +1150,8 @@ async def scrape_html_document(html: str, source_url: str = "") -> dict[str, Any
         orders_to_scrape_products,
         parse_zozo_order_detail_html,
     )
+
+    html = undo_site_translation(html)
 
     # STORES（*.stores.jp）— product SSR HTML / rendered order detail / Network JSON / SPA shell.
     if is_stores_captcha_html(html):
@@ -1214,19 +1231,8 @@ async def scrape_html_document(html: str, source_url: str = "") -> dict[str, Any
             "order_total": total,
         }
     if is_stores_product_html(html):
-        product = parse_stores_product_html(html, source_url or "")
-        if not product or not product.get("name"):
-            raise ValueError(
-                "检测到 STORES 商品页 HTML，但未能解析出商品。"
-                "请确认复制的是商品详情「查看网页源代码」整页。"
-            )
-        if not product.get("ip"):
-            product["ip"] = _guess_ip(product.get("name") or "")
-        return {
-            "kind": "list",
-            "products": [product],
-            "message": "已从 STORES 商品页源代码解析 1 件，请核对后导入",
-        }
+        # 商品页和列表页都到这里，由 page.py 分辨。先处理，免得被后面的订单页规则误认
+        return await read_pasted_page(html, source_url)
 
     # shop.yostar.co.jp — rendered ご注文履歴, else SPA shell / Network JSON.
     if is_yostar_order_detail_html(html):
@@ -2301,8 +2307,6 @@ async def scrape_html_document(html: str, source_url: str = "") -> dict[str, Any
         }
 
     # 不是订单页：按商品页或列表页读，规则和直接抓链接一样
-    from app.scrapers.page import read_pasted_page
-
     return await read_pasted_page(html, source_url)
 
 
@@ -2319,28 +2323,11 @@ async def scrape_url(url: str) -> dict[str, Any]:
 
 
 async def _scrape_link(url: str) -> dict[str, Any]:
-    # HobbySearch / 1999.co.jp — dedicated parser (Cloudflare-hostile to httpx).
-    from app.scrapers.hobbysearch import is_1999_url, scrape_1999_product
     from app.scrapers.page import open_page, product_result, read_whole_page
-    from app.scrapers.page_status import PASTE_HINT, member_page_message
+    from app.scrapers.page_status import member_page_message
     from app.scrapers.product_links import is_known_shop, product_id_in_link
-    from app.scrapers.storesjp import (
-        is_stores_url,
-        item_id_from_url,
-        scrape_stores_product,
-    )
     from app.scrapers.ufotable import is_ufotable_product_url, scrape_ufotable_product
     from app.scrapers.yostar import is_yostar_url, scrape_yostar_product
-
-    if is_stores_url(url) and item_id_from_url(url):
-        # httpx 常被 Cloudflare 403；优先 curl（与 1999.co.jp 同策略）
-        product = await scrape_stores_product(url)
-        if product and product.get("name"):
-            return product_result([product], url)
-        raise ValueError(
-            "STORES（stores.jp）商品页抓取失败（Cloudflare 或网络）。"
-            "请在浏览器打开商品页→查看网页源代码→整页粘贴到抓取框。"
-        )
 
     if is_yostar_url(url) and "/products/detail/" in urlparse(url).path:
         products = await scrape_yostar_product(url)
@@ -2350,12 +2337,6 @@ async def _scrape_link(url: str) -> dict[str, Any]:
             "Yostar OFFICIAL SHOP 商品 API 抓取失败。"
             "请确认链接形如 https://shop.yostar.co.jp/products/detail/{id}，或改贴 Network 中 product/detail JSON。"
         )
-
-    if is_1999_url(url):
-        product = await scrape_1999_product(url)
-        if product:
-            return product_result([product], url)
-        raise ValueError(f"1999.co.jp 没有抓到，可能拒绝了自动访问。请{PASTE_HINT}")
 
     member_page = member_page_message(url)
     if member_page:

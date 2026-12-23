@@ -108,6 +108,16 @@ class ScrapeMessageTests(unittest.TestCase):
             with self.subTest(html[:60]), self.assertRaisesRegex(ValueError, "没有认出商品"):
                 paste(html)
 
+    def test_page_translated_by_the_browser(self) -> None:
+        cards = "".join(
+            f'<li><a href="https://p-bandai.jp/item/item-{n}/">变身腰带 {n}</a><p>3,960日元</p></li>' for n in (1, 2)
+        )
+        with self.assertRaisesRegex(ValueError, "被浏览器翻译过.*关掉浏览器的翻译"):
+            paste(f'<html class="translated-ltr" lang="zh-CN"><ul>{cards}</ul>{FILLER}</html>')
+        page = f"""<html><link rel="canonical" href="{PRODUCT}"><h1 _msthash="1">徽章</h1>
+            <p class="price">550円(税込)</p></html>"""
+        self.assertIn("品名可能不是原文", paste(page)["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

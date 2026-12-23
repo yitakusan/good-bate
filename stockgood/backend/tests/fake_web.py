@@ -40,7 +40,11 @@ def fake_web(pages: dict[str, Page]) -> Iterator[list[str]]:
     def client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
         return real_client(*args, **{**kwargs, "transport": httpx.MockTransport(answer)})
 
-    with patch("httpx.AsyncClient", client):
+    async def curl(url: str) -> httpx.Response:
+        async with client(follow_redirects=True) as web:
+            return await web.get(url)
+
+    with patch("httpx.AsyncClient", client), patch("app.scrapers.page.fetch_with_curl", curl):
         yield asked
 
 

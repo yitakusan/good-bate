@@ -1,17 +1,30 @@
 """ZOZOTOWN (zozo.jp) helpers.
 
 - Product pages: often Akamai-blocked for bots; paste HTML or classify blocked vs gone.
+  One row per colour and size, with the same name and link form as the order page.
 - Order detail pages: paste 「注文内容の詳細」 HTML to import lines + shipping.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Literal, Optional
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 from bs4 import BeautifulSoup, Tag
+
+from app.scrapers.preview import (
+    _clean_product_name,
+    _extract_release_from_text,
+    _first_json_ld_image,
+    _json_ld_products,
+    _ld_price,
+    _page_context,
+    _page_url_from_html,
+    _product_dict,
+)
 
 _GOODS_RE = re.compile(r"/goods(?:-sale)?/(\d{6,})(?:/|$|\?)", re.I)
 _GID_DID_RE = re.compile(r"[?&]gid=(\d+).*?[?&]did=(\d+)|[?&]did=(\d+).*?[?&]gid=(\d+)", re.I)
@@ -25,6 +38,7 @@ _GONE_MARKERS = (
     "取扱いを終了いたしました",
     "取扱いを終了しました",
     "販売を終了しました",
+    "売り切れなどの理由により表示しておりません",
     "ページが見つかりません",
     "指定されたページは存在しません",
     "goods not found",
@@ -182,6 +196,65 @@ def blocked_message(url: str = "") -> str:
 
 def gone_message(url: str = "") -> str:
     return fetch_failure_message("gone", url=url)
+
+
+# --- Product page HTML ---
+
+
+def _shelves(soup: BeautifulSoup) -> dict[str, dict[str, Any]]:
+    """did → 这个颜色和尺码的库存资料。尺码和予約のお届け时间只写在这里，结构化数据里没有。"""
+    tag = soup.find("script", id="__NEXT_DATA__")
+    try:
+        page = json.loads(tag.get_text())["props"]["pageProps"]["frontServerResult"]
+        return {str(shelf["goodsDetailId"]): shelf for shelf in page["goodsShelfInfo"]["shelves"]}
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return {}
+
+
+def _reserve_period(shelf: dict[str, Any]) -> Optional[str]:
+    """页面上写「お届け 2027年1月下旬」，资料里是 2027-01-25。"""
+    found = re.match(r"(20\d\d-\d\d)-(\d\d)", str(shelf.get("reserveDeliveryDatetime") or ""))
+    if not found:
+        return None
+    day = int(found.group(2))
+    return f"{found.group(1)}-{'上旬' if day <= 10 else '中旬' if day <= 20 else '下旬'}"
+
+
+def parse_zozo_product_html(html: str, page_url: str = "") -> list[dict[str, Any]]:
+    """每个颜色、每个尺码各一行，品名和链接的写法与订单页相同。
+
+    网址里的 did 只是进来时显示的那个颜色，不代表要买它，所以全部列出来。
+    """
+    soup = BeautifulSoup(html or "", "html.parser")
+    page_url = (page_url or _page_url_from_html(html, soup)).split("?")[0]
+    slug = shop_slug_from_url(page_url)
+    shelves = _shelves(soup)
+    reserved = any(_reserve_period(shelf) for shelf in shelves.values())
+    # 页面文字里的「お届け」只是正在显示的那个颜色的。都不是预约商品时才看说明文字
+    release = None if reserved else _extract_release_from_text(html)
+    products = []
+    for ld in _json_ld_products(soup):
+        name = _clean_product_name(str(ld.get("name") or ""))
+        did = str(ld.get("sku") or "")
+        if not name or not did.isdigit():
+            continue
+        shelf = shelves.get(did, {})
+        label = " / ".join(str(text) for text in (ld.get("color"), shelf.get("sizeName")) if text)
+        products.append(
+            _product_dict(
+                name=f"{name}（{label}）" if label else name,
+                source_url=f"{page_url}?did={did}" if page_url else "",
+                shop=f"zozo.jp/{slug}" if slug else "zozo.jp",
+                unit_cost=_ld_price(ld),
+                image_url=_first_json_ld_image(ld),
+                search_text=_page_context(soup, ld),
+                release_date=_reserve_period(shelf) or release,
+            )
+        )
+    if len(products) > 1:
+        for product in products:
+            product["needs_choice"] = True
+    return products
 
 
 # --- Order detail HTML (会員 注文内容の詳細) ---

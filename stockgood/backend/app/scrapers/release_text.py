@@ -7,9 +7,10 @@
 - 日期在前：「2027年3月下旬以降順次発送予定」「2026/11/14 発売」「【 01/26 発送予定】」
   「2027年05月 中 発売」是这个月之内，不是中旬
 - 一段时间：「2026年11月中旬～12月上旬以降順次発送」「5月上旬～中旬発送」取开始的那个
-- 没写年份：取离今天最近的那一年（12 月看到「2月下旬」是明年 2 月）
+- 没写年份：取离今天最近的那一年（12 月看到「2月下旬」是明年 2 月）；「26年07月」是 2026 年
 
-販売期間、予約期間、受注締切、開催期間 这类日期不是发货时间，不取。
+販売期間、予約期間、受注締切、開催期間 这类日期不是发货时间，不取；
+「12月25日(金)にお届け」是现货下单后的送达日，也不取。
 返回 `YYYY-MM-上旬|中旬|下旬`、`YYYY-MM-DD` 或 `YYYY-MM`，与 `map_release_to_expected_ship` 对应。
 """
 
@@ -27,7 +28,7 @@ _MONTH = r"(?:1[0-2]|0?[1-9])"
 _DAY = r"(?:3[01]|[12]\d|0?[1-9])"
 # 三种日期写法。第三种（MM/DD）太容易和别的数字混，只在紧跟发货词时才认。
 _DATE_RE = re.compile(
-    rf"(?:(?P<y1>20\d\d)\s*年\s*)?(?<!\d)(?P<m1>{_MONTH})\s*月(?!\s*(?:額|間|曜))"
+    rf"(?:(?<![\d和成])(?P<y1>20\d\d|[2-4]\d)\s*年\s*)?(?<!\d)(?P<m1>{_MONTH})\s*月(?!\s*(?:額|間|曜))"
     rf"\s*(?:(?P<p1>上旬|中旬|下旬|初旬|初め|半ば|末)|(?P<d1>{_DAY})\s*日)?"
     rf"|(?<!\d)(?P<y2>20\d\d)\s*[/.\-]\s*(?P<m2>{_MONTH})(?:\s*[/.\-]\s*(?P<d2>{_DAY}))?(?![\d/])"
     rf"|(?<![\d/])(?P<m3>{_MONTH})/(?P<d3>{_DAY})(?![\d/])"
@@ -37,11 +38,14 @@ _RANGE_RE = re.compile(r"\s*[~〜\-ー]\s*")
 # 一段时间的后一半不写月份：「5月上旬～中旬」「5月10日～15日」
 _SAME_MONTH_RE = re.compile(rf"上旬|中旬|下旬|初旬|末|{_DAY}\s*日")
 
-_SHIP_VERB = r"(?:発送|お届け|配送|出荷|発売|入荷|リリース)(?!日|時期)"
+# 「发送」「发货」：浏览器把网页翻成中文后的写法
+_SHIP_VERB = r"(?:発送|お届け|配送|出荷|発売|入荷|リリース|发送|发货)(?!日|時期)"
 _AFTER_RE = re.compile(
     rf"{_WEEKDAY}(?:\s|中|より|から|以降|以後|頃|ごろ|に|の|を|目処|目途|目安|メド|予定|順次|随時"
-    rf"|までに|~|〜|,|、)*{_SHIP_VERB}"
+    rf"|までに|再販|~|〜|,|、)*{_SHIP_VERB}"
 )
+# 写到哪一天、没写年份、也不是「予定」：现货的送达日
+_ARRIVES_RE = re.compile(rf"{_WEEKDAY}\s*に?\s*お届け(?!予定)")
 _LABEL_RE = re.compile(
     r"(?:商品のお届け|お届け(?:時期|予定日?|日|は)|配送(?:時期|予定日?)|発送(?:時期|予定日?|開始日?|日)"
     r"|発売(?:予定日?|時期|日)|出荷(?:予定日?|時期|開始予定日?|日)|入荷(?:予定日?|時期)|リリース日)"
@@ -93,6 +97,8 @@ def _format(match: re.Match[str], today: date) -> str:
     day = match.group("d1") or match.group("d2") or match.group("d3")
     period = match.group("p1")
     y = int(year) if year else nearest_year(month, today)
+    if y < 100:
+        y += 2000
     if period:
         return f"{y:04d}-{month:02d}-{_PERIOD.get(period, period)}"
     if day:
@@ -114,6 +120,9 @@ def _end_of_range(line: str, end: int) -> int:
 def _date_in_line(line: str, previous: str, today: date) -> Optional[str]:
     for match in _DATE_RE.finditer(line):
         end = _end_of_range(line, match.end())
+        no_year = match.group("d3") or match.group("d1") and not match.group("y1")
+        if no_year and _ARRIVES_RE.match(line, end):
+            continue
         if _AFTER_RE.match(line, end):
             return _format(match, today)
         if match.group("m3"):

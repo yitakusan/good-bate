@@ -23,16 +23,20 @@ from app.scrapers.aniplex import (
     parse_aniplex_product_html,
 )
 from app.scrapers.asobistore import is_asobi_url, parse_asobi_product_html
+from app.scrapers.curl_fetch import fetch_with_curl
 from app.scrapers.edith import is_edith_product_url, parse_edith_product_html
 from app.scrapers.futureshop import is_futureshop_product_url, parse_futureshop_product_html
+from app.scrapers.hobbysearch import is_1999_url, parse_1999_html
 from app.scrapers.jan import jan_in_image
-from app.scrapers.listing import is_series_page, parse_listing_html
+from app.scrapers.listing import LIST_LIMIT, is_series_page, parse_listing_html
 from app.scrapers.makeshop import is_makeshop_product_url, parse_makeshop_product_html
 from app.scrapers.medicos import is_medicos_product_url, parse_medicos_product_html
 from app.scrapers.miraithings import is_miraithings_url, parse_miraithings_product_html
 from app.scrapers.movic import is_movic_goods_url, parse_movic_goods_html
 from app.scrapers.page_status import (
     PASTE_HINT,
+    TRANSLATED_HINT,
+    is_browser_translated,
     is_site_address,
     looks_like_order_page,
     no_answer_message,
@@ -60,10 +64,16 @@ from app.scrapers.product_links import (
 )
 from app.scrapers.release_text import today_jst
 from app.scrapers.sofmap import is_sofmap_product_url, parse_sofmap_product_html
+from app.scrapers.storesjp import (
+    is_stores_url,
+    item_id_from_url,
+    parse_stores_product_html,
+)
 from app.scrapers.zozo import (
     classify_fetch,
     fetch_failure_message,
     is_zozo_url,
+    parse_zozo_product_html,
 )
 
 Product = dict[str, Any]
@@ -97,6 +107,9 @@ _PARSERS: tuple[tuple[Callable[[str], bool], Parser], ...] = (
     (is_amnibus_product_url, parse_amnibus_product_html),
     (is_edith_product_url, parse_edith_product_html),
     (is_aniplex_product_url, parse_aniplex_product_html),
+    (is_1999_url, parse_1999_html),
+    (is_stores_url, parse_stores_product_html),
+    (is_zozo_url, parse_zozo_product_html),
 )
 
 
@@ -116,10 +129,17 @@ def _page_text(resp: httpx.Response) -> str:
     return resp.content.decode(wider, "replace") if wider else resp.text
 
 
+def _opens_with_curl(url: str) -> bool:
+    return is_1999_url(url) or (is_stores_url(url) and item_id_from_url(url) is not None)
+
+
 async def open_page(client: httpx.AsyncClient, url: str) -> tuple[str, str]:
     """打开网页 → (源代码, 最后到达的网址)。打不开、被拒绝、已下架时报错并写明原因。"""
     try:
-        resp = await _fetch_retailer_html(client, url)
+        if _opens_with_curl(url):
+            resp = await fetch_with_curl(url)
+        else:
+            resp = await _fetch_retailer_html(client, url)
     except RetailerAccessBlockedError as exc:
         if str(exc) == "HMV.co.jp":
             raise ValueError(
@@ -233,15 +253,19 @@ def list_result(rows: list[Product], page_url: str) -> dict[str, Any]:
         row["needs_choice"] = True
     sold_out = sum(bool(row.pop("sold_out", False)) for row in rows)
     unpriced = sum(row.get("unit_cost") is None for row in rows)
+    cut = sum(row["name"].endswith(("...", "…")) for row in rows)
     notes = [
         text
         for count, text in (
             (sold_out, f"{sold_out} 件标着已售完"),
             (unpriced, f"{unpriced} 件没写价格"),
+            (cut, f"{cut} 件的品名被网站截短了，要完整品名请单独抓那个商品"),
         )
         if count
     ]
     message = f"已从 {shop} 列表页读到 {len(rows)} 件（只含这一页），请勾选要的商品"
+    if len(rows) >= LIST_LIMIT:
+        message += f"。一次最多读 {LIST_LIMIT} 件，后面的没有读"
     if notes:
         message += f"。其中 {'，'.join(notes)}"
     if not any(row["barcode"] for row in rows):
@@ -251,6 +275,13 @@ def list_result(rows: list[Product], page_url: str) -> dict[str, Any]:
 
 def read_page(html: str, page_url: str = "", *, pasted: bool = False) -> dict[str, Any]:
     """网页源代码 → 抓取结果。里面没有商品时报错并写明原因。"""
+    result = _read_page(html, page_url, pasted=pasted)
+    if pasted and is_browser_translated(html):
+        result["message"] += f"。注意：这一页被浏览器翻译过，品名可能不是原文。{TRANSLATED_HINT}"
+    return result
+
+
+def _read_page(html: str, page_url: str, *, pasted: bool) -> dict[str, Any]:
     soup = BeautifulSoup(html or "", "html.parser")
     page_url = page_url or _page_url_from_html(html, soup)
     headings = " ".join(tag.get_text(" ", strip=True) for tag in soup.find_all(["title", "h1", "h2"]))
