@@ -410,7 +410,7 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 
 给 AI 的完整说明：[`docs/ORDER_IMPORT_ANIMATE.md`](ORDER_IMPORT_ANIMATE.md)。
 
-マイページ注文履歴 `.order_item`。链接 `/pd/{id}/`。行内「円」多为 **小计**, `unit_cost = 小计 ÷ 点数`。class 含 privilege/tokuten 或特典标题的块 **跳过**。JAN 只取商品图 `image={JAN}_...jpg`，且须通过校验位。ゲーマーズ（`tc-gamers` / `gamers.co.jp`）不走这里。商品链接常被转到排队页, 要贴商品页源代码。链接 `/pn/{品名}/pd/{id}/` 里的空格, 订单页和列表页写成 `+`, 商品页写成 `%20`, 统一成 `+` (gamers 相同), 否则订单和商品页的条码对不上。列表页的图片网址 `?image={JAN}_…` 里有条码。
+マイページ注文履歴 `.order_item`。链接 `/pd/{id}/`。行内「円」多为 **小计**, `unit_cost = 小计 ÷ 点数`。class 含 privilege/tokuten 或特典标题的块 **跳过**。JAN 只取商品图 `image={JAN}_...jpg`，且须通过校验位。ゲーマーズ（`tc-gamers` / `gamers.co.jp`）不走这里。商品链接常被转到排队页, 要贴商品页源代码。链接 `/pn/{品名}/pd/{id}/` 里的空格, 订单页和列表页写成 `+`, 商品页写成 `%20`, 统一成 `+` (gamers 相同), 否则订单和商品页的条码对不上。短链接 `/pd/{id}/` 也能打开, 换成网页自己写的长链接 (`product_links.link_used_in_orders`)。列表页的图片网址 `?image={JAN}_…` 里有条码。
 
 ### 8.7b gamers.co.jp (`gamers.py`)
 

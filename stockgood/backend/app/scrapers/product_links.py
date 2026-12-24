@@ -151,3 +151,15 @@ def clean_product_url(url: str) -> str:
         # 打折时商品页会转到 /goods-sale/，订单里是 /goods/
         path = path.replace("/goods-sale/", "/goods/")
     return f"{base}{path}" + (f"?{urlencode(kept)}" if kept else "")
+
+
+def link_used_in_orders(url: str, own_url: str) -> str:
+    """网址没给时用网页自己写的 own_url。
+
+    animate、gamers 的短链接 /pd/3393435/ 也能打开，但订单里是带品名的 /pn/…/pd/3393435/，
+    商品库按链接对条码，所以也换成网页自己写的。
+    """
+    product_id = product_id_in_link(url)
+    if product_id and "/pn/" not in url and "/pn/" in own_url:
+        return own_url if product_id_in_link(own_url) == product_id else url
+    return url or own_url

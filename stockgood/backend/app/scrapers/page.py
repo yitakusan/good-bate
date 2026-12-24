@@ -64,6 +64,7 @@ from app.scrapers.product_links import (
     clean_product_url,
     is_known_shop,
     is_product_link,
+    link_used_in_orders,
     product_id_in_link,
     shop_host,
 )
@@ -293,7 +294,7 @@ def list_result(rows: list[Product], page_url: str, unnamed: int = 0) -> dict[st
 def read_page(html: str, page_url: str = "", *, pasted: bool = False) -> dict[str, Any]:
     """网页源代码 → 抓取结果。里面没有商品时报错并写明原因。"""
     soup = BeautifulSoup(html or "", "html.parser")
-    page_url = page_url or _page_url_from_html(html, soup)
+    page_url = link_used_in_orders(page_url, _page_url_from_html(html, soup))
     headings = " ".join(tag.get_text(" ", strip=True) for tag in soup.find_all(["title", "h1", "h2"]))
     if pasted and looks_like_order_page(headings):
         raise ValueError(

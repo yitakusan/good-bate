@@ -363,16 +363,20 @@ class AnimateTests(RefusingShopTests):
     SITE = "https://www.animate-onlineshop.jp"
 
     def test_product_link_is_written_as_on_order_pages(self) -> None:
-        got = self.one(
-            f"""<link rel="canonical" href="{self.SITE}/pn/%E9%AC%BC%20%E7%82%AD/pd/3393435/">
+        html = f"""<link rel="canonical" href="{self.SITE}/pn/%E9%AC%BC%20%E7%82%AD/pd/3393435/">
             <h1>【グッズ-ぬいぐるみ】鬼滅の刃 ゆらふわぬいぐるみ 竈門炭治郎</h1>
             <p class="price new_price">2,800<span>円</span><span>(税込)</span></p>
             <p class="release"><span class="num">2027/10/13 発売</span></p>
             <p>JANコード：4534530627223</p><p>8,800円 (税込)以上で 送料無料</p>"""
-        )
+        got = self.one(html)
         self.assertEqual(got["source_url"], f"{self.SITE}/pn/%E9%AC%BC+%E7%82%AD/pd/3393435/")
         self.assertEqual((got["unit_cost"], got["barcode"]), (2800.0, "4534530627223"))
         self.assertEqual(got["release_date"], "2027-10-13")
+        # 短链接也能打开。别的商品的页面不能套用
+        short = f"{self.SITE}/pd/3393435/"
+        self.assertEqual(scrape(short, {short: html})["products"], [got])
+        other = f"{self.SITE}/pd/3393436/"
+        self.assertEqual(scrape(other, {other: html})["products"][0]["source_url"], other)
 
     def test_list_without_its_address(self) -> None:
         def card(item: str, jan: str, name: str, when: str) -> str:
