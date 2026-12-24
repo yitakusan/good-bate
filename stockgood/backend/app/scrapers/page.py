@@ -25,7 +25,7 @@ from app.scrapers.aniplex import (
 from app.scrapers.asobistore import is_asobi_url, parse_asobi_product_html
 from app.scrapers.curl_fetch import fetch_with_curl
 from app.scrapers.edith import is_edith_product_url, parse_edith_product_html
-from app.scrapers.futureshop import is_futureshop_product_url, parse_futureshop_product_html
+from app.scrapers.futureshop import is_futureshop_product_url, parse_futureshop_page
 from app.scrapers.hobbysearch import is_1999_url, parse_1999_html
 from app.scrapers.jan import jan_in_image
 from app.scrapers.listing import LIST_LIMIT, is_series_page, parse_listing_html
@@ -65,10 +65,12 @@ from app.scrapers.product_links import (
 from app.scrapers.release_text import today_jst
 from app.scrapers.sofmap import is_sofmap_product_url, parse_sofmap_product_html
 from app.scrapers.storesjp import (
+    ITEM_OPTIONS_ATTR,
     is_stores_url,
     item_id_from_url,
     parse_stores_product_html,
 )
+from app.scrapers.styles import split_styles
 from app.scrapers.zozo import (
     classify_fetch,
     fetch_failure_message,
@@ -98,7 +100,7 @@ def _parse_movic(html: str, page_url: str) -> Optional[Product]:
 # (这个链接归不归它管, 解析函数)
 _PARSERS: tuple[tuple[Callable[[str], bool], Parser], ...] = (
     (is_movic_goods_url, _parse_movic),
-    (is_futureshop_product_url, parse_futureshop_product_html),
+    (is_futureshop_product_url, parse_futureshop_page),
     (is_sofmap_product_url, parse_sofmap_product_html),
     (is_asobi_url, parse_asobi_product_html),
     (is_miraithings_url, parse_miraithings_product_html),
@@ -201,6 +203,9 @@ def parse_product_page(html: str, page_url: str = "") -> list[Product]:
     page_url = page_url or _page_url_from_html(html)
     products: list[Product] = []
     parse = next((parse for matches, parse in _PARSERS if matches(page_url)), None)
+    if not parse and ITEM_OPTIONS_ATTR in html:
+        # 用自有域名的 STORES 店（internetangel.shop），从网址认不出来
+        parse = parse_stores_product_html
     if parse:
         found = parse(html, page_url)
         products = found if isinstance(found, list) else [found] if found else []
@@ -209,6 +214,8 @@ def parse_product_page(html: str, page_url: str = "") -> list[Product]:
         generic = parse_product_html(html, page_url)
         if generic and (not products or generic["unit_cost"] is not None):
             products = [generic]
+    if len(products) == 1:
+        products = split_styles(products[0], html)
     if len(products) == 1 and not products[0]["barcode"]:
         # 有几个款式时主图是共用的，不能当成每一款的条码
         products[0]["barcode"] = jan_in_image(products[0]["image_url"])

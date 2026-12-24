@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 
+from app.scrapers.jan import extract_jan_from_html
 from app.scrapers.preview import (
     _clean_product_name,
     _extract_release_from_text,
@@ -29,6 +30,10 @@ from app.scrapers.preview import (
     _product_dict,
 )
 from app.scrapers.release_text import nearest_year, today_jst
+from app.scrapers.styles import is_written
+
+# 商品区上的资料：各款式的名字和价格、预约商品的发货时间。用自有域名的店（internetangel.shop）也有
+ITEM_OPTIONS_ATTR = "data-item-detail-options-value"
 
 _ITEM_ID_RE = re.compile(r"/items/([0-9a-f]{20,})", re.I)
 _ORDER_ID_RE = re.compile(r"/mypage/orders/([0-9a-f]{20,})", re.I)
@@ -167,8 +172,18 @@ def _to_float(value: Any) -> Optional[float]:
         return None
 
 
-def _stores_release(html: str) -> Optional[str]:
-    release = _extract_release_from_text(html)
+def _item_options(soup: BeautifulSoup) -> dict[str, Any]:
+    tag = soup.find(attrs={ITEM_OPTIONS_ATTR: True})
+    try:
+        options = json.loads(str(tag[ITEM_OPTIONS_ATTR])) if tag else {}
+    except ValueError:
+        return {}
+    return options if isinstance(options, dict) else {}
+
+
+def _stores_release(html: str, preorder_start: str = "") -> Optional[str]:
+    release = _extract_release_from_text(f"{preorder_start} 発送") if preorder_start else None
+    release = release or _extract_release_from_text(html)
     if release:
         return release
     m = _RELEASE_FALLBACK_RE.search(html)
@@ -186,9 +201,10 @@ def _stores_release(html: str) -> Optional[str]:
     return f"{year:04d}-{month:02d}-{day_or_period}"
 
 
-def parse_stores_product_html(html: str, page_url: str = "") -> Optional[dict[str, Any]]:
+def parse_stores_product_html(html: str, page_url: str = "") -> list[dict[str, Any]]:
+    """每个款式一行，品名后面接款式名，与注文 JSON 的写法相同。"""
     if not html or is_stores_captcha_html(html):
-        return None
+        return []
     soup = BeautifulSoup(html, "html.parser")
     if not page_url:
         page_url = _meta(soup, "og:url") or ""
@@ -204,7 +220,7 @@ def parse_stores_product_html(html: str, page_url: str = "") -> Optional[dict[st
     if not name:
         name = _clean_product_name(_meta(soup, "og:title"))
     if not name:
-        return None
+        return []
 
     unit_cost = None
     amount = _meta(soup, "product:price:amount")
@@ -241,31 +257,43 @@ def parse_stores_product_html(html: str, page_url: str = "") -> Optional[dict[st
         if shop.startswith("www."):
             shop = shop[4:]
     shop = shop or "stores.jp"
-    item = _product_dict(
-        name=name,
-        source_url=page_url,
-        shop=shop,
-        unit_cost=unit_cost,
-        image_url=image_url,
-        search_text=_page_context(soup, {}),
-        release_date=_stores_release(html),
-    )
-    if item_id:
-        item["product_id"] = item_id
-    item["qty"] = 1
-    return item
+    options = _item_options(soup)
+    variations = options.get("browsingVariations") or [{}]
+    several = len(variations) > 1
+    # 页面上只写一个条码，几个款式时分不出是哪一款的
+    barcode = "" if several else extract_jan_from_html(html, soup) or ""
+    release_date = _stores_release(html, str(options.get("preorderStart") or ""))
+    context = _page_context(soup, {})
+    products = []
+    for variation in variations:
+        style = " ".join(str(variation.get("name") or "").split())
+        product = _product_dict(
+            name=f"{name} {style}" if style else name,
+            source_url=page_url,
+            shop=shop,
+            unit_cost=_to_float(variation.get("salesPrice")) or unit_cost,
+            image_url=image_url,
+            barcode=barcode,
+            search_text=context,
+            release_date=release_date,
+        )
+        if item_id:
+            product["product_id"] = item_id
+        if several:
+            product["needs_choice"] = True
+        products.append(product)
+    return products
 
 
 def merge_stores_products(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    merged: dict[str, dict[str, Any]] = {}
-    order: list[str] = []
+    """同一商品合并数量。几个款式的链接相同，品名后面的款式名不同，不合并。"""
+    merged: dict[tuple[str, str], dict[str, Any]] = {}
+    order: list[tuple[str, str]] = []
     for line in lines:
-        key = (
-            (line.get("product_id") or "").strip()
-            or (line.get("source_url") or "").strip()
-            or (line.get("name") or "").strip()
-        )
-        if not key:
+        name = (line.get("name") or "").strip()
+        link = (line.get("product_id") or "").strip() or (line.get("source_url") or "").strip()
+        key = (link, name)
+        if not any(key):
             continue
         if key not in merged:
             merged[key] = {
@@ -320,7 +348,8 @@ def parse_stores_order_detail_html(html: str, *, shop_hint: str = "") -> dict[st
         for a in soup.select("a[href*='/items/']"):
             href = a.get("href") or ""
             host = urlparse(href).netloc.lower()
-            if host.endswith(".stores.jp") or host == "stores.jp":
+            # 有的店用自有域名（internetangel.shop）
+            if host and item_id_from_url(href):
                 shop = host[4:] if host.startswith("www.") else host
                 break
     if not shop:
@@ -424,7 +453,7 @@ def parse_stores_order_json(text: str, *, shop_hint: str = "") -> dict[str, Any]
         variation = _clean_product_name(
             str(row.get("variationName") or row.get("variation") or "")
         )
-        if variation and variation not in name:
+        if variation and not is_written(name, variation):
             name = f"{name} {variation}".strip()
         if not name:
             continue

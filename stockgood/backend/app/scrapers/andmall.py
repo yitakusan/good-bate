@@ -19,11 +19,14 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from bs4 import BeautifulSoup, Tag
 
+from app.release_date import map_release_to_expected_ship
+from app.scrapers.release_text import extract_release
+from app.scrapers.styles import andmall_style, with_style
+
 SHOP = "mitsui-shopping-park.com"
 BASE = "https://mitsui-shopping-park.com"
 
 _QTY_RE = re.compile(r"数量\s*[：:]\s*(\d+)")
-_SHIP_YM_RE = re.compile(r"(\d{4})\s*年\s*(\d{1,2})\s*月")
 # CDN path uses …/product/color/{code}_{variant}.jpg (folder name may vary).
 _COLOR_CODE_RE = re.compile(r"/product/color/(\d{10,})_", re.I)
 _MALL_SKU_RE = re.compile(r"mallSkuId=(\d+)", re.I)
@@ -86,16 +89,6 @@ def _qty_from_text(text: str) -> int:
     return 1
 
 
-def _ship_from_name(name: str) -> tuple[Optional[str], Optional[str]]:
-    m = _SHIP_YM_RE.search(name or "")
-    if not m:
-        return None, None
-    year, month = int(m.group(1)), int(m.group(2))
-    if not (1 <= month <= 12):
-        return None, None
-    return f"{year:04d}-{month:02d}", None
-
-
 def _mall_sku_from_href(href: str) -> str:
     qs = parse_qs(urlparse(href or "").query)
     vals = qs.get("mallSkuId") or qs.get("mall_sku_id") or []
@@ -134,11 +127,10 @@ def _abs_image(src: str) -> str:
     return src
 
 
-def _stable_source_url(*, product_code: str, mall_sku_id: str, href: str = "") -> str:
+def _stable_source_url(*, product_code: str, href: str = "") -> str:
+    """商品页是 /ec/p/{code}。/ec/product/{code}、/ec/product?mallSkuId= 都打不开（404）。"""
     if product_code:
-        return f"{BASE}/ec/product/{product_code}"
-    if mall_sku_id:
-        return f"{BASE}/ec/product?mallSkuId={mall_sku_id}"
+        return f"{BASE}/ec/p/{product_code}"
     return (href or "").split("#", 1)[0]
 
 
@@ -176,15 +168,13 @@ def _line_from_anchor(a: Tag) -> Optional[dict[str, Any]]:
 
     color = _text(detail.select_one(".color"))
     size = _text(detail.select_one(".size"))
-    display_name = name
 
-    ship_at, ship_period = _ship_from_name(name)
-    source_url = _stable_source_url(
-        product_code=product_code, mall_sku_id=mall_sku_id, href=href
-    )
+    release = extract_release(name)
+    ship_at, ship_period = map_release_to_expected_ship(release)
+    source_url = _stable_source_url(product_code=product_code, href=href)
 
     return {
-        "name": display_name,
+        "name": with_style(name, andmall_style(color, size)),
         "shop": SHOP,
         "shop_label": shop_label,
         "qty": qty,
@@ -195,7 +185,7 @@ def _line_from_anchor(a: Tag) -> Optional[dict[str, Any]]:
         "barcode": "",
         "expected_ship_at": ship_at,
         "expected_ship_period": ship_period,
-        "release_date": ship_at,
+        "release_date": release,
         "mall_sku_id": mall_sku_id,
         "product_code": product_code,
         "order_href": href,
@@ -236,26 +226,27 @@ def _line_from_api_dict(item: dict[str, Any]) -> Optional[dict[str, Any]]:
     shop_label = str(
         item.get("shopName") or item.get("shop_name") or "&mall"
     ).strip()
-    ship_at, ship_period = _ship_from_name(name)
+    release = extract_release(name)
+    ship_at, ship_period = map_release_to_expected_ship(release)
+    color = str(item.get("color") or item.get("colorName") or "")
+    size = str(item.get("size") or item.get("sizeName") or "")
     return {
-        "name": name,
+        "name": with_style(name, andmall_style(color, size)),
         "shop": SHOP,
         "shop_label": shop_label,
         "qty": qty,
         "unit_cost": None,
         "image_url": image_url,
-        "source_url": _stable_source_url(
-            product_code=product_code, mall_sku_id=mall_sku_id
-        ),
+        "source_url": _stable_source_url(product_code=product_code),
         "ip": "",
         "barcode": "",
         "expected_ship_at": ship_at,
         "expected_ship_period": ship_period,
-        "release_date": ship_at,
+        "release_date": release,
         "mall_sku_id": mall_sku_id,
         "product_code": product_code,
-        "color": str(item.get("color") or item.get("colorName") or ""),
-        "size": str(item.get("size") or item.get("sizeName") or ""),
+        "color": color,
+        "size": size,
     }
 
 

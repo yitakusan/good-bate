@@ -131,7 +131,10 @@ def parse_asobi_product_html(html: str, page_url: str) -> Optional[dict[str, Any
         if m:
             # year unknown on PDP; leave null — order history is better source
             pass
-    barcode = extract_jan_from_html(html, soup) or ""
+    # 每个款式有自己的商品页，选单里写着各款的 JAN
+    chosen = soup.select_one("select[name='ec_number'] option[selected][data-jan_code]")
+    barcode = canonicalize_jan(str(chosen["data-jan_code"])) if chosen else None
+    barcode = barcode or extract_jan_from_html(html, soup) or ""
     return _product_dict(
         name=name,
         source_url=page_url.split("?")[0],

@@ -365,6 +365,7 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 - `backend/app/scrapers/preview.py`（`scrape_url` → `_scrape_link`、`scrape_html_document`；Shopify 商品接口；通用商品页规则 `parse_product_html`）
 - `backend/app/scrapers/page.py`（读网页，链接抓取和粘贴共用：`open_page` 打开，`read_page` 分清商品页和列表页，`_PARSERS` 登记各店商品页的解析）
 - `backend/app/scrapers/listing.py`（列表页 → 这一页的全部商品，不按店写规则）
+- `backend/app/scrapers/styles.py`（在同一页里选颜色、尺码的店：每款读成一行；`with_style` 是各店订单行接规格的写法，商品页要一样）
 - `backend/app/scrapers/product_links.py`（各店商品链接的写法：`is_product_link`、`product_id_in_link`、`clean_product_url`；新店在这里登记域名）
 - `backend/app/scrapers/page_status.py`（不是链接、已下架、被拒绝、要排队时的提示；公开接口不打开 localhost 和 IP；还原网站自己做的翻译）
 - `backend/app/scrapers/curl_fetch.py`（用系统 curl 打开 1999.co.jp 和 STORES 的商品页，不要给别的店加）
@@ -386,17 +387,17 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
   - storegk：MakeShop「注文履歴」（`storegk.py`）。`store-gk.com`、THEキャラ `the-chara.com`（图床 `thechara55`）、プリンセスカフェ `pricafe.shop`、`miraithings.com`（图床 `quarasmirai`）、ツインクル `shop.twincre.com`（图床 `TwinCre`）。小计没标税込时单价×1.1，标了（ツインクル）就不乘。每件的发货时间从品名读。一页多笔不合成一个订单号。不读送付先。
   - edith：EDITH ONLINE。商品页数据在源代码的 `window.__NUXT__`，JAN 是链接最后一段；另支持注文履歴。
   - ufotable：空壳页，取公开接口 `/UFWE/product/{编号}`；几个版本各一行。订单页尚未接入。
-  - amnibus：`historyCard` 订单卡片（`amnibus.py`）。数量旁价格为税込单价。无标价景品记 0。多笔卡片不合并。订单页无 JAN。商品页的単品和 BOX 各一行。
+  - amnibus：`historyCard` 订单卡片（`amnibus.py`）。数量旁价格为税込单价。无标价景品记 0。多笔卡片不合并。订单页无 JAN。商品页的単品和 BOX、各尺码各一行。
   - aniplex：online.aniplex.co.jp 注文詳細（`aniplex.py`）。単価（税込）为单价。商品代码不是 JAN。不读配送先。两个注文番号不合并。商品页的 Blu-ray / DVD 各一行，价格另取。
   - thebase：BASE「ご注文情報照会」（`thebase.py`，`c.thebase.in/dynamic_receipts`）。商品単価为税込单价。规格写进品名，同一 `/items/{id}` 不合并。送料与合計金額分开。不读购买者、地址、电话、邮箱、运单号。
   - medicos：EC-CUBE「購入履歴詳細」整页 HTML；含单价/数量/运费/注文番号；邮件 BOXJAN 可回填 JAN；商品 ID 取自图片文件名或 `/products/detail/{id}`；相同 pid/品名合并数量。
   - yostar：现名 StarFolio SHOP（`shop.starfolio.co.jp`），链接和店名仍记成 `shop.yostar.co.jp`。SPA + ecshop-api；商品 URL 调 `product/detail`；Ctrl+U 空壳不可用；已渲染ご注文履歴用 `.price-single` 为单价、`xN` 为数量；注文/商品也可粘贴 Network JSON。
-  - storesjp：STORES `*.stores.jp`；商品页 URL 用本机 curl 打开（httpx 常 403）；商品页和分类页亦可粘贴 SSR HTML；注文可贴已渲染「購入詳細」HTML（`.order_history_item`）或 Network `/web/customers/orders/{id}` JSON；行小计÷数量。
+  - storesjp：STORES `*.stores.jp` 和自有域名的店（internetangel.shop，按源代码里的 `data-item-detail-options-value` 认）；商品页 URL 用本机 curl 打开（httpx 常 403），每款一行；商品页和分类页亦可粘贴 SSR HTML；注文可贴已渲染「購入詳細」HTML（`.order_history_item`）或 Network `/web/customers/orders/{id}` JSON；行小计÷数量。
 - `backend/app/services/items.py`：`create_items_batch`
 
 ### 测试
 
-- `backend/tests/test_scrape_product_pages.py`、`test_scrape_shopify.py`、`test_scrape_lists.py`、`test_scrape_links.py`、`test_scrape_messages.py`、`test_scrape_release_text.py`、`test_scrape_refusing_shops.py`（用 `fake_web.py` 代替网络），`test_scrape_curl.py`
+- `backend/tests/test_scrape_product_pages.py`、`test_scrape_shopify.py`、`test_scrape_lists.py`、`test_scrape_links.py`、`test_scrape_messages.py`、`test_scrape_release_text.py`、`test_scrape_refusing_shops.py`、`test_scrape_styles.py`（用 `fake_web.py` 代替网络），`test_scrape_curl.py`
 - `backend/tests/test_product_catalog.py`
 - `frontend/tests/scrapePaste.test.mjs`
 - `backend/test_retailer_scrapers.py`

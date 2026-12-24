@@ -953,7 +953,8 @@ def _page_url_from_html(html: str, soup: Optional[BeautifulSoup] = None) -> str:
         found[0] if found else ""
     )
     # ecbeing 的 canonical 有时写成同系列的另一件，以要放进购物车的商品编号为准
-    goods = {str(tag.get("value") or "") for tag in soup.select("input[name='goods']")} - {""}
+    in_cart = soup.select("input[name='goods'], select[name='goods'] option[selected]")
+    goods = {str(tag.get("value") or "") for tag in in_cart} - {""}
     if len(goods) == 1:
         page_url = re.sub(r"(?<=/shop/g/g)[^/?#]+", goods.pop(), page_url)
     return page_url
@@ -1085,6 +1086,19 @@ def parse_product_html(html: str, page_url: str = "") -> Optional[dict[str, Any]
 
 
 async def scrape_html_document(html: str, source_url: str = "") -> dict[str, Any]:
+    """粘贴的源代码：订单页、商品页或列表页。"""
+    result = await _scrape_pasted(html, source_url)
+    for product in result["products"]:
+        # 订单行才有数量。订单页没写发货时间时，品名里常写着「【2027年2月発送】」
+        if product.get("qty") and not product.get("expected_ship_at"):
+            ship_at, ship_period = map_release_to_expected_ship(
+                _extract_release_from_text(str(product.get("name") or ""))
+            )
+            product["expected_ship_at"], product["expected_ship_period"] = ship_at, ship_period
+    return result
+
+
+async def _scrape_pasted(html: str, source_url: str) -> dict[str, Any]:
     from app.scrapers.page import read_pasted_page
     from app.scrapers.page_status import undo_site_translation
     from app.scrapers.andmall import (

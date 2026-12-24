@@ -20,7 +20,8 @@ _PRODUCT_LINKS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "shopping.yahoo.co.jp",
         re.compile(r"^/[\w-]+/(?!(?:info|guide|search|privacypolicy|index)\.html)([\w-]+)\.html"),
     ),
-    ("felissimo.co.jp", re.compile(r"^/[\w-]+/(\d{6})\.html")),
+    # 猫部网站（www.nekobu.com）里的链接是 /342578.html，打开后转到 /nekobu/342578.html
+    ("felissimo.co.jp", re.compile(r"^(?:/[\w-]+)?/(\d{6})\.html")),
     ("sofmap.com", re.compile(r"product_detail(?:_sp)?\.aspx\?(?:.*&)?sku=(\d+)", re.I)),
     # 找不到商品时转到 /Form/Error.aspx?404;…/ProductDetail.aspx?pid=…，那不是商品页
     ("cystore.com", re.compile(r"^[^?]*ProductDetail\.aspx\?(?:.*&)?pid=([\w-]+)", re.I)),

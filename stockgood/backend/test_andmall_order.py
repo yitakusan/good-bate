@@ -97,9 +97,27 @@ class AndmallOrderHistoryParseTests(unittest.TestCase):
         self.assertEqual(by_code["6260700000171"]["expected_ship_at"], "2026-09")
         self.assertEqual(
             by_code["6260700000171"]["source_url"],
-            "https://mitsui-shopping-park.com/ec/product/6260700000171",
+            "https://mitsui-shopping-park.com/ec/p/6260700000171",
         )
         self.assertEqual(by_code["6260700000171"]["shop"], "mitsui-shopping-park.com")
+
+    def test_colour_and_size_keep_lines_apart(self) -> None:
+        def line(sku: int, color: str, size: str) -> str:
+            return f"""<a href="/ec/account/order/1?mallSkuId={sku}" class="order-history-product">
+                <img src="https://mitsui-shopping-park.com/ec/ecstatic/product/color/1108300000121_0101.jpg">
+                <div class="order-history-product-detail"><p class="name">SHIRTS【2月下旬以降順次お届け予定】</p>
+                <p><span class="color">{color}</span><span> /</span><span class="size">{size}</span></p>
+                <p class="quantity">数量：1</p></div></a>"""
+
+        rows = parse_andmall_order_history_html(
+            line(1, "その他499", "M") + line(2, "その他499", "L") + line(3, "ブルー", "フリー")
+        )
+        self.assertEqual(
+            [row["name"].removeprefix("SHIRTS【2月下旬以降順次お届け予定】") for row in rows],
+            [" (M)", " (L)", " (ブルー)"],
+        )
+        self.assertEqual({row["expected_ship_period"] for row in rows}, {"late"})
+        self.assertTrue(rows[0]["expected_ship_at"].endswith("-02"))
 
     def test_parse_html_entry(self) -> None:
         products = parse_andmall_order_history_html(self.html)

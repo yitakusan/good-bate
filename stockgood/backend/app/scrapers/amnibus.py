@@ -4,8 +4,8 @@ Order card: the price next to the quantity is the tax-inclusive unit price.
 A blank price on a 景品 row is stored as 0.
 Do not read the address or phone block.
 
-Product page: 単品 and BOX share one link but have their own price, so each is one row,
-named like the order card, for example 「缶バッジ (BOX)」. The page has no JAN and no ship date.
+Product page: 単品 and BOX, or the sizes, share one link, so each is one row, named like the
+order card, for example 「缶バッジ (BOX)」. The page has no JAN. The ship date is gone after the sale.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from bs4 import BeautifulSoup, Tag  # type: ignore[import-untyped]
 
 from app.scrapers.preview import _guess_product_ip, parse_product_html
 from app.scrapers.product_links import product_id_in_link, shop_host
+from app.scrapers.styles import with_style
 
 SHOP = "amnibus.com"
 _PERIOD = {"上旬": "early", "中旬": "mid", "下旬": "late"}
@@ -106,8 +107,7 @@ def _line_from_item(item: Tag) -> Optional[dict[str, Any]]:
     kind = ""
     if "：" in unit_label or ":" in unit_label:
         kind = re.split(r"[:：]", unit_label, maxsplit=1)[-1].strip()
-    if kind and kind not in name:
-        name = f"{name} ({kind})"
+    name = with_style(name, kind)
     code_text = _text(item.select_one(".historyCardItemContainer__detail--productNumber"))
     code_match = re.search(r"(?:商品コード|景品コード)[:：]\s*([A-Za-z0-9_-]+)", code_text)
     code = code_match.group(1) if code_match else ""
@@ -194,18 +194,24 @@ def parse_amnibus_product_html(html: str, page_url: str = "") -> list[dict[str, 
     name = _text(soup.select_one(".productDetail__title--product")) or product["name"]
     work = _text(soup.select_one(".productDetail__title--artwork"))
     product["ip"] = _guess_product_ip(name, work) or work
-    prices = soup.select(".productDetail__price--incTax")
-    rows: list[dict[str, Any]] = []
-    for price in prices:
-        kind = _text(price.find("span")).rstrip("：:")
-        rows.append(
-            {
-                **product,
-                "name": name if kind in ("", "価格") else f"{name} ({kind})",
-                "unit_cost": _parse_yen(
-                    _text(price.select_one(".productDetail__price--incTaxAmount"))
-                ),
-                "needs_choice": len(prices) > 1,
-            }
-        )
-    return rows or [{**product, "name": name}]
+    # While on sale, each style is a radio button with its own price. Afterwards only the price
+    # block is left: it still tells 単品 from BOX, but no longer names the sizes.
+    styles = {
+        str(radio["data-class-category-name"]): _parse_yen(str(radio.get("data-price-inc-tax")))
+        for radio in soup.select("input[name='productClassId'][data-class-category-name]")
+    }
+    if not styles:
+        for price in soup.select(".productDetail__price--incTax"):
+            kind = _text(price.find("span")).rstrip("：:")
+            styles["" if kind == "価格" else kind] = _parse_yen(
+                _text(price.select_one(".productDetail__price--incTaxAmount"))
+            )
+    return [
+        {
+            **product,
+            "name": with_style(name, style),
+            "unit_cost": unit_cost,
+            "needs_choice": len(styles) > 1,
+        }
+        for style, unit_cost in styles.items()
+    ] or [{**product, "name": name}]

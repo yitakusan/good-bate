@@ -144,7 +144,7 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 | `source_url` | 商品页 URL (匹配键、补 JAN 都靠它)。来源、分类、翻页这些尾巴已去掉 (`product_links.clean_product_url`) |
 | `ip` | `IpNormalizer` 从品名、品牌、分类、说明猜作品 IP |
 | `barcode` | JAN/EAN (校验位通过才写入) |
-| `qty` | 订单行数量; 商品页多为 1 |
+| `qty` | 订单行数量; 商品页和列表页留空, 前端靠它分清是不是订单行 |
 | `release_date` | 原始发售/配送文案 (如 `2026-07-上旬`) |
 | `expected_ship_at` | 映射后的 `YYYY-MM`。商品页、列表页上已经过去的月份不填, 否则新订单一建就显示「已过」 |
 | `expected_ship_period` | `early` / `mid` / `late` |
@@ -255,6 +255,10 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 | 37 | BASE dynamic_receipts 购买确认 | 税込単価; 同链接不同规格不合并; 不读购买者与运单号 |
 | 38 | **以上都不是** `page.read_pasted_page` | 按商品页或列表页读 (第 7 节), 和直接抓链接一样 |
 
+订单行 (有 `qty`) 没读到发货时间时, 再从品名里找, 例如「【2027年2月発送】」。品名没写年份时取离今天最近的那一年。
+
+规格写进品名时, 先看品名末尾是不是已经写着 (`styles.is_written`)。只看末尾, 而且字母要单独成词, 否则「T-SHIRT」的 S 码和 M 码会变成同名的两行, 导入时只剩一行。
+
 第 38 步遇到 Shopify 的商品页、系列页时, 用页面里写的网址去商品接口取款式和条码, 取不到再读源代码。标题像订单页 (注文履歴、ご注文内容) 但前面都没认出来的, 报错, 不当商品页读。
 
 都没有读到 → 422, 并写明原因。
@@ -268,7 +272,7 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 | 页面 | 怎么认 |
 |------|--------|
 | 商品页 | 网址是商品链接 (`product_links.py` 记着各建站系统的写法); 网址认不出时, 页面自己标明是单个商品 (`og:type`、只有一个有价格的 JSON-LD Product、MakeShop 价格标记) |
-| 列表页 | 其余页面里, 同一种容器下带价格的商品卡片有 2 件以上 (`listing.py`)。页面没写自己的网址时, 看商品链接或导航里的完整链接指向哪家店 |
+| 列表页 | 其余页面里, 同一种容器下的商品卡片有 2 件以上, 至少一件有价格 (`listing.py`)。页面没写自己的网址时, 看商品链接或导航里的完整链接指向哪家店 |
 | 都不是 | 报错。首页、分类页、购物车不会再变成「一件商品」 |
 
 `product_links.py`: 一家店用的建站系统已经在 `_PRODUCT_LINKS` 里时, 把域名加进 `_KNOWN_SHOPS`; 否则加一行域名和写法。
@@ -286,6 +290,19 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 4. ZOZO (`parse_zozo_product_html` 没读到时): shop 用 slug; 无图时用 `c.imgz.jp/{后三位}/{gid}/{gid}_{色}_d_500.jpg`
 
 读到的内容缺价格、JAN、发货时间时, `message` 写明「没读到: ...」。
+
+**在同一页里选的款式** (颜色、尺码、角色): 每款一行, `needs_choice=true`, 品名的写法和这家店的订单行相同, 订单里的同一款才对得上。读到一件商品后由 `styles.split_styles` 分行, 按网页里的写法认, 不按店名:
+
+| 网页里的写法 | 店 | 从哪里读 |
+|------|------|------|
+| `#valiationSelect` | BASE 的店 (きゃらピク 等) | 选单。源代码里有两份, 只读第一份 |
+| `select.makeshop-option-select` | MakeShop 的店 (miraithings) | 选单, 有几个时列出全部组合 |
+| `product-size-choise-size` | フェリシモ | 尺码; 各尺码的价格在 JSON-LD 里 |
+| `individualItemList` | Yahoo!ショッピング | `#__NEXT_DATA__` |
+| `orderno_list` | プレミアムバンダイ | 脚本里的「颜色 + 尺码」组合, 没有的组合写 `noselect` |
+| `productSkus` | &mall | `#__NUXT_DATA__` |
+
+在自己的解析里分款式的: Shopify、STORES、ZOZO、Aniplex、AMNIBUS、ufotable、StarFolio, 以及ジャンプ公式 (`futureshop.parse_futureshop_page`: 每个尺码有自己的商品编号、链接和 JAN, 但在网页上换尺码时网址不变)。其余的店每个款式有自己的商品页, 不用分。
 
 ### 7.2 列表页 (`listing.py`)
 
@@ -317,7 +334,7 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 
 ### 7.4 发售与发货时间 (`release_text.py`)
 
-各站共用。标签和日期同一行、标签单独一行、日期在前 (「3月下旬以降順次発送」)、一段时间 (取开始) 都认。没写年份时取离今天最近的那一年, 「26年07月」是 2026 年。販売期間、予約期間、受注締切、開催期間 不是发货时间, 不取; 「12月25日(金)にお届け」是现货下单后的送达日, 也不取。
+各站共用。标签和日期同一行、标签单独一行、日期在前 (「3月下旬以降順次発送」)、一段时间 (取开始) 都认。没写年份时取离今天最近的那一年, 「26年07月」是 2026 年。販売期間、予約期間、受注締切、開催期間 不是发货时间, 不取; 「12月25日(金)にお届け」是现货下单后的送达日, 也不取。「10月前半」只取到月份。
 
 商品页的取值顺序: 品名里写的 → JSON-LD `releaseDate` → 页面文字。HMV 的页面文字里还有别的版本和新闻的日期。
 
@@ -364,9 +381,9 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 | Elements `ul.order-history-list` outerHTML | 点完もっと見る后再复制 |
 | Network `shop-order-skus` JSON | 可多页 |
 
-商品链接 `/ec/p/{id}` 和 `/ec/product/{id}` 可以直接抓 (通用规则); 店铺页的列表靠脚本加载, 读不到。
+商品链接是 `/ec/p/{色番}`, 可以直接抓 (通用规则), 颜色和尺码按 7.1 分行。`/ec/product/{色番}` 打不开 (404), 0.19.0 以前从订单页导入的链接是这种写法。店铺页的列表靠脚本加载, 读不到。
 
-合并键: `mallSkuId` → 色番 → URL → 品名。可解析发送年月。 **不解析运费/注文番号** (`order_ref` 空)。若计数器 `shown < total` 且行数不足, 提示改用 Elements/JSON。
+合并键: `mallSkuId` → 色番 → URL → 品名。颜色和尺码写进品名 (`品名 (ブラック / M)`), 网站给没有颜色或尺码的商品填的「その他499」「サイズなし」「ONE SIZE」「フリー」不写。发货时间从品名读。 **不解析运费/注文番号** (`order_ref` 空)。若计数器 `shown < total` 且行数不足, 提示改用 Elements/JSON。
 
 ### 8.4 vvstore.jp (`vvstore.py`)
 
@@ -422,30 +439,32 @@ SPA + `ecshop-api`。Ctrl+U 只有 `#app` 空壳, **不能**当商品/注文解�
 
 注文页通常无 JAN。Ctrl+U 空壳仍然报错。
 
-### 8.12 STORES `*.stores.jp` (`storesjp.py`)
+### 8.12 STORES `*.stores.jp` 和自有域名的店 (`storesjp.py`)
 
 | 输入 | 行为 |
 |------|------|
 | `/items/{id}` URL | curl 打开; `h1.item_name` / `product:price:amount` / `p.item_price` |
-| 商品页源代码 | 同字段 |
+| 商品页源代码 | 同字段。款式、各款价格和预约商品的发货时间在 `data-item-detail-options-value` 里, 每款一行 |
 | 店铺首页、分类页 | 按 7.2 读, 图片在 `<st-lazy-image>` 里 |
 | 購入詳細已渲染 HTML | `.order_history_item`; `order_sales_payment_num` 为小计, 单价 = 小计 ÷ 数量 |
 | Network `/web/customers/orders/{id}` JSON | `deliveries[].items` 或 `items`; 同样小计 ÷ 数量 |
 | Captcha / マイページ空壳 | 明确报错 |
 
-合并 `product_id` (`/items/{hex}`)。注文通常无 JAN。
+合并 `product_id` (`/items/{hex}`) 加品名, 同一商品的几个款式不合并。注文通常无 JAN; 商品页有时有, 但几个款式只写一个, 分不出是哪一款时留空。
+
+自有域名的店 (internetangel.shop) 从网址认不出是 STORES, 看源代码里有没有上面那个属性。
 
 ### 8.13 MakeShop 商品页 (`makeshop.py`, `miraithings.py`) 和注文履歴 (`storegk.py`)
 
 `makeshop.py`: GK Store、THEキャラ、ツインクル、プリンセスカフェ, 以及 `/view/item/{id}`、`/shopdetail/{id}/` 的其他店。版面各不相同, 但价格和主图的标记是 MakeShop 自带的, 所以按标记读。GK Store 是旧版模板: h1 是店名, 全页第一个金额是推荐商品的, 只能读「価格」那一格。主图按文件名里的商品编号认。
 
-miraithings.com 用 `miraithings.py`: 价必须用 **`p.item-price` 第一个 span**, 不要当普通 `¥…円` (该 span 常常只有数字)。
+miraithings.com 用 `miraithings.py`: 价必须用 **`p.item-price` 第一个 span**, 不要当普通 `¥…円` (该 span 常常只有数字)。T 恤的尺码按 7.1 分行。
 
 注文履歴 (`_MAKESHOP_SHOPS`): 站内链接都不带域名, 用图片服务器上的店铺编号或店名认是哪家。小计没标税込时单价 × 1.1, 标了税込 (ツインクル) 就不乘。每件商品的发货时间写在自己的品名里, 没写的按这笔订单里第一个写了的算; 品名里没有年份时取离下单日最近的那一年。プリンセスカフェ的订单页以前会被认成 store-gk.com。
 
 ### 8.14 asobi store (`asobistore.py`)
 
-**已接线**: 商品页, 链接或源代码都行 (`#selling_price`)。JAN 取主图文件名。  
+**已接线**: 商品页, 链接或源代码都行 (`#selling_price`)。每个款式有自己的商品页, JAN 取款式选单里现在选中的那一项, 没有选单时取主图文件名。  
 **未接线**: `parse_asobi_order_history_html` (購入履歴文本块、品名旁 JAN) 存在, **没有**进入 `scrape_html_document` 调度。
 
 ### 8.15 1999.co.jp HobbySearch (`hobbysearch.py`)
@@ -454,7 +473,7 @@ URL + curl, 常被 Cloudflare 拦下, 拦下时贴网页源代码。`parse_1999_
 
 ### 8.16 Yahoo!ショッピング (`yahoo_shopping.py`)
 
-注文履歴詳細整页源代码（须已登录后的 HTML）。`.elPrice` 是税込单价，`.elNum` 的 `×N` 是数量，不把「商品合計」当单价。规格取选项里冒号后的文字，写进品名；同一商品链接的不同规格不合并。订单页无 JAN，图文件名是店铺商品代码。
+注文履歴詳細整页源代码（须已登录后的 HTML）。`.elPrice` 是税込单价，`.elNum` 的 `×N` 是数量，不把「商品合計」当单价。规格取选项里冒号后的文字，写进品名；同一商品链接的不同规格不合并。订单页无 JAN，图文件名是店铺商品代码。商品页的选项按 7.1 分行，写法和订单一样。
 
 ### 8.17 movic.jp (`movic.py`)
 
@@ -464,7 +483,7 @@ URL + curl, 常被 Cloudflare 拦下, 拦下时贴网页源代码。`parse_1999_
 
 一笔注文的 `historyCard`。数量旁边的价格是税込单价，不是订单合计。小计与合计相同且没有送料行时，运费记 0。无标价的景品行单价记 0。お届け予定日里的「2026年9月中旬」写入预计发货年月和上中下旬。商品代码、景品代码、图片文件名都不是 JAN。多笔 `historyCard` 不合并，需要分开粘贴。
 
-商品页: 単品和 BOX 共用一个链接, 价格各写各的, 每种一行, 品名写法和订单一样 (「… (BOX)」)。取税込价。页面上没有 JAN 和发货时间。
+商品页: 単品和 BOX、几个尺码共用一个链接, 每种一行, 品名写法和订单一样 (「… (BOX)」「… (XL)」)。贩卖中读选项 (`productClassId`), 各项有自己的税込价; 贩卖结束后选项没了, 只剩価格栏, 分得出単品和 BOX, 分不出尺码。页面上没有 JAN; 发货时间也只在贩卖中才写。
 
 ### 8.19 online.aniplex.co.jp (`aniplex.py`)
 
@@ -474,7 +493,7 @@ URL + curl, 常被 Cloudflare 拦下, 拦下时贴网页源代码。`parse_1999_
 
 ### 8.20 BASE dynamic_receipts (`thebase.py`)
 
-`c.thebase.in/dynamic_receipts/{shop}/{注文ID}` 的「ご注文情報照会」整页源代码。`table.itemList` 的商品単価是税込单价，个数列是 `N点`（英文界面为 `Nqty`）。`p.itemList__additionalInfo` 的规格写进品名，所以同一 `/items/{id}` 的两个选项不会并成一行。送料取 `ul.chargeBreakdown`，合计取「合計金額」，不用商品小计当合计。店铺用商品链接的域名。不读购买者、地址、电话、邮箱，也不读配送状况里的运单号。订单页无 JAN。店铺首页和分类页的商品格子也叫 `itemList__title`, 要有注文 ID 才算订单页。商品页走通用规则, 含自有域名的 shop.chara-pic.com。
+`c.thebase.in/dynamic_receipts/{shop}/{注文ID}` 的「ご注文情報照会」整页源代码。`table.itemList` 的商品単価是税込单价，个数列是 `N点`（英文界面为 `Nqty`）。`p.itemList__additionalInfo` 的规格写进品名，所以同一 `/items/{id}` 的两个选项不会并成一行。送料取 `ul.chargeBreakdown`，合计取「合計金額」，不用商品小计当合计。店铺用商品链接的域名。不读购买者、地址、电话、邮箱，也不读配送状况里的运单号。订单页无 JAN。店铺首页和分类页的商品格子也叫 `itemList__title`, 要有注文 ID 才算订单页。商品页走通用规则, 含自有域名的 shop.chara-pic.com, 选项按 7.1 分行。
 
 ### 8.21 HMV / Bic Camera (`hmv.py` / `biccamera.py`)
 
@@ -492,7 +511,7 @@ URL + curl, 常被 Cloudflare 拦下, 拦下时贴网页源代码。`parse_1999_
 
 tohoentertainmentonline.com、p-bandai.jp、amiami.jp、cystore.com、zozo.jp 会拒绝自动访问; animate、*.stores.jp、1999.co.jp、biccamera.com 时常拒绝。粘贴源代码后, 商品页和列表页都按第 7 节读, ZOZO、STORES 和 1999 的商品页有自己的解析。这 9 家的商品页和 8 家的列表页在浏览器里核对过 (2026-12-24), あみあみ 的列表页弹出安全检查, 没有核对。
 
-- p-bandai.jp: 发货时间取「発送日」。新着页按日期分成几段, 都读。网页会按浏览器语言翻成中文, 自动还原 (第 6 节开头)
+- p-bandai.jp: 颜色和尺码按 7.1 分行; 订单页只写品名, 不写款式。发货时间取「発送日」。新着页按日期分成几段, 都读。网页会按浏览器语言翻成中文, 自动还原 (第 6 节开头)
 - amiami.jp: 标题后面的「-amiami.jp-あみあみオンライン本店-」去掉。卖完的商品没有价格, 留空。发售日写成「26年07月」
 
 ---
@@ -529,7 +548,7 @@ tohoentertainmentonline.com、p-bandai.jp、amiami.jp、cystore.com、zozo.jp �
 8. **同一链接有几个款式**: 每款一行, 不自动勾选。要认是哪一款, 看 `?variant=` / `?did=` 或品名, 不能只看链接, 也不能拿别的款式的条码来补。
 9. **Shopify 一次最多 250 个商品**, 其中最多查 60 个的 JAN; 其他店的列表页一次一页、最多 300 件。
 10. **IP 是猜的**, 导入前应看一眼。
-11. **STORES 的自有域名** (例如 internetangel.shop) 不走 curl, 直接读网页, 被拒绝时提示粘贴源代码。
+11. **STORES 的自有域名** (例如 internetangel.shop) 不走 curl, 直接读网页, 通常被拒绝, 提示粘贴源代码。
 12. **浏览器翻译过的网页** 价格会变成「日元」, 认不出来, 提示里会请用户关掉翻译再复制。
 
 ---
@@ -540,6 +559,7 @@ tohoentertainmentonline.com、p-bandai.jp、amiami.jp、cystore.com、zozo.jp �
 backend/app/scrapers/preview.py     # 引擎: scrape_url / scrape_html_document / Shopify / 通用商品页规则
 backend/app/scrapers/page.py        # 读网页: 分清商品页和列表页, 各店商品页解析的登记表 _PARSERS
 backend/app/scrapers/listing.py     # 列表页
+backend/app/scrapers/styles.py      # 在同一页里选的款式: 从哪里读, 品名怎么写 (商品页和订单页共用)
 backend/app/scrapers/product_links.py  # 各店商品链接的写法, 去掉链接的尾巴
 backend/app/scrapers/page_status.py # 抓不到时的原因和下一步, 还原网站自己的翻译
 backend/app/scrapers/curl_fetch.py  # 用系统 curl 打开 1999 和 STORES 的商品页

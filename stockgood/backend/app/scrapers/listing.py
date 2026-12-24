@@ -126,7 +126,8 @@ def _main_cards(anchors: dict[str, list[Tag]]) -> list[tuple[str, Tag]]:
         )
 
     best = max(groups, key=priced, default=None)
-    if best is None or priced(best) < 2:
+    # 只有一件有价格时，其他的是卖完后不写价格的（STORES）
+    if best is None or not priced(best) or len({pid for pid, _ in groups[best]}) < 2:
         return []
 
     def parents(key: tuple[str, ...]) -> set[int]:

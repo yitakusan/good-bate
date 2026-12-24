@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import unittest
 from pathlib import Path
 
@@ -46,10 +47,9 @@ class StoresJpScraperTests(unittest.TestCase):
     def test_product_html(self) -> None:
         html = PRODUCT_FIXTURE.read_text(encoding="utf-8")
         self.assertTrue(is_stores_product_html(html))
-        product = parse_stores_product_html(
+        [product] = parse_stores_product_html(
             html, "https://shibuyatsutaya.stores.jp/items/6a22862e9d5f2b0605ba1eca"
         )
-        assert product is not None
         self.assertIn("トレーディング缶バッジ", product["name"])
         self.assertEqual(product["unit_cost"], 2750.0)
         self.assertEqual(product["product_id"], "6a22862e9d5f2b0605ba1eca")
@@ -94,6 +94,29 @@ class StoresJpScraperTests(unittest.TestCase):
         self.assertEqual(by_id["6a2290f8e37c5b14273886a0"]["qty"], 20)
         self.assertEqual(by_id["6a229233e37c5b1427388747"]["qty"], 1)
         self.assertEqual(by_id["6a229233e37c5b1427388747"]["unit_cost"], 660.0)
+
+    def test_two_styles_of_one_product_stay_apart(self) -> None:
+        def item(style: str, quantity: int) -> dict:
+            return {
+                "name": "ポスター",
+                "variationName": style,
+                "quantity": quantity,
+                "itemUrl": "https://internetangel.shop/items/6735ab57dacada00b8142fd4",
+                "salesDetail": {"salesPayment": 1320 * quantity},
+            }
+
+        order = {"number": "1", "items": [item("WHITE", 1), item("BLACK", 2), item("BLACK", 1)]}
+        products = parse_stores_order_json(json.dumps(order))["products"]
+        self.assertEqual(
+            [(p["name"], p["qty"], p["unit_cost"]) for p in products],
+            [("ポスター WHITE", 1, 1320.0), ("ポスター BLACK", 3, 1320.0)],
+        )
+
+    def test_order_of_a_shop_on_its_own_domain(self) -> None:
+        html = ORDER_HTML_FIXTURE.read_text(encoding="utf-8")
+        self.assertEqual(parse_stores_order_detail_html(html)["products"][0]["shop"], "shibuyatsutaya.stores.jp")
+        html = html.replace("shibuyatsutaya.stores.jp", "internetangel.shop")
+        self.assertEqual(parse_stores_order_detail_html(html)["products"][0]["shop"], "internetangel.shop")
 
     def test_shell(self) -> None:
         html = SHELL_FIXTURE.read_text(encoding="utf-8")

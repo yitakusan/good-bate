@@ -14,6 +14,8 @@ from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup, Tag  # type: ignore[import-untyped]
 
+from app.scrapers.styles import with_style, yahoo_style
+
 BASE = "https://store.shopping.yahoo.co.jp"
 
 _YEN_RE = re.compile(r"([\d,]+)\s*円")
@@ -22,7 +24,6 @@ _STORE_ITEM_RE = re.compile(
     r"store\.shopping\.yahoo\.co\.jp/([^/?#]+)/([^/?#]+)\.html",
     re.I,
 )
-_VARIANT_RE = re.compile(r"[:：]\s*(.+)$")
 
 
 def is_yahoo_shopping_order_html(html: str) -> bool:
@@ -93,13 +94,7 @@ def _variant_label(item: Tag) -> str:
         if not text or text.startswith("発送目安"):
             continue
         parts.append(text)
-    raw = " / ".join(parts).strip()
-    if not raw:
-        return ""
-    match = _VARIANT_RE.search(raw)
-    if match:
-        return match.group(1).strip()
-    return raw
+    return yahoo_style(parts)
 
 
 def extract_yahoo_order_ref(html: str) -> str:
@@ -152,8 +147,7 @@ def _line_from_item(item: Tag) -> Optional[dict[str, Any]]:
     unit_cost = _parse_yen(_text(price_el)) if price_el else None
     qty = _parse_qty(_text(qty_el)) if qty_el else 1
     variant = _variant_label(item)
-    if variant and variant not in name:
-        name = f"{name} ({variant})"
+    name = with_style(name, variant)
 
     img = item.select_one("img[src]")
     image_src = str(img.get("src") or "") if img else ""

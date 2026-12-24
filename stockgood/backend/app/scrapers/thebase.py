@@ -16,6 +16,8 @@ from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup, Tag  # type: ignore[import-untyped]
 
+from app.scrapers.styles import with_style
+
 _YEN_RE = re.compile(r"[¥￥]\s*([\d,]+)")
 _QTY_RE = re.compile(r"(\d[\d,]*)\s*(?:点|qty)(?!\w)", re.I)
 _HOST_SKIP = (
@@ -170,8 +172,7 @@ def _line_from_row(row: Tag, shop: str) -> Optional[dict[str, Any]]:
         return None
     name = _text(item.select_one(".itemList__titleClamp"))
     extra = _variation(_text(item.select_one(".itemList__additionalInfo")))
-    if extra and extra not in name:
-        name = f"{name} ({extra})"
+    name = with_style(name, extra)
     if not name:
         return None
     link = item.select_one("a.itemList__title") or item.select_one("a.itemList__imgContainer")

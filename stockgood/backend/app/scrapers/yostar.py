@@ -27,6 +27,7 @@ from app.scrapers.preview import (
     _product_dict,
 )
 from app.scrapers.product_links import shop_host
+from app.scrapers.styles import is_written
 
 SHOP = "shop.yostar.co.jp"
 BASE = "https://shop.yostar.co.jp"
@@ -448,7 +449,7 @@ def parse_yostar_order_json(text: str) -> dict[str, Any]:
             continue
         name = _clean_product_name(str(row.get("name") or ""))
         sku_label = _clean_product_name(str(row.get("sku_name") or ""))
-        if sku_label and sku_label not in ("-",) and sku_label not in name:
+        if sku_label and sku_label not in ("-",) and not is_written(name, sku_label):
             name = f"{name} {sku_label}".strip()
         if not name:
             continue

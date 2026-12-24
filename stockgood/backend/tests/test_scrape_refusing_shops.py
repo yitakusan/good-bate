@@ -8,6 +8,7 @@ Samples are cut down from the real pages.
 import json
 import unittest
 from datetime import date
+from html import escape
 from unittest.mock import patch
 
 import httpx
@@ -214,26 +215,70 @@ class StoresTests(RefusingShopTests):
             self.assertEqual(got["release_date"], "2026-08-下旬")
             self.assertIsNone(got["expected_ship_at"])
 
+    def item_page(self, url: str, name: str, variations: list[tuple[str | None, int]], **ld_extra: str) -> str:
+        """variations: 款式名, 价格。只有一个款式时网站不写名字。"""
+        price = variations[0][1]
+        options = {
+            "itemName": name,
+            "salesPrice": price,
+            "browsingVariations": [
+                {"id": str(n), "name": style, "salesPrice": yen, "quantity": 0}
+                for n, (style, yen) in enumerate(variations)
+            ],
+        }
+        if "gtin" in ld_extra:
+            options |= {"preorderStart": "2027年2月上旬", "preorderEnd": "2027年2月中旬"}
+        return f"""{og_url(url)}<meta name="twitter:site" content="@stores_jp">
+            <meta property="product:price:amount" content="{price}">
+            <meta property="og:image" content="https://imagedelivery.net/x/a.jpg/fit=scale-down,w=1200">
+            {ld([{"@type": "Product", "name": name, "offers": {"price": price}, **ld_extra}])}
+            <h1><a href="/">NEEDY GIRL OVERDOSE OFFICIAL STORE</a></h1>
+            <p>販売期間</p><p>2026/12/17 20:00 〜 2027/01/17 23:59</p>
+            <section data-item-detail-options-value="{escape(json.dumps(options))}">
+            <h1 class="item_name">{name}</h1></section>{self.CART}"""
+
+    def test_every_style_is_a_row(self) -> None:
+        url = f"{self.SHOP}/items/6735ab57dacada00b8142fd4"
+        got = paste(self.item_page(url, "AKIRA REMIX ポスター", [("WHITE", 1320), ("BLACK", 1430)]))["products"]
+        self.assertEqual(
+            [(row["name"], row["unit_cost"], row["needs_choice"]) for row in got],
+            [("AKIRA REMIX ポスター WHITE", 1320.0, True), ("AKIRA REMIX ポスター BLACK", 1430.0, True)],
+        )
+
+    def test_shop_on_its_own_domain(self) -> None:
+        url = "https://internetangel.shop/items/6b1f57ba3ccce618c89c8733"
+        name = "【ニディガ展5事前通販】ぴえん猫グラフィックT"
+        got = self.one(self.item_page(url, name, [(None, 6600)], gtin="4573630294782"))
+        self.assertEqual((got["name"], got["shop"]), (name, "internetangel.shop"))
+        self.assertEqual((got["unit_cost"], got["barcode"]), (6600.0, "4573630294782"))
+        self.assertEqual((got["release_date"], got["expected_ship_at"]), ("2027-02-上旬", "2027-02"))
+        self.assertFalse(got.get("needs_choice"))
+
+        styles = [("M", 6600), ("L", 6600)]
+        got = paste(self.item_page(url, name, styles, gtin="4573630294782"))["products"]
+        self.assertEqual([(row["name"][-2:], row["barcode"]) for row in got], [(" M", ""), (" L", "")])
+
     def test_category_page_is_a_list(self) -> None:
-        def card(item: str, name: str, price: str) -> str:
-            return f"""<li id="{item}" class="c-itemList__item is-preorder">
+        def card(item: str, name: str, price: str = "") -> str:
+            shown = f'<span class="c-itemList__item-price-number" aria-label="{price}円"> ¥{price} </span>'
+            return f"""<li id="{item}" class="c-itemList__item">
                 <a class="c-itemList__item-link" href="/items/{item}"><p class="c-itemList__item-image">
                 <st-lazy-image :ratio="1.0" src="https://imagedelivery.net/x/{item}.jpg/fit=cover,w=460" alt="{name}">
                 </st-lazy-image></p><p class="c-itemList__item-name">{name}</p>
-                <span class="c-itemList__item-price-number" aria-label="{price}円"> ¥{price} </span>
-                <p class="c-itemList__item-preorder">予約販売</p></a></li>"""
+                {shown if price else "<p>SOLD OUT</p>"}</a></li>"""
 
+        # 卖完的商品不写价格。小分类里可能只剩一件有价格
         got = paste(
             f"""{og_url(self.SHOP + "/categories/6a227b5d191eb713f1a463da")}
             <h1 class="c-menu__title"><a href="/">SHIBUYA TSUTAYA</a></h1>{self.CART}
             <h1>CATEGORY 負けヒロインが多すぎる！</h1><ul class="c-itemList__list">"""
             + card("6a2295419391c40745ecfc29", "トートバッグ／デフォルメ", "2,750")
-            + card("6a2291c6b2c71d143f2a9b99", "アクリルスタンド／八奈見杏菜", "1,980")
+            + card("6a2291c6b2c71d143f2a9b99", "アクリルスタンド／八奈見杏菜")
             + "</ul>"
         )["products"]
         self.assertEqual(
             [(row["name"], row["unit_cost"]) for row in got],
-            [("トートバッグ／デフォルメ", 2750.0), ("アクリルスタンド／八奈見杏菜", 1980.0)],
+            [("トートバッグ／デフォルメ", 2750.0), ("アクリルスタンド／八奈見杏菜", None)],
         )
         self.assertEqual(got[0]["source_url"], f"{self.SHOP}/items/6a2295419391c40745ecfc29")
         self.assertIn("6a2295419391c40745ecfc29.jpg", got[0]["image_url"])
