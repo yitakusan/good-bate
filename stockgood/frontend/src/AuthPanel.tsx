@@ -104,7 +104,7 @@ export default function AuthPanel({
           />
         </label>
         {error ? <p className="error">{error}</p> : null}
-        <button type="submit" className="btn primary" disabled={busy}>
+        <button type="submit" className="btn btn-primary" disabled={busy}>
           {busy ? "提交中…" : mode === "register" ? "注册并登录" : "登录"}
         </button>
       </form>

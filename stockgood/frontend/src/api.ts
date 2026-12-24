@@ -288,7 +288,7 @@ export function confirmDeposit(code: string, payment_ref = "") {
 
 // ============================================================
 // FEATURE: ORDER_REQUEST
-// [API函数] staffConfirmDeposit / createOrderRequest / fetchPublicOrderRequests /
+// [API函数] staffConfirmDeposit / createOrderRequests / fetchPublicOrderRequests /
 //   fetchOrderRequestByCode / fetchOrderRequests / confirmOrderRequest / rejectOrderRequest
 // [调用页面] App.tsx 申请单 Tab；ApplyPage.tsx（公开提交）
 // [说明] fetchOrderRequestByCode 前端页面未调用（仅封装）
@@ -572,10 +572,11 @@ export function publicScrapeUrl(url: string, html?: string) {
   });
 }
 
-export function createOrderRequest(payload: OrderRequestCreate) {
-  return request<OrderRequestPublic>("/api/public/order-requests", {
+/** 整张清单一次提交，全部创建或都不创建。 */
+export function createOrderRequests(items: OrderRequestCreate[]) {
+  return request<OrderRequestPublic[]>("/api/public/order-requests/batch", {
     method: "POST",
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ items }),
   });
 }
 

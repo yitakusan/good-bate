@@ -14,6 +14,7 @@
 
 ## 功能目录
 
+- [FEATURE: HOME](#feature-home)
 - [FEATURE: AUTH](#feature-auth)
 - [FEATURE: USER_MANAGEMENT](#feature-user_management)
 - [FEATURE: CUSTOMER_PORTAL](#feature-customer_portal)
@@ -52,6 +53,30 @@
 - `/me` 改昵称 / 改密码（`POST /api/auth/change-password` 后端有、前端未接）
 - 定金凭证截图 + 支付单号、员工二次确认
 - 未登录不可查看公开申请列表
+
+---
+
+## FEATURE: HOME
+
+### 功能说明
+
+员工主页（`/`）。汇总货在哪一步、要处理的事、预计发货、本月账目和最近操作，点击后跳到对应页面。只读；唯一的写操作是「撤回」，复用 ACTION_LOG。
+
+### 前端
+
+- `frontend/src/HomeDesk.tsx`：汇总口径和界面
+- `frontend/src/App.tsx`：`loadHome()` 取数，`openOrders()` 带筛选条件打开订单页，侧栏 `NAV_SECTIONS`，页头和手机底栏
+- `frontend/src/staff-ui.css`：「主页」一节
+
+### 后端接口（全部为已有接口）
+
+- `GET /api/orders`、`GET /api/items`、`GET /api/stock-boxes`
+- `GET /api/shipments`、`GET /api/outbound-batches`、`GET /api/order-requests`
+- `GET /api/finance/summary`、`GET /api/action-logs`
+
+### 数据库
+
+无。
 
 ---
 
@@ -261,7 +286,7 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 
 ### 前端
 
-- `frontend/src/App.tsx`（`tab === "orders"`；`onSearch`、`createOrder`、`updateOrder`、`updateItem`）
+- `frontend/src/App.tsx`（`tab === "orders"`；`createOrder`、`updateOrder`、`updateItem`）
 - `frontend/src/api.ts`：`fetchOrders`、`createOrder`、`updateOrder`、`fetchItems`、`updateItem`、`fetchStats`、`fetchShops`、`fetchProductKinds`
 
 ### 后端接口
@@ -439,12 +464,13 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 
 - `frontend/src/ApplyPage.tsx`
 - `frontend/src/App.tsx`（`tab === "requests"`）
-- `frontend/src/api.ts`：`publicScrapeUrl`、`createOrderRequest`、`fetchPublicOrderRequests`、`fetchOrderRequestByCode`、`fetchOrderRequests`、`confirmOrderRequest`、`rejectOrderRequest`、`staffConfirmDeposit`、`confirmDeposit`
+- `frontend/src/api.ts`：`publicScrapeUrl`、`createOrderRequests`、`fetchPublicOrderRequests`、`fetchOrderRequestByCode`、`fetchOrderRequests`、`confirmOrderRequest`、`rejectOrderRequest`、`staffConfirmDeposit`、`confirmDeposit`
 
 ### 后端接口
 
 - `POST /api/public/scrape`
-- `POST /api/public/order-requests`
+- `POST /api/public/order-requests/batch`（申请页用，整张清单一次提交）
+- `POST /api/public/order-requests`（单款，保留给旧页面）
 - `GET /api/public/order-requests`
 - `GET /api/public/order-requests/{code}`
 - `GET /api/order-requests`
@@ -465,6 +491,10 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 ### 依赖关系
 
 `AUTH`、`ORDER_IMPORT`（公开抓取）、确认后可创建 `ORDER`。统计见 `APPLY_STATS`。
+
+### 测试
+
+- `backend/tests/test_order_request_batch.py`（一次提交 25 款、一款不合格全部不创建、限流按提交次数算）
 
 ---
 
@@ -903,7 +933,7 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 
 ### 用户入口
 
-员工主界面页头隧道按钮（管理员启停）。
+员工主界面侧栏底部的隧道开关（管理员启停）。
 
 ### 前端
 
@@ -972,8 +1002,12 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 | `backend/app/models.py` | Pydantic 请求/响应 | 全部 API |
 | `frontend/src/api-types.generated.ts` | OpenAPI 生成的 TS 类型 | `api.ts` |
 | `frontend/src/api.ts` | 浏览器 `fetch` 封装（类型引用生成文件） | 全部前端 |
-| `frontend/src/staff-ui.css` | 员工主界面侧边导航、护眼配色和响应式样式（限定 `.app`） | 员工端各 Tab |
-| `frontend/src/styles.css` | 全局共享基础样式与客户页面样式 | 全部前端 |
+| `frontend/src/staff-ui.css` | 员工主界面配色变量、侧栏、页头、各页面版式和响应式样式（限定 `.app`） | 员工端各 Tab |
+| `frontend/src/ui.tsx` | `Menu` 弹出菜单、`ActionBar` 勾选后的操作条、`MonthPicker` 月份选择 | 员工端各 Tab |
+| `frontend/src/customer-ui.css` | `/apply`、`/me` 的外观（限定 `.apply-page`） | ORDER_REQUEST / CUSTOMER_PORTAL |
+| `frontend/src/icons.tsx` | 员工界面线性图标 | 员工端各 Tab |
+| `frontend/src/assets/barlow-numerals.woff2` | 大号数字用的字体子集（OFL） | 员工端 |
+| `frontend/src/styles.css` | 全局共享基础样式和 `:root` 颜色 | 全部前端 |
 | `backend/app/settings.py` | 环境变量、库模式、CORS | SYSTEM / AUTH |
 | `backend/app/services/order_status.py` | 订单状态由明细汇总 | ORDER / INBOUND / OUTBOUND |
 | `backend/app/tracking_links.py` | 承运商查询 URL | INBOUND / OUTBOUND |

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from fastapi import HTTPException
 
@@ -173,9 +173,7 @@ def _public_out(row) -> dict[str, Any]:
     }
 
 
-def create_request(payload: OrderRequestCreate, user_id: Optional[int] = None) -> dict[str, Any]:
-    if not user_id:
-        raise HTTPException(status_code=401, detail="login required to submit order")
+def _insert_request(conn, payload: OrderRequestCreate, user_id: int, now: str):
     if payload.unit_cost is None:
         raise HTTPException(status_code=400, detail="unit_cost required for deposit")
     try:
@@ -184,62 +182,77 @@ def create_request(payload: OrderRequestCreate, user_id: Optional[int] = None) -
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="invalid unit_cost") from exc
 
-    now = _now()
     rate, deposit_amount = _calc_deposit(payload.unit_cost, payload.qty)
     if deposit_amount is None:
         raise HTTPException(status_code=400, detail="cannot calculate deposit")
 
+    code = _gen_global_code(conn)
+    account_no = _gen_account_order_no(conn, user_id)
+    cur = conn.execute(
+        """
+        INSERT INTO order_requests (
+            request_code, account_order_no, status, name, shop, unit_cost, image_url, source_url,
+            ip, barcode, qty, contact, note, user_id,
+            deposit_rate, deposit_amount, deposit_paid_at, payment_ref,
+            created_at, updated_at
+        ) VALUES (?, ?, 'pending_payment', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', ?, ?)
+        """,
+        (
+            code,
+            account_no,
+            payload.name.strip(),
+            (payload.shop or "").strip(),
+            payload.unit_cost,
+            (payload.image_url or "").strip(),
+            payload.source_url.strip(),
+            (payload.ip or "").strip(),
+            (payload.barcode or "").strip(),
+            max(1, int(payload.qty)),
+            (payload.contact or "").strip(),
+            (payload.note or "").strip(),
+            user_id,
+            rate,
+            deposit_amount,
+            now,
+            now,
+        ),
+    )
+    request_id = int(cur.lastrowid)
+    action_log.record(
+        conn,
+        "create_order_request",
+        f"待付定金 {account_no}（全站 {code}）· {payload.name.strip()[:40]} ×{payload.qty} · 定金 {deposit_amount}",
+        {
+            "order_request_id": request_id,
+            "request_code": code,
+            "account_order_no": account_no,
+            "deposit_amount": deposit_amount,
+        },
+    )
+    return conn.execute(
+        "SELECT * FROM order_requests WHERE id = ?", (request_id,)
+    ).fetchone()
+
+
+def create_requests(
+    payloads: list[OrderRequestCreate],
+    user_id: Optional[int] = None,
+    notify: Callable[[dict[str, Any], str], None] = notify_order_request_status,
+) -> list[dict[str, Any]]:
+    """一个事务里创建整张清单, 任何一款不合格就全部不创建."""
+    if not user_id:
+        raise HTTPException(status_code=401, detail="login required to submit order")
+    now = _now()
     with get_conn() as conn:
-        code = _gen_global_code(conn)
-        account_no = _gen_account_order_no(conn, int(user_id))
-        cur = conn.execute(
-            """
-            INSERT INTO order_requests (
-                request_code, account_order_no, status, name, shop, unit_cost, image_url, source_url,
-                ip, barcode, qty, contact, note, user_id,
-                deposit_rate, deposit_amount, deposit_paid_at, payment_ref,
-                created_at, updated_at
-            ) VALUES (?, ?, 'pending_payment', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', ?, ?)
-            """,
-            (
-                code,
-                account_no,
-                payload.name.strip(),
-                (payload.shop or "").strip(),
-                payload.unit_cost,
-                (payload.image_url or "").strip(),
-                payload.source_url.strip(),
-                (payload.ip or "").strip(),
-                (payload.barcode or "").strip(),
-                max(1, int(payload.qty)),
-                (payload.contact or "").strip(),
-                (payload.note or "").strip(),
-                int(user_id),
-                rate,
-                deposit_amount,
-                now,
-                now,
-            ),
-        )
-        request_id = int(cur.lastrowid)
-        action_log.record(
-            conn,
-            "create_order_request",
-            f"待付定金 {account_no}（全站 {code}）· {payload.name.strip()[:40]} ×{payload.qty} · 定金 {deposit_amount}",
-            {
-                "order_request_id": request_id,
-                "request_code": code,
-                "account_order_no": account_no,
-                "deposit_amount": deposit_amount,
-            },
-        )
-        row = conn.execute(
-            "SELECT * FROM order_requests WHERE id = ?", (request_id,)
-        ).fetchone()
-        out = _public_out(row)
-        full = _row_out(row)
-    notify_order_request_status(full, "pending_payment")
-    return out
+        conn.execute("BEGIN IMMEDIATE")
+        rows = [_insert_request(conn, payload, int(user_id), now) for payload in payloads]
+    for row in rows:
+        notify(_row_out(row), "pending_payment")
+    return [_public_out(row) for row in rows]
+
+
+def create_request(payload: OrderRequestCreate, user_id: Optional[int] = None) -> dict[str, Any]:
+    return create_requests([payload], user_id=user_id)[0]
 
 
 def confirm_deposit(

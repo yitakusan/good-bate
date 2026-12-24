@@ -13,6 +13,18 @@ export interface ActionLogOut {
   flow_to: string | null;
 }
 
+export interface Body_forwarder_import_apply_api_forwarder_import_apply_post {
+  file: string;
+}
+
+export interface Body_forwarder_import_preview_api_forwarder_import_preview_post {
+  file: string;
+}
+
+export interface Body_import_recipients_api_recipients_import_post {
+  file: string;
+}
+
 export interface Body_parse_retailer_cart_template_api_retailer_cart_parse_post {
   file: string;
 }
@@ -57,6 +69,13 @@ export interface FinanceSummaryOut {
   month: string;
   ordered: FinanceMonthBucket;
   outbound: FinanceOutboundBucket;
+}
+
+export interface GroceryDraftRequest {
+  boxes: Array<PackingListBox>;
+  recipients?: Record<string, unknown>;
+  ship_method?: string;
+  value_added?: string;
 }
 
 export interface HTTPValidationError {
@@ -124,6 +143,10 @@ export interface ItemOut {
   outbound_box_no: number | null;
   order_qty: number | null;
   order_image_url: string;
+}
+
+export interface ItemSplit {
+  keep_qty: number;
 }
 
 export interface ItemUpdate {
@@ -237,6 +260,10 @@ export interface OrderOut {
   shipping_fee_cny: number | null;
   order_total_cny: number | null;
   lines: Array<LineOut>;
+}
+
+export interface OrderRequestBatchCreate {
+  items: Array<OrderRequestCreate>;
 }
 
 export interface OrderRequestConfirm {
@@ -435,6 +462,11 @@ export interface OutboundBoxUpdate {
   height_cm?: number | null;
 }
 
+export interface OutboundDraftSave {
+  data: Record<string, unknown> | null;
+  base_rev: number | null;
+}
+
 export interface OutboundInvPreview {
   note?: string;
   boxes: Array<OutboundBoxCreate>;
@@ -461,6 +493,19 @@ export interface PackingListBox {
 
 export interface PackingListRequest {
   boxes: Array<PackingListBox>;
+}
+
+export interface RecipientIn {
+  name: string;
+  phone?: string;
+  country?: string;
+  postcode?: string;
+  province?: string;
+  city?: string;
+  district?: string;
+  address?: string;
+  id_number?: string;
+  note?: string;
 }
 
 export interface RegisterCustomerIn {

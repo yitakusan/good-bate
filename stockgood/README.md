@@ -91,6 +91,8 @@ deploy/            Docker / systemd
 | 目录 / 文件 | 用途 |
 |---|---|
 | `frontend/src/App.tsx` | 员工主界面（侧边分区导航、多 Tab，无独立出库页文件） |
+| `frontend/src/HomeDesk.tsx` | 员工主页 `/` |
+| `frontend/src/ui.tsx` | 员工页面共用的菜单、操作条、月份选择 |
 | `frontend/src/staff-ui.css` | 员工后台护眼配色、侧边导航与响应式样式 |
 | `frontend/src/ApplyPage.tsx` | 顾客申请 `/apply` |
 | `frontend/src/MePage.tsx` | 客户门户 `/me` |
@@ -119,7 +121,7 @@ deploy/            Docker / systemd
 | FINANCE | 财务汇总 | Tab 财务；出库运费 | `finance.py` | `/api/finance/summary` | 订单汇率、批次财务列 |
 | APPLY_STATS | 申请统计 | Tab 统计 | `apply_stats.py` | `GET /api/reports/apply` | `order_requests` |
 | ACTION_LOG | 操作撤回 | 顶部撤回条；Tab 日志 | `action_log.py` | `/api/action-logs*` | `action_logs` |
-| TUNNEL | Cloudflare 隧道 | 页头隧道按钮 | `tunnel_status.py` | `/api/tunnel*` | 无 |
+| TUNNEL | Cloudflare 隧道 | 侧栏底部隧道开关 | `tunnel_status.py` | `/api/tunnel*` | 无 |
 | SYSTEM | 健康/元信息/种类 | 启动时 `fetchMeta` | `main.py` | `/api/health`, `/api/meta` | 无 |
 
 完整表与调用链：[`docs/CODE_INDEX.md`](docs/CODE_INDEX.md)。
@@ -288,7 +290,7 @@ npm install
    - 日志里找到 `https://xxxx.trycloudflare.com`，把该链接发给朋友  
 3. **保持隧道窗口开着**；关掉 = 链接失效。本地服务用 `停止.bat` 关闭  
 4. 临时 URL **每次重启都会变**；链接等于短暂公网入口，用完即关
-5. **发给顾客的链接必须带 `/apply`**：`<隧道域名>/apply`（页头点「复制申请页」即可）。不要发根路径，否则会打开库存管理。
+5. **发给顾客的链接必须带 `/apply`**：`<隧道域名>/apply`（侧栏底部点「复制申请链接」即可）。不要发根路径，否则会打开库存管理。
 
 若出现 `Blocked request. This host is not allowed`：请重启前端（`停止.bat` 后再 `启动.bat` / `启动隧道.bat`）。`vite.config.ts` 已允许 `*.trycloudflare.com`。
 

@@ -19,6 +19,7 @@ import {
   type Order,
   type StockBox,
 } from "./api";
+import Icon from "./icons";
 
 type Unknown = { code: string; count: number; hint: string };
 
@@ -250,186 +251,205 @@ export default function ArrivalDesk({ onDone }: { onDone?: () => void }) {
     }
   }
 
-  return (
-    <section className="panel arrival-desk">
-      <p className="muted">
-        扫快递单号、订单号或任意一件商品条码找到订单，再逐件扫条码。多了、少了、认不出的都会标红；确认后实收件数进库，少到的部分留在「已下单」。
-      </p>
-      <form className="toolbar arrival-search" onSubmit={runSearch}>
-        <input
-          ref={queryRef}
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="快递单号 / 订单号 / 商品条码"
-        />
-        <button type="submit" className="btn primary" disabled={searching}>
-          {searching ? "查找中…" : "查找订单"}
-        </button>
-      </form>
-      {error && <p className="arrival-error">{error}</p>}
-      {done && <p className="arrival-done">{done}</p>}
+  const allMatched = scannedTotal === expectedTotal && !over.length;
+  const progress = expectedTotal ? Math.min(100, (scannedTotal / expectedTotal) * 100) : 0;
 
-      {results && !order && (
-        <div className="arrival-results">
-          {results.length === 0 && <p className="muted">没找到订单。快递单号没记在订单里时，可以改扫订单号或一件商品的条码。</p>}
-          {results.map((o) => {
-            const waiting = (o.lines ?? []).filter((l) => l.status === "ordered");
-            return (
-              <button key={o.id} type="button" className="arrival-result" onClick={() => pickOrder(o)}>
-                <strong>{o.order_ref || `#${o.id}`}</strong>
-                <span>{o.shop}</span>
-                <span>
-                  待到 {waiting.reduce((s, l) => s + l.qty, 0)} 件 / {waiting.length} 行
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      {order && (
-        <>
-          <div className="arrival-head">
-            <h2>
-              {order.order_ref || `#${order.id}`} <span className="muted">{order.shop}</span>
-            </h2>
-            <button type="button" className="btn" onClick={() => setOrder(null)}>
-              换订单
+  if (!order) {
+    return (
+      <section className="panel arrival-desk">
+        {done && <p className="arrival-done" role="status">{done}</p>}
+        <form className="arrival-start" onSubmit={runSearch}>
+          <label htmlFor="arrival-query">先扫这个包裹是哪一单</label>
+          <div className="arrival-input">
+            <Icon name="arrival" size={22} />
+            <input
+              id="arrival-query"
+              ref={queryRef}
+              value={query}
+              autoComplete="off"
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="快递单号 / 订单号 / 商品条形码"
+            />
+            <button type="submit" className="btn btn-primary" disabled={searching || !query.trim()}>
+              {searching ? "查找中…" : "查找订单"}
             </button>
           </div>
-          {order.note && <p className="muted">{order.note}</p>}
-          {lines.length === 0 ? (
-            <p className="muted">这个订单没有待进库的明细。</p>
-          ) : (
-            <>
-              <form className="toolbar arrival-scan" onSubmit={onScan}>
-                <input
-                  ref={scanRef}
-                  value={scan}
-                  onChange={(e) => setScan(e.target.value)}
-                  placeholder="扫商品条码，回车计 1 件"
-                />
-                <span className={scannedTotal === expectedTotal && !over.length ? "arrival-ok" : "arrival-warn"}>
-                  已扫 {scannedTotal} / {expectedTotal}
-                </span>
-              </form>
-              {lastScan && (
-                <p className={lastScan.bad ? "arrival-error" : "arrival-ok"}>{lastScan.text}</p>
-              )}
-              {unknowns.length > 0 && (
-                <div className="arrival-unknowns">
-                  <h3>认不出的条码</h3>
-                  {unknowns.map((u) => (
-                    <div key={u.code} className="arrival-unknown">
-                      <code>{u.code}</code> × {u.count}
-                      {u.hint && <span className="muted"> · {u.hint}</span>}
-                      {unassignedNoBarcode.length > 0 && (
-                        <select
-                          value=""
-                          onChange={(e) => e.target.value && assignUnknown(u.code, Number(e.target.value))}
-                        >
-                          <option value="">设为这一行的条码…</option>
-                          {unassignedNoBarcode.map((line) => (
-                            <option key={line.id} value={line.id}>
-                              {line.name}
-                            </option>
-                          ))}
-                        </select>
-                      )}
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() => setUnknowns((prev) => prev.filter((x) => x.code !== u.code))}
-                      >
-                        忽略
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-              <table className="arrival-table">
-                <thead>
-                  <tr>
-                    <th>商品</th>
-                    <th>条码</th>
-                    <th>应到</th>
-                    <th>实扫</th>
-                    <th>状态</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {lines.map((line) => {
-                    const got = counts[line.id] ?? 0;
-                    const state =
-                      got > line.qty ? "多了 " + (got - line.qty) : got === line.qty ? "齐" : got ? "少 " + (line.qty - got) : "未扫";
-                    const cls = got > line.qty ? "is-over" : got === line.qty ? "is-ok" : got ? "is-short" : "";
-                    return (
-                      <tr key={line.id} className={cls}>
-                        <td>{line.name}</td>
-                        <td>
-                          {barcodeOf(line) ? <code>{barcodeOf(line)}</code> : <span className="arrival-warn">无条码</span>}
-                        </td>
-                        <td>{line.qty}</td>
-                        <td className="arrival-count">
-                          <button type="button" className="btn" onClick={() => addCount(line.id, -1)}>
-                            −
-                          </button>
-                          <span>{got}</span>
-                          <button type="button" className="btn" onClick={() => addCount(line.id, 1)}>
-                            ＋
-                          </button>
-                          <button
-                            type="button"
-                            className="btn"
-                            onClick={() => setCounts((prev) => ({ ...prev, [line.id]: line.qty }))}
-                          >
-                            齐
-                          </button>
-                        </td>
-                        <td>{state}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-              <div className="toolbar arrival-confirm">
-                <label>
-                  快递单号
-                  <input value={tracking} onChange={(e) => setTracking(e.target.value)} placeholder="可留空" />
-                </label>
-                {currentBox ? (
-                  <span className="muted">订单已在库存箱 {currentBox.box_no}</span>
-                ) : (
-                  <label>
-                    放进
-                    <select value={boxChoice} onChange={(e) => setBoxChoice(e.target.value)}>
-                      <option value="new">新库存箱</option>
-                      <option value="none">先不放箱</option>
-                      {boxes
-                        .filter((box) => !box.parent_id)
-                        .map((box) => (
-                          <option key={box.id} value={box.id}>
-                            库存箱 {box.box_no}
-                            {box.note ? ` · ${box.note}` : ""}
-                          </option>
-                        ))}
+          <p className="muted">找到订单后逐件扫条形码。只有扫到的件数会进库，少到的留在「已下单」等下次到货。</p>
+        </form>
+        {error && <p className="arrival-error" role="alert">{error}</p>}
+        {results && results.length === 0 && (
+          <div className="empty">没找到订单。快递单号没记在订单里时，改扫订单号或任意一件商品的条形码。</div>
+        )}
+        {results && results.length > 0 && (
+          <ul className="pick-list arrival-results">
+            {results.map((o) => {
+              const waiting = (o.lines ?? []).filter((l) => l.status === "ordered");
+              const image = o.lines.find((l) => l.image_url)?.image_url;
+              return (
+                <li key={o.id} className="pick-order">
+                  <button type="button" className="pick-order-open" onClick={() => pickOrder(o)}>
+                    {image
+                      ? <img className="order-preview" src={image} alt="" loading="lazy" referrerPolicy="no-referrer" />
+                      : <span className="order-preview placeholder" />}
+                    <span className="cell-stack">
+                      <strong>{o.order_ref || `#${o.id}`}</strong>
+                      <small>{o.shop || "没填店铺"}</small>
+                    </span>
+                    <span className="cell-stack pick-order-units">
+                      <span>{waiting.length ? `待到 ${waiting.length} 款 ${waiting.reduce((s, l) => s + l.qty, 0)} 件` : "已经全部进库"}</span>
+                    </span>
+                    <Icon name="chevron" size={17} />
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+    );
+  }
+
+  return (
+    <section className="panel arrival-desk">
+      <header className="section-head">
+        <h2>{order.order_ref || `#${order.id}`}</h2>
+        <span className="muted">{order.shop}</span>
+        <button type="button" className="btn bar-end" onClick={() => {
+          setOrder(null);
+          window.setTimeout(() => queryRef.current?.focus(), 50);
+        }}>
+          换一单
+        </button>
+      </header>
+      {order.note && <p className="list-note">备注：{order.note}</p>}
+      {lines.length === 0 ? (
+        <div className="empty">这个订单没有待进库的商品。</div>
+      ) : (
+        <>
+          <form className="arrival-scan" onSubmit={onScan}>
+            <div className="arrival-input">
+              <Icon name="arrival" size={22} />
+              <input
+                ref={scanRef}
+                value={scan}
+                autoComplete="off"
+                aria-label="商品条形码"
+                onChange={(e) => setScan(e.target.value)}
+                placeholder="扫商品条形码，回车算 1 件"
+              />
+            </div>
+            <div className={`arrival-progress${over.length ? " is-over" : allMatched ? " is-done" : ""}`}>
+              <span><b className="num">{scannedTotal}</b> / <b className="num">{expectedTotal}</b> 件</span>
+              <span className="home-meter" aria-hidden="true"><i style={{ width: `${progress}%` }} /></span>
+            </div>
+          </form>
+          <p className={`arrival-last${lastScan ? (lastScan.bad ? " is-bad" : " is-ok") : ""}`} role="status" aria-live="polite">
+            {lastScan ? lastScan.text : "等待扫码"}
+          </p>
+          {unknowns.length > 0 && (
+            <div className="arrival-unknowns">
+              <h3>认不出的条形码</h3>
+              {unknowns.map((u) => (
+                <div key={u.code} className="arrival-unknown">
+                  <code>{u.code}</code> {u.count} 件
+                  {u.hint && <span className="muted">{u.hint}</span>}
+                  {unassignedNoBarcode.length > 0 && (
+                    <select
+                      aria-label={`${u.code} 是哪件商品`}
+                      value=""
+                      onChange={(e) => e.target.value && assignUnknown(u.code, Number(e.target.value))}
+                    >
+                      <option value="">是下面哪件商品…</option>
+                      {unassignedNoBarcode.map((line) => (
+                        <option key={line.id} value={line.id}>
+                          {line.name}
+                        </option>
+                      ))}
                     </select>
-                  </label>
-                )}
-                <button
-                  type="button"
-                  className="btn primary"
-                  disabled={busy || !received.length || over.length > 0}
-                  onClick={confirm}
-                >
-                  {busy ? "进库中…" : `确认进库 ${scannedTotal} 件`}
-                </button>
-                {short.length > 0 && received.length > 0 && (
-                  <span className="arrival-warn">{short.length} 行没到齐</span>
-                )}
-              </div>
-            </>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-quiet"
+                    onClick={() => setUnknowns((prev) => prev.filter((x) => x.code !== u.code))}
+                  >
+                    忽略
+                  </button>
+                </div>
+              ))}
+            </div>
           )}
+          <ul className="line-list arrival-lines">
+            {lines.map((line) => {
+              const got = counts[line.id] ?? 0;
+              const state =
+                got > line.qty ? `多 ${got - line.qty} 件` : got === line.qty ? "齐了" : got ? `少 ${line.qty - got} 件` : "没扫";
+              const cls = got > line.qty ? "is-over" : got === line.qty ? "is-ok" : got ? "is-short" : "";
+              return (
+                <li key={line.id} className={`line-item ${cls}`}>
+                  <span className="product-thumb">
+                    {line.image_url ? <img src={line.image_url} alt="" loading="lazy" referrerPolicy="no-referrer" /> : "无图"}
+                  </span>
+                  <div className="line-item-name">
+                    <strong>{line.name}</strong>
+                    <small>{barcodeOf(line) || <span className="warn-text">没有条形码，扫一下再指定</span>}</small>
+                  </div>
+                  <div className="arrival-count" role="group" aria-label={`${line.name} 的实到件数`}>
+                    <button type="button" className="btn" aria-label="减 1 件" onClick={() => addCount(line.id, -1)}>−</button>
+                    <span><b className="num">{got}</b> / {line.qty}</span>
+                    <button type="button" className="btn" aria-label="加 1 件" onClick={() => addCount(line.id, 1)}>＋</button>
+                    <button
+                      type="button"
+                      className="btn"
+                      title="这一款全部到齐"
+                      onClick={() => setCounts((prev) => ({ ...prev, [line.id]: line.qty }))}
+                    >
+                      全到
+                    </button>
+                  </div>
+                  <span className="arrival-state">{state}</span>
+                </li>
+              );
+            })}
+          </ul>
+          {error && <p className="arrival-error" role="alert">{error}</p>}
+          <div className="action-bar">
+            <strong>
+              {over.length ? `${over.length} 款多了，先核对` : short.length && received.length ? `${short.length} 款没到齐` : `实到 ${scannedTotal} 件`}
+            </strong>
+            <div className="action-bar-actions">
+              <label>
+                快递单号
+                <input value={tracking} onChange={(e) => setTracking(e.target.value)} placeholder="可以不填" />
+              </label>
+              {currentBox ? (
+                <span>已在库存箱 {currentBox.box_no}</span>
+              ) : (
+                <label>
+                  放进
+                  <select value={boxChoice} onChange={(e) => setBoxChoice(e.target.value)}>
+                    <option value="new">新库存箱</option>
+                    <option value="none">先不放箱</option>
+                    {boxes
+                      .filter((box) => !box.parent_id)
+                      .map((box) => (
+                        <option key={box.id} value={box.id}>
+                          库存箱 {box.box_no}
+                          {box.note ? ` ${box.note}` : ""}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+              )}
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy || !received.length || over.length > 0}
+                onClick={confirm}
+              >
+                {busy ? "进库中…" : `确认进库 ${scannedTotal} 件`}
+              </button>
+            </div>
+          </div>
         </>
       )}
     </section>

@@ -4,7 +4,7 @@
 // [后端] POST /api/forwarder-import/preview  POST /api/forwarder-import/apply
 // 表里的客户姓名、电话、地址不会被读取或保存。
 // ============================================================
-import { useRef, useState } from "react";
+import { useState, type RefObject } from "react";
 import { getStaffHeaders } from "./api";
 
 type Parcel = {
@@ -35,8 +35,11 @@ async function post<T>(path: string, file: File): Promise<T> {
   return JSON.parse(text) as T;
 }
 
-export default function ForwarderImport({ onApplied }: { onApplied: (summary: string) => void }) {
-  const inputRef = useRef<HTMLInputElement>(null);
+/** 选文件的按钮在工作台的「导入」菜单里, 通过 inputRef 打开. */
+export default function ForwarderImport({ inputRef, onApplied }: {
+  inputRef: RefObject<HTMLInputElement | null>;
+  onApplied: (summary: string) => void;
+}) {
   const [file, setFile] = useState<File | null>(null);
   const [plan, setPlan] = useState<Preview | null>(null);
   const [busy, setBusy] = useState(false);
@@ -95,9 +98,6 @@ export default function ForwarderImport({ onApplied }: { onApplied: (summary: st
           if (next) void choose(next);
         }}
       />
-      <button type="button" className="btn" disabled={busy} onClick={() => inputRef.current?.click()}>
-        回单导入
-      </button>
       {(plan || error || busy) && (
         <div className="forwarder-panel">
           {busy && <p className="muted">处理中…</p>}
@@ -135,8 +135,8 @@ export default function ForwarderImport({ onApplied }: { onApplied: (summary: st
                   ))}
                 </tbody>
               </table>
-              <div className="toolbar">
-                <button type="button" className="btn primary" disabled={busy || !plan.matched} onClick={apply}>
+              <div className="form-foot">
+                <button type="button" className="btn btn-primary" disabled={busy || !plan.matched} onClick={apply}>
                   标记 {plan.matched} 个小包已发出
                 </button>
                 <button type="button" className="btn" disabled={busy} onClick={() => { setPlan(null); setFile(null); }}>
