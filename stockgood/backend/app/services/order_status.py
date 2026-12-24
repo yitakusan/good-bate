@@ -87,3 +87,31 @@ def group_items_by_order(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             order.append(key)
         groups[key]["items"].append(item)
     return [groups[k] for k in order]
+
+
+def outbound_quantities(conn, item_id: int, *, batch_id: int | None = None) -> dict:
+    batch_filter = " AND s.batch_id = ?" if batch_id is not None else ""
+    args = (item_id, batch_id) if batch_id is not None else (item_id,)
+    return dict(conn.execute(
+        f"""
+        SELECT COALESCE(SUM(si.qty), 0) AS packed,
+               COALESCE(SUM(CASE WHEN s.status = 'delivered' THEN si.qty END), 0) AS delivered
+        FROM shipment_items si JOIN shipments s ON s.id = si.shipment_id
+        WHERE si.item_id = ? AND s.direction = 'outbound'{batch_filter}
+        """,
+        args,
+    ).fetchone())
+
+
+def sync_outbound_item_status(conn, item_id: int) -> None:
+    item = conn.execute("SELECT qty, status FROM items WHERE id = ?", (item_id,)).fetchone()
+    if item is None or item["status"] == "cancelled":
+        return
+    quantities = outbound_quantities(conn, item_id)
+    if quantities["packed"] < item["qty"]:
+        status = "in_stock"
+    elif quantities["delivered"] < item["qty"]:
+        status = "outbound_shipped"
+    else:
+        status = "delivered"
+    conn.execute("UPDATE items SET status = ? WHERE id = ?", (status, item_id))

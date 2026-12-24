@@ -48,6 +48,7 @@ class LineCreate(BaseModel):
 
 
 class LineOut(BaseModel):
+    stock_qty: Optional[int] = None
     id: int
     order_id: int
     name: str
@@ -208,6 +209,63 @@ class ScrapeResult(BaseModel):
     order_total: Optional[float] = None
 
 
+# ============================================================
+# FEATURE: RETAILER_CART
+# ============================================================
+class RetailerCartLine(BaseModel):
+    source_url: str = ""
+    qty: int = Field(default=1, ge=1)
+    product_id: str = ""
+    shop: str = ""
+    skip_reason: str = ""
+    variant_id: str = ""
+    name: str = ""
+    image_url: str = ""
+    unit_cost: Optional[float] = None
+
+
+class RetailerCartShop(BaseModel):
+    host: str
+    label: str = ""
+    kind: str = "shopify"
+    tax: str = "inclusive"
+
+
+class RetailerCartParseResult(BaseModel):
+    eligible: list[RetailerCartLine]
+    skipped: list[RetailerCartLine]
+    allowed_hosts: list[str]
+    shops: list[RetailerCartShop] = Field(default_factory=list)
+    message: str = ""
+
+
+class RetailerCartAddRequest(BaseModel):
+    items: list[RetailerCartLine] = Field(min_length=1)
+
+
+class RetailerCartPost(BaseModel):
+    action: str
+    fields: dict[str, str] = Field(default_factory=dict)
+
+
+class RetailerCartShopCart(BaseModel):
+    shop: str
+    label: str = ""
+    kind: str = "shopify"
+    cart_url: str = ""
+    cart_urls: list[str] = Field(default_factory=list)
+    method: str = "get"
+    posts: list[RetailerCartPost] = Field(default_factory=list)
+    items: list[RetailerCartLine] = Field(default_factory=list)
+
+
+class RetailerCartAddResult(BaseModel):
+    cart_url: str = ""
+    carts: list[RetailerCartShopCart] = Field(default_factory=list)
+    message: str = ""
+    items: list[RetailerCartLine]
+
+
 class ItemBatchCreate(BaseModel):
     items: list[ItemCreate] = Field(min_length=1)
 
@@ -266,12 +324,19 @@ class ShipmentOut(BaseModel):
 # ============================================================
 # FEATURE: OUTBOUND_BATCH
 # ============================================================
+class OutboundBoxItemUpdate(BaseModel):
+    item_id: int = Field(ge=1)
+    qty: Optional[int] = Field(default=None, ge=1, strict=True)
+
+
 class OutboundBoxCreate(BaseModel):
     box_no: Optional[int] = Field(default=None, ge=1)
     carrier: Carrier = "other"
     tracking_no: str = Field(min_length=1)
     note: str = ""
-    item_ids: list[int] = Field(min_length=1)
+    item_ids: list[int] = Field(default_factory=list)
+    items: list[OutboundBoxItemUpdate] = Field(default_factory=list)
+    freight_jpy: Optional[float] = Field(default=None, ge=0)
     net_weight: Optional[float] = Field(default=None, ge=0)
     gross_weight: Optional[float] = Field(default=None, ge=0)
     length_cm: Optional[float] = Field(default=None, ge=0)
@@ -302,17 +367,13 @@ class OutboundBatchFinanceUpdate(BaseModel):
     invoice_ship_date: Optional[str] = None
 
 
-class OutboundBoxItemUpdate(BaseModel):
-    item_id: int = Field(ge=1)
-    qty: Optional[int] = Field(default=None, ge=1)
-
-
 class OutboundBoxUpdate(BaseModel):
     box_no: int = Field(ge=1)
     carrier: Carrier = "other"
     tracking_no: str = Field(min_length=1)
     note: str = ""
     items: list[OutboundBoxItemUpdate] = Field(min_length=1)
+    freight_jpy: Optional[float] = Field(default=None, ge=0)
     net_weight: Optional[float] = Field(default=None, ge=0)
     gross_weight: Optional[float] = Field(default=None, ge=0)
     length_cm: Optional[float] = Field(default=None, ge=0)
@@ -340,6 +401,34 @@ class OutboundInvPreview(BaseModel):
     invoice_ship_date: Optional[str] = None
 
 
+class PackingListBox(OutboundBoxCreate):
+    tracking_no: str = ""
+
+
+class PackingListRequest(BaseModel):
+    boxes: list[PackingListBox] = Field(min_length=1)
+
+
+class GroceryDraftRequest(PackingListRequest):
+    # 小包箱号 → 收件人 id
+    recipients: dict[int, int] = Field(default_factory=dict)
+    ship_method: str = ""
+    value_added: str = ""
+
+
+class RecipientIn(BaseModel):
+    name: str
+    phone: str = ""
+    country: str = "中国"
+    postcode: str = ""
+    province: str = ""
+    city: str = ""
+    district: str = ""
+    address: str = ""
+    id_number: str = ""
+    note: str = ""
+
+
 class OutboundBoxOut(BaseModel):
     id: int
     batch_id: int
@@ -356,6 +445,7 @@ class OutboundBoxOut(BaseModel):
     length_cm: Optional[float] = None
     width_cm: Optional[float] = None
     height_cm: Optional[float] = None
+    freight_jpy: Optional[float] = None
     items: list[ShipmentItemOut] = []
     order_groups: list[OrderGroupOut] = []
 
@@ -479,6 +569,16 @@ class StockBoxOut(BaseModel):
     orders: list[StockBoxOrderOut] = []
 
 
+class WarehouseOut(BaseModel):
+    id: int
+    name: str
+    created_at: str
+
+
+class WarehouseCreate(BaseModel):
+    name: str
+
+
 class StatsOut(BaseModel):
     ordered: int
     inbound_shipped: int
@@ -503,6 +603,8 @@ class ActionLogOut(BaseModel):
     undone_at: Optional[str] = None
     undoable: bool = False
     actor_user_id: Optional[int] = None
+    flow_from: Optional[str] = None
+    flow_to: Optional[str] = None
 
 
 # --- Auth ---

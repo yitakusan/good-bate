@@ -9,6 +9,12 @@ export interface ActionLogOut {
   undone_at: string | null;
   undoable: boolean;
   actor_user_id: number | null;
+  flow_from: string | null;
+  flow_to: string | null;
+}
+
+export interface Body_parse_retailer_cart_template_api_retailer_cart_parse_post {
+  file: string;
 }
 
 export interface ChangePasswordIn {
@@ -87,6 +93,7 @@ export interface ItemCreate {
 }
 
 export interface ItemOut {
+  stock_qty: number | null;
   id: number;
   order_id: number;
   name: string;
@@ -154,6 +161,7 @@ export interface LineCreate {
 }
 
 export interface LineOut {
+  stock_qty: number | null;
   id: number;
   order_id: number;
   name: string;
@@ -377,7 +385,9 @@ export interface OutboundBoxCreate {
   carrier?: "yamato" | "sagawa" | "other";
   tracking_no: string;
   note?: string;
-  item_ids: Array<number>;
+  item_ids?: Array<number>;
+  items?: Array<OutboundBoxItemUpdate>;
+  freight_jpy?: number | null;
   net_weight?: number | null;
   gross_weight?: number | null;
   length_cm?: number | null;
@@ -406,6 +416,7 @@ export interface OutboundBoxOut {
   length_cm: number | null;
   width_cm: number | null;
   height_cm: number | null;
+  freight_jpy: number | null;
   items: Array<ShipmentItemOut>;
   order_groups: Array<OrderGroupOut>;
 }
@@ -416,6 +427,7 @@ export interface OutboundBoxUpdate {
   tracking_no: string;
   note?: string;
   items: Array<OutboundBoxItemUpdate>;
+  freight_jpy?: number | null;
   net_weight?: number | null;
   gross_weight?: number | null;
   length_cm?: number | null;
@@ -432,10 +444,83 @@ export interface OutboundInvPreview {
   invoice_ship_date?: string | null;
 }
 
+export interface PackingListBox {
+  box_no: number | null;
+  carrier: "yamato" | "sagawa" | "other";
+  tracking_no: string;
+  note: string;
+  item_ids: Array<number>;
+  items: Array<OutboundBoxItemUpdate>;
+  freight_jpy: number | null;
+  net_weight: number | null;
+  gross_weight: number | null;
+  length_cm: number | null;
+  width_cm: number | null;
+  height_cm: number | null;
+}
+
+export interface PackingListRequest {
+  boxes: Array<PackingListBox>;
+}
+
 export interface RegisterCustomerIn {
   email: string;
   password: string;
   display_name?: string;
+}
+
+export interface RetailerCartAddRequest {
+  items: Array<RetailerCartLine>;
+}
+
+export interface RetailerCartAddResult {
+  cart_url: string;
+  carts: Array<RetailerCartShopCart>;
+  message: string;
+  items: Array<RetailerCartLine>;
+}
+
+export interface RetailerCartLine {
+  source_url: string;
+  qty: number;
+  product_id: string;
+  shop: string;
+  skip_reason: string;
+  variant_id: string;
+  name: string;
+  image_url: string;
+  unit_cost: number | null;
+}
+
+export interface RetailerCartParseResult {
+  eligible: Array<RetailerCartLine>;
+  skipped: Array<RetailerCartLine>;
+  allowed_hosts: Array<string>;
+  shops: Array<RetailerCartShop>;
+  message: string;
+}
+
+export interface RetailerCartPost {
+  action: string;
+  fields: Record<string, unknown>;
+}
+
+export interface RetailerCartShop {
+  host: string;
+  label: string;
+  kind: string;
+  tax: string;
+}
+
+export interface RetailerCartShopCart {
+  shop: string;
+  label: string;
+  kind: string;
+  cart_url: string;
+  cart_urls: Array<string>;
+  method: string;
+  posts: Array<RetailerCartPost>;
+  items: Array<RetailerCartLine>;
 }
 
 export interface ScrapeProduct {
@@ -600,4 +685,14 @@ export interface ValidationError {
   type: string;
   input: unknown;
   ctx: Record<string, unknown>;
+}
+
+export interface WarehouseCreate {
+  name: string;
+}
+
+export interface WarehouseOut {
+  id: number;
+  name: string;
+  created_at: string;
 }

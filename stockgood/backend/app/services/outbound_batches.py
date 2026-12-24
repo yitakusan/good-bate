@@ -5,15 +5,16 @@ from io import BytesIO
 from typing import Any, Optional
 
 from fastapi import HTTPException
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, Side
 from openpyxl.utils import get_column_letter
 
 from app.database import DATA_DIR, get_conn
 from app.services import action_log
-from app.services.order_status import sync_order_status
+from app.services.order_status import outbound_quantities, sync_order_status, sync_outbound_item_status
 from app.services.shipments import _shipment_with_items
 from app.services.stock_boxes import release_orders as release_stock_box_orders
+from app.warehouse_scope import ensure_visible, stamp_warehouse_id, warehouse_and
 
 # ============================================================
 # FEATURE: OUTBOUND_BATCH
@@ -38,17 +39,47 @@ def _as_float(value: Any) -> Optional[float]:
         return None
 
 
-def _require_shared_batch_tracking(boxes: list[dict[str, Any]]) -> str:
-    filled = [(box.get("tracking_no") or "").strip() for box in boxes]
-    nonempty = [t for t in filled if t]
-    if not nonempty:
-        raise HTTPException(status_code=400, detail="出库批次需要运单号")
-    if len(set(nonempty)) > 1:
-        raise HTTPException(
-            status_code=400,
-            detail="同一出库批次必须使用同一个运单号",
-        )
-    return nonempty[0]
+def _require_each_box_tracking(boxes: list[dict[str, Any]]) -> list[str]:
+    """Each outbound box has its own tracking; do not force a shared number."""
+    out: list[str] = []
+    for i, box in enumerate(boxes, start=1):
+        tracking = (box.get("tracking_no") or "").strip()
+        if not tracking:
+            raise HTTPException(status_code=400, detail=f"第{i}箱需要运单号")
+        out.append(tracking)
+    return out
+
+
+def _assert_trackings_free(
+    conn,
+    trackings: list[str],
+    *,
+    exclude_batch_id: Optional[int] = None,
+) -> None:
+    checked: set[str] = set()
+    for tracking in trackings:
+        if tracking in checked:
+            continue
+        checked.add(tracking)
+        if exclude_batch_id is None:
+            exists = conn.execute(
+                "SELECT id FROM shipments WHERE tracking_no = ?",
+                (tracking,),
+            ).fetchone()
+        else:
+            exists = conn.execute(
+                """
+                SELECT id FROM shipments
+                WHERE tracking_no = ?
+                  AND NOT (batch_id = ? AND direction = 'outbound')
+                """,
+                (tracking, exclude_batch_id),
+            ).fetchone()
+        if exists:
+            raise HTTPException(
+                status_code=409,
+                detail=f"运单号已被其他出库批次或进库使用: {tracking}",
+            )
 
 
 def _payment_status(receivable: Optional[float], received: float) -> str:
@@ -71,6 +102,30 @@ def _compute_freight_cny(
     if rate <= 0:
         return None
     return round(float(unit_price) * float(weight) * float(rate), 2)
+
+
+def _parse_freight_jpy(box: dict[str, Any]) -> Optional[float]:
+    if "freight_jpy" not in box:
+        return None
+    raw = box.get("freight_jpy")
+    if raw is None or raw == "":
+        return None
+    val = _as_float(raw)
+    if val is None or val < 0:
+        raise HTTPException(status_code=400, detail="freight_jpy must be >= 0")
+    return val
+
+
+def _freight_cny_from_boxes(
+    boxes: list[dict[str, Any]],
+    unit_price: Optional[float],
+    weight: Optional[float],
+    rate: Optional[float],
+) -> Optional[float]:
+    amounts = [b.get("freight_jpy") for b in boxes]
+    if amounts and all(v is not None for v in amounts) and rate is not None and rate > 0:
+        return round(sum(float(v) for v in amounts) * float(rate), 2)
+    return _compute_freight_cny(unit_price, weight, rate)
 
 
 def _recompute_batch_totals(
@@ -105,6 +160,7 @@ def _box_out(conn, shipment_id: int) -> dict[str, Any]:
         "length_cm": _as_float(ship.get("length_cm")),
         "width_cm": _as_float(ship.get("width_cm")),
         "height_cm": _as_float(ship.get("height_cm")),
+        "freight_jpy": _as_float(ship.get("freight_jpy")),
         "items": ship["items"],
         "order_groups": ship["order_groups"],
     }
@@ -114,8 +170,7 @@ def _batch_out(conn, batch_id: int) -> dict[str, Any]:
     batch = conn.execute(
         "SELECT * FROM outbound_batches WHERE id = ?", (batch_id,)
     ).fetchone()
-    if not batch:
-        raise HTTPException(status_code=404, detail="outbound batch not found")
+    ensure_visible(batch, "outbound batch not found")
     boxes = conn.execute(
         """
         SELECT id FROM shipments
@@ -163,9 +218,10 @@ def _batch_out(conn, batch_id: int) -> dict[str, Any]:
 def list_batches(limit: int = 50) -> list[dict[str, Any]]:
     limit = max(1, min(limit, 200))
     with get_conn() as conn:
+        wh_sql, wh_params = warehouse_and("warehouse_id")
         rows = conn.execute(
-            "SELECT id FROM outbound_batches ORDER BY id DESC LIMIT ?",
-            (limit,),
+            f"SELECT id FROM outbound_batches WHERE 1=1{wh_sql} ORDER BY id DESC LIMIT ?",
+            (*wh_params, limit),
         ).fetchall()
         return [_batch_out(conn, r["id"]) for r in rows]
 
@@ -175,10 +231,86 @@ def get_batch(batch_id: int) -> dict[str, Any]:
         return _batch_out(conn, batch_id)
 
 
+def _box_allocations(box: dict[str, Any], box_no: int) -> dict[int, Optional[int]]:
+    items = box.get("items") or []
+    legacy_ids = box.get("item_ids") or []
+    if items and legacy_ids:
+        raise HTTPException(status_code=400, detail=f"第{box_no}箱重复提供明细")
+    entries = items or [{"item_id": iid} for iid in legacy_ids]
+    if not entries:
+        raise HTTPException(status_code=400, detail=f"第{box_no}箱没有明细行")
+    quantities: dict[int, Optional[int]] = {}
+    for entry in entries:
+        iid = entry.get("item_id")
+        qty = entry.get("qty")
+        if type(iid) is not int or iid < 1 or iid in quantities:
+            raise HTTPException(status_code=400, detail=f"第{box_no}箱明细无效或重复")
+        if qty is not None and (type(qty) is not int or qty < 1):
+            raise HTTPException(status_code=400, detail=f"明细 #{iid} 数量必须是正整数")
+        quantities[iid] = qty
+    return quantities
+
+
+def _resolve_allocations(conn, allocations, *, batch_id=None):
+    item_ids = {iid for box in allocations for iid in box}
+    placeholders = ",".join("?" * len(item_ids))
+    rows = conn.execute(
+        f"""
+        SELECT i.*, o.warehouse_id
+        FROM items i LEFT JOIN orders o ON o.id = i.order_id
+        WHERE i.id IN ({placeholders})
+        """,
+        sorted(item_ids),
+    ).fetchall()
+    by_id = {int(row["id"]): row for row in rows}
+    if item_ids != by_id.keys():
+        raise HTTPException(status_code=404, detail="有商品明细不存在")
+
+    available = {}
+    for iid, row in by_id.items():
+        ensure_visible(row, "item not found")
+        if row["order_id"] is None:
+            raise HTTPException(status_code=400, detail=f"明细 #{iid} 未关联订单")
+        packed = outbound_quantities(conn, iid)
+        own = outbound_quantities(conn, iid, batch_id=batch_id)["packed"] if batch_id is not None else 0
+        if row["status"] != "in_stock" and not (own and row["status"] == "outbound_shipped"):
+            raise HTTPException(status_code=400, detail=f"「{row['name']}」不在本批次可用库存中")
+        available[iid] = int(row["qty"]) - packed["packed"] + own
+
+    totals: dict[int, int] = {}
+    resolved = []
+    for box in allocations:
+        quantities = {}
+        for iid, qty in box.items():
+            qty = available[iid] if qty is None else qty
+            totals[iid] = totals.get(iid, 0) + qty
+            if qty < 1 or totals[iid] > available[iid]:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"「{by_id[iid]['name']}」的装箱数量超过可用数量 {max(0, available[iid])}",
+                )
+            quantities[iid] = qty
+        resolved.append(quantities)
+    return by_id, resolved, totals
+
+
+def _first_outbound_batch(conn, order_id: int) -> Optional[int]:
+    return conn.execute(
+        """
+        SELECT MIN(s.batch_id)
+        FROM items i JOIN shipment_items si ON si.item_id = i.id
+        JOIN shipments s ON s.id = si.shipment_id
+        WHERE i.order_id = ? AND s.direction = 'outbound'
+        """,
+        (order_id,),
+    ).fetchone()[0]
+
+
 def _lock_receivables(
     conn,
-    item_ids: set[int],
+    quantities: dict[int, int],
     order_ids: set[int],
+    batch_id: Optional[int] = None,
 ) -> dict[str, Optional[float]]:
     """Lock goods JPY/CNY at outbound create time using each order's rate."""
     goods_jpy = 0.0
@@ -189,20 +321,20 @@ def _lock_receivables(
     has_goods_cny = False
     has_ship_cny = False
 
-    placeholders = ",".join("?" * len(item_ids))
+    placeholders = ",".join("?" * len(quantities))
     lines = conn.execute(
         f"""
-        SELECT i.id, i.order_id, i.unit_cost, i.qty, o.exchange_rate
+        SELECT i.id, i.unit_cost, o.exchange_rate
         FROM items i
         JOIN orders o ON o.id = i.order_id
         WHERE i.id IN ({placeholders})
         """,
-        list(item_ids),
+        list(quantities),
     ).fetchall()
     for line in lines:
         if line["unit_cost"] is None:
             continue
-        line_jpy = float(line["unit_cost"]) * int(line["qty"])
+        line_jpy = float(line["unit_cost"]) * quantities[line["id"]]
         goods_jpy += line_jpy
         has_goods_priced = True
         rate = _as_float(line["exchange_rate"])
@@ -211,6 +343,9 @@ def _lock_receivables(
             has_goods_cny = True
 
     for oid in order_ids:
+        first_batch = _first_outbound_batch(conn, oid)
+        if first_batch is not None and (batch_id is None or first_batch < batch_id):
+            continue
         order = conn.execute(
             "SELECT shipping_fee, exchange_rate FROM orders WHERE id = ?",
             (oid,),
@@ -284,23 +419,11 @@ def create_batch(
         raise HTTPException(status_code=400, detail="freight_exchange_rate must be > 0")
 
     normalized: list[dict[str, Any]] = []
-    seen_items: set[int] = set()
     used_box_nos: set[int] = set()
-    batch_tracking = _require_shared_batch_tracking(boxes)
+    box_trackings = _require_each_box_tracking(boxes)
 
     for i, box in enumerate(boxes, start=1):
-        ids = list(box.get("item_ids") or [])
-        if not ids:
-            raise HTTPException(status_code=400, detail=f"第{i}箱没有明细行")
-        unique: list[int] = []
-        for iid in ids:
-            if iid in seen_items:
-                raise HTTPException(
-                    status_code=400, detail=f"明细行 #{iid} 被分到多个箱"
-                )
-            seen_items.add(iid)
-            unique.append(iid)
-
+        allocations = _box_allocations(box, i)
         carrier = (box.get("carrier") or "other").strip().lower()
         if carrier not in ("yamato", "sagawa", "other"):
             raise HTTPException(status_code=400, detail=f"第{i}箱承运商无效")
@@ -319,40 +442,27 @@ def create_batch(
             {
                 "box_no": box_no,
                 "carrier": carrier,
-                "tracking_no": batch_tracking,
+                "tracking_no": box_trackings[i - 1],
                 "note": (box.get("note") or "").strip(),
-                "item_ids": unique,
+                "quantities": allocations,
                 "net_weight": _as_float(box.get("net_weight")),
                 "gross_weight": _as_float(box.get("gross_weight")),
                 "length_cm": _as_float(box.get("length_cm")),
                 "width_cm": _as_float(box.get("width_cm")),
                 "height_cm": _as_float(box.get("height_cm")),
+                "freight_jpy": _parse_freight_jpy(box),
             }
         )
 
     with get_conn() as conn:
-        exists = conn.execute(
-            "SELECT id FROM shipments WHERE tracking_no = ?",
-            (batch_tracking,),
-        ).fetchone()
-        if exists:
-            raise HTTPException(
-                status_code=409,
-                detail=f"运单号已被其他出库批次或进库使用: {batch_tracking}",
-            )
+        conn.execute("BEGIN IMMEDIATE")
+        _assert_trackings_free(conn, box_trackings)
 
-        placeholders = ",".join("?" * len(seen_items))
-        rows = conn.execute(
-            f"""
-            SELECT id, order_id, order_ref, status, qty, name, barcode
-            FROM items WHERE id IN ({placeholders})
-            """,
-            list(seen_items),
-        ).fetchall()
-        by_id = {r["id"]: r for r in rows}
-        if len(by_id) != len(seen_items):
-            missing = [iid for iid in seen_items if iid not in by_id]
-            raise HTTPException(status_code=404, detail=f"items not found: {missing}")
+        by_id, resolved, totals = _resolve_allocations(
+            conn, [box["quantities"] for box in normalized]
+        )
+        for box, quantities in zip(normalized, resolved):
+            box["quantities"] = quantities
 
         no_barcode = [
             r
@@ -370,63 +480,13 @@ def create_batch(
                 ),
             )
 
-        for iid, row in by_id.items():
-            if row["status"] != "in_stock":
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"「{row['name']}」不是在库，不能出库",
-                )
-            if row["order_id"] is None:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"明细行 #{iid} 未关联订单",
-                )
-
-        already = conn.execute(
-            f"""
-            SELECT item_id FROM shipment_items
-            JOIN shipments s ON s.id = shipment_items.shipment_id
-            WHERE item_id IN ({placeholders}) AND s.direction = 'outbound'
-            """,
-            list(seen_items),
-        ).fetchall()
-        if already:
-            ids = [r["item_id"] for r in already]
-            raise HTTPException(
-                status_code=400, detail=f"items already in outbound shipment: {ids}"
-            )
-
-        # No partial outbound: every in_stock line of touched orders must be included
-        order_ids = {int(by_id[iid]["order_id"]) for iid in seen_items}
-        for oid in order_ids:
-            stock_rows = conn.execute(
-                """
-                SELECT id FROM items
-                WHERE order_id = ? AND status = 'in_stock'
-                """,
-                (oid,),
-            ).fetchall()
-            stock_ids = {r["id"] for r in stock_rows}
-            missing = stock_ids - seen_items
-            if missing:
-                ref = conn.execute(
-                    "SELECT order_ref FROM orders WHERE id = ?", (oid,)
-                ).fetchone()
-                label = (ref["order_ref"] if ref else "") or f"#{oid}"
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"订单 {label} 不能部分出库，未装箱的在库明细: "
-                        f"{sorted(missing)}"
-                    ),
-                )
-
+        order_ids = {int(row["order_id"]) for row in by_id.values()}
         batch_note = note.strip()
         if allow_missing_barcode and no_barcode:
             tag = f"【无条码特批】{special_note}"
             batch_note = f"{batch_note} | {tag}".strip(" |") if batch_note else tag
 
-        locked = _lock_receivables(conn, seen_items, order_ids)
+        locked = _lock_receivables(conn, totals, order_ids)
         freight_rate = (
             float(freight_exchange_rate) if freight_exchange_rate is not None else None
         )
@@ -438,7 +498,9 @@ def create_batch(
         freight_weight = (
             float(chargeable_weight) if chargeable_weight is not None else None
         )
-        freight_cny = _compute_freight_cny(freight_unit, freight_weight, freight_rate)
+        freight_cny = _freight_cny_from_boxes(
+            normalized, freight_unit, freight_weight, freight_rate
+        )
         receivable, pay_status, _ = _recompute_batch_totals(
             locked["goods_receivable_cny"], freight_cny, 0.0
         )
@@ -450,8 +512,8 @@ def create_batch(
                 goods_jpy, order_shipping_jpy, goods_receivable_cny,
                 freight_exchange_rate, freight_unit_price_jpy, chargeable_weight,
                 freight_cny, amount_receivable_cny, amount_received_cny,
-                payment_status, payment_note, invoice_ship_date
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '', ?)
+                payment_status, payment_note, invoice_ship_date, warehouse_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '', ?, ?)
             """,
             (
                 batch_note,
@@ -466,26 +528,20 @@ def create_batch(
                 receivable,
                 pay_status,
                 (invoice_ship_date or "").strip() or None,
+                stamp_warehouse_id(conn),
             ),
         )
         batch_id = int(cur.lastrowid)
         shipment_ids: list[int] = []
-        item_restores: list[dict[str, Any]] = []
-        order_restores = {
-            oid: conn.execute(
-                "SELECT status FROM orders WHERE id = ?", (oid,)
-            ).fetchone()["status"]
-            for oid in order_ids
-        }
-
         for box in sorted(normalized, key=lambda b: b["box_no"]):
             scur = conn.execute(
                 """
                 INSERT INTO shipments (
                     direction, carrier, tracking_no, shipped_at, status,
                     batch_id, box_no, note,
-                    net_weight, gross_weight, length_cm, width_cm, height_cm
-                ) VALUES ('outbound', ?, ?, ?, 'shipped', ?, ?, ?, ?, ?, ?, ?, ?)
+                    net_weight, gross_weight, length_cm, width_cm, height_cm,
+                    freight_jpy
+                ) VALUES ('outbound', ?, ?, ?, 'shipped', ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     box["carrier"],
@@ -499,42 +555,31 @@ def create_batch(
                     box.get("length_cm"),
                     box.get("width_cm"),
                     box.get("height_cm"),
+                    box.get("freight_jpy"),
                 ),
             )
             shipment_id = int(scur.lastrowid)
             shipment_ids.append(shipment_id)
-            for iid in box["item_ids"]:
-                item_restores.append(
-                    {"id": iid, "status": by_id[iid]["status"]}
-                )
+            for iid, qty in box["quantities"].items():
                 conn.execute(
-                    """
-                    INSERT INTO shipment_items (shipment_id, item_id, qty)
-                    VALUES (?, ?, ?)
-                    """,
-                    (shipment_id, iid, by_id[iid]["qty"]),
-                )
-                conn.execute(
-                    "UPDATE items SET status = 'outbound_shipped' WHERE id = ?",
-                    (iid,),
+                    "INSERT INTO shipment_items (shipment_id, item_id, qty) VALUES (?, ?, ?)",
+                    (shipment_id, iid, qty),
                 )
 
+        for iid in totals:
+            sync_outbound_item_status(conn, iid)
         for oid in order_ids:
             sync_order_status(conn, oid)
-
-        # Warehouse stock boxes are independent of outbound packing;
-        # once orders leave stock, drop them from any stock box.
         release_stock_box_orders(conn, order_ids)
 
         action_log.record(
             conn,
             "create_outbound_batch",
-            f"出库批次 #{batch_id}（{len(normalized)} 箱 / {len(seen_items)} 行）",
+            f"出库批次 #{batch_id}（{len(normalized)} 箱 / {sum(totals.values())} 件）",
             {
                 "batch_id": batch_id,
                 "shipment_ids": shipment_ids,
-                "item_restores": item_restores,
-                "order_restores": order_restores,
+                "quantity_allocations": True,
             },
         )
         return _batch_out(conn, batch_id)
@@ -555,8 +600,7 @@ def update_finance(batch_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         batch = conn.execute(
             "SELECT * FROM outbound_batches WHERE id = ?", (batch_id,)
         ).fetchone()
-        if not batch:
-            raise HTTPException(status_code=404, detail="outbound batch not found")
+        ensure_visible(batch, "outbound batch not found")
 
         freight_rate = (
             float(data["freight_exchange_rate"])
@@ -584,7 +628,20 @@ def update_finance(batch_id: int, payload: dict[str, Any]) -> dict[str, Any]:
             if value is not None and value < 0:
                 raise HTTPException(status_code=400, detail=f"{label} invalid")
 
-        freight_cny = _compute_freight_cny(freight_unit, freight_weight, freight_rate)
+        box_rows = conn.execute(
+            """
+            SELECT box_no, freight_jpy FROM shipments
+            WHERE batch_id = ? AND direction = 'outbound'
+            ORDER BY box_no, id
+            """,
+            (batch_id,),
+        ).fetchall()
+        freight_cny = _freight_cny_from_boxes(
+            [{"freight_jpy": _as_float(r["freight_jpy"])} for r in box_rows],
+            freight_unit,
+            freight_weight,
+            freight_rate,
+        )
         goods_cny = _as_float(batch["goods_receivable_cny"])
         received = (
             float(data["amount_received_cny"])
@@ -681,37 +738,11 @@ def update_batch(
         )
 
     normalized: list[dict[str, Any]] = []
-    seen_items: set[int] = set()
-    qty_by_item: dict[int, int] = {}
     used_box_nos: set[int] = set()
-    batch_tracking = _require_shared_batch_tracking(boxes)
+    box_trackings = _require_each_box_tracking(boxes)
 
     for i, box in enumerate(boxes, start=1):
-        raw_items = list(box.get("items") or [])
-        if not raw_items and box.get("item_ids"):
-            raw_items = [{"item_id": iid, "qty": None} for iid in box["item_ids"]]
-        if not raw_items:
-            raise HTTPException(status_code=400, detail=f"第{i}箱没有明细行")
-
-        item_ids: list[int] = []
-        for entry in raw_items:
-            iid = int(entry.get("item_id") or entry.get("id") or 0)
-            if iid < 1:
-                raise HTTPException(status_code=400, detail=f"第{i}箱明细无效")
-            if iid in seen_items:
-                raise HTTPException(
-                    status_code=400, detail=f"明细行 #{iid} 被分到多个箱"
-                )
-            seen_items.add(iid)
-            item_ids.append(iid)
-            qty_raw = entry.get("qty")
-            if qty_raw is not None:
-                qty = int(qty_raw)
-                if qty < 1:
-                    raise HTTPException(
-                        status_code=400, detail=f"明细行 #{iid} 数量必须 ≥ 1"
-                    )
-                qty_by_item[iid] = qty
+        allocations = _box_allocations(box, i)
 
         carrier = (box.get("carrier") or "other").strip().lower()
         if carrier not in ("yamato", "sagawa", "other"):
@@ -728,27 +759,29 @@ def update_batch(
             {
                 "box_no": box_no,
                 "carrier": carrier,
-                "tracking_no": batch_tracking,
+                "tracking_no": box_trackings[i - 1],
                 "note": (box.get("note") or "").strip(),
-                "item_ids": item_ids,
+                "quantities": allocations,
                 "net_weight": _as_float(box.get("net_weight")),
                 "gross_weight": _as_float(box.get("gross_weight")),
                 "length_cm": _as_float(box.get("length_cm")),
                 "width_cm": _as_float(box.get("width_cm")),
                 "height_cm": _as_float(box.get("height_cm")),
+                "freight_jpy": _parse_freight_jpy(box),
+                "freight_jpy_set": "freight_jpy" in box,
             }
         )
 
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         batch = conn.execute(
             "SELECT * FROM outbound_batches WHERE id = ?", (batch_id,)
         ).fetchone()
-        if not batch:
-            raise HTTPException(status_code=404, detail="outbound batch not found")
+        ensure_visible(batch, "outbound batch not found")
 
         ships = conn.execute(
             """
-            SELECT id, status, tracking_no FROM shipments
+            SELECT id, status, tracking_no, box_no, freight_jpy FROM shipments
             WHERE batch_id = ? AND direction = 'outbound'
             """,
             (batch_id,),
@@ -760,10 +793,18 @@ def update_batch(
                 status_code=400,
                 detail="已有箱子签收，不能再编辑该批次",
             )
+        old_freight_by_box = {
+            int(s["box_no"]): _as_float(s["freight_jpy"])
+            for s in ships
+            if s["box_no"] is not None
+        }
+        for box in normalized:
+            if not box.get("freight_jpy_set"):
+                box["freight_jpy"] = old_freight_by_box.get(int(box["box_no"]))
 
         old_rows = conn.execute(
             """
-            SELECT si.item_id, si.qty, i.order_id, i.status
+            SELECT si.item_id, i.order_id
             FROM shipment_items si
             JOIN shipments s ON s.id = si.shipment_id
             JOIN items i ON i.id = si.item_id
@@ -774,47 +815,13 @@ def update_batch(
         old_item_ids = {int(r["item_id"]) for r in old_rows}
         old_order_ids = {int(r["order_id"]) for r in old_rows if r["order_id"]}
 
-        exists = conn.execute(
-            """
-            SELECT id FROM shipments
-            WHERE tracking_no = ?
-              AND NOT (batch_id = ? AND direction = 'outbound')
-            """,
-            (batch_tracking, batch_id),
-        ).fetchone()
-        if exists:
-            raise HTTPException(
-                status_code=409,
-                detail=f"运单号已被其他出库批次或进库使用: {batch_tracking}",
-            )
+        _assert_trackings_free(conn, box_trackings, exclude_batch_id=batch_id)
 
-        placeholders = ",".join("?" * len(seen_items))
-        rows = conn.execute(
-            f"""
-            SELECT id, order_id, order_ref, status, qty, name, barcode
-            FROM items WHERE id IN ({placeholders})
-            """,
-            list(seen_items),
-        ).fetchall()
-        by_id = {int(r["id"]): r for r in rows}
-        if len(by_id) != len(seen_items):
-            missing = [iid for iid in seen_items if iid not in by_id]
-            raise HTTPException(status_code=404, detail=f"items not found: {missing}")
-
-        for iid, row in by_id.items():
-            st = row["status"]
-            if iid in old_item_ids:
-                if st not in ("outbound_shipped", "in_stock"):
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"明细 #{iid} 状态不可编辑: {st}",
-                    )
-            else:
-                if st != "in_stock":
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"明细 #{iid} 不在库，不能加入批次",
-                    )
+        by_id, resolved, totals = _resolve_allocations(
+            conn, [box["quantities"] for box in normalized], batch_id=batch_id
+        )
+        for box, quantities in zip(normalized, resolved):
+            box["quantities"] = quantities
 
         no_barcode = [
             r for r in by_id.values() if not (r["barcode"] or "").strip()
@@ -828,63 +835,28 @@ def update_batch(
             )
 
         order_ids = {int(r["order_id"]) for r in by_id.values() if r["order_id"]}
-        # Full-order rule among in_stock + this batch
-        for oid in order_ids:
-            eligible = conn.execute(
+        for oid in order_ids - old_order_ids:
+            first = _first_outbound_batch(conn, oid)
+            fee = conn.execute("SELECT shipping_fee FROM orders WHERE id = ?", (oid,)).fetchone()
+            if first is not None and first > batch_id and fee and fee["shipping_fee"]:
+                raise HTTPException(status_code=409, detail="此订单的店铺运费已计入后续批次，请将货品加到该批或新建批次")
+
+        for oid in old_order_ids - order_ids:
+            if _first_outbound_batch(conn, oid) != batch_id:
+                continue
+            later = conn.execute(
                 """
-                SELECT id FROM items
-                WHERE order_id = ?
-                  AND (
-                    status = 'in_stock'
-                    OR id IN (
-                      SELECT si.item_id FROM shipment_items si
-                      JOIN shipments s ON s.id = si.shipment_id
-                      WHERE s.batch_id = ? AND s.direction = 'outbound'
-                    )
-                  )
+                SELECT 1 FROM items i JOIN shipment_items si ON si.item_id = i.id
+                JOIN shipments s ON s.id = si.shipment_id
+                WHERE i.order_id = ? AND s.direction = 'outbound' AND s.batch_id > ?
                 """,
                 (oid, batch_id),
-            ).fetchall()
-            eligible_ids = {int(r["id"]) for r in eligible}
-            missing = eligible_ids - seen_items
-            if missing:
-                ref = conn.execute(
-                    "SELECT order_ref FROM orders WHERE id = ?", (oid,)
-                ).fetchone()
-                label = (ref["order_ref"] if ref else "") or f"#{oid}"
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"订单 {label} 不能部分出库，未装箱的明细: "
-                        f"{sorted(missing)}"
-                    ),
-                )
+            ).fetchone()
+            fee = conn.execute("SELECT shipping_fee FROM orders WHERE id = ?", (oid,)).fetchone()
+            if later and fee and fee["shipping_fee"]:
+                raise HTTPException(status_code=409, detail="此订单的店铺运费已计入本批次，且有后续批次，不能整单从本批次移除")
 
-        # Apply qty updates before rebuild
-        for iid, qty in qty_by_item.items():
-            conn.execute("UPDATE items SET qty = ? WHERE id = ?", (qty, iid))
-
-        # Release removed items back to stock
-        removed = old_item_ids - seen_items
-        for iid in removed:
-            conn.execute(
-                "UPDATE items SET status = 'in_stock' WHERE id = ?", (iid,)
-            )
-
-        # Delete old outbound shipments (shipment_items cascade)
-        for ship in ships:
-            conn.execute("DELETE FROM shipment_items WHERE shipment_id = ?", (ship["id"],))
-            conn.execute("DELETE FROM shipments WHERE id = ?", (ship["id"],))
-
-        # Refresh qty after updates
-        rows2 = conn.execute(
-            f"""
-            SELECT id, order_id, order_ref, status, qty, name, barcode
-            FROM items WHERE id IN ({placeholders})
-            """,
-            list(seen_items),
-        ).fetchall()
-        by_id = {int(r["id"]): r for r in rows2}
+        conn.execute("DELETE FROM shipments WHERE batch_id = ? AND direction = 'outbound'", (batch_id,))
 
         for box in sorted(normalized, key=lambda b: b["box_no"]):
             scur = conn.execute(
@@ -892,8 +864,9 @@ def update_batch(
                 INSERT INTO shipments (
                     direction, carrier, tracking_no, shipped_at, status,
                     batch_id, box_no, note,
-                    net_weight, gross_weight, length_cm, width_cm, height_cm
-                ) VALUES ('outbound', ?, ?, ?, 'shipped', ?, ?, ?, ?, ?, ?, ?, ?)
+                    net_weight, gross_weight, length_cm, width_cm, height_cm,
+                    freight_jpy
+                ) VALUES ('outbound', ?, ?, ?, 'shipped', ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     box["carrier"],
@@ -907,27 +880,26 @@ def update_batch(
                     box.get("length_cm"),
                     box.get("width_cm"),
                     box.get("height_cm"),
+                    box.get("freight_jpy"),
                 ),
             )
             shipment_id = int(scur.lastrowid)
-            for iid in box["item_ids"]:
+            for iid, qty in box["quantities"].items():
                 conn.execute(
-                    """
-                    INSERT INTO shipment_items (shipment_id, item_id, qty)
-                    VALUES (?, ?, ?)
-                    """,
-                    (shipment_id, iid, by_id[iid]["qty"]),
-                )
-                conn.execute(
-                    "UPDATE items SET status = 'outbound_shipped' WHERE id = ?",
-                    (iid,),
+                    "INSERT INTO shipment_items (shipment_id, item_id, qty) VALUES (?, ?, ?)",
+                    (shipment_id, iid, qty),
                 )
 
-        locked = _lock_receivables(conn, seen_items, order_ids)
+        for iid in old_item_ids | totals.keys():
+            sync_outbound_item_status(conn, iid)
+
+        locked = _lock_receivables(conn, totals, order_ids, batch_id=batch_id)
         freight_rate = _as_float(batch["freight_exchange_rate"])
         freight_unit = _as_float(batch["freight_unit_price_jpy"])
         freight_weight = _as_float(batch["chargeable_weight"])
-        freight_cny = _compute_freight_cny(freight_unit, freight_weight, freight_rate)
+        freight_cny = _freight_cny_from_boxes(
+            normalized, freight_unit, freight_weight, freight_rate
+        )
         received = _as_float(batch["amount_received_cny"]) or 0.0
         receivable, pay_status, _ = _recompute_batch_totals(
             locked["goods_receivable_cny"], freight_cny, received
@@ -984,8 +956,8 @@ def update_batch(
         action_log.record(
             conn,
             "update_outbound_batch",
-            f"编辑出库批次 #{batch_id}（{len(normalized)} 箱 / {len(seen_items)} 行）",
-            {"batch_id": batch_id, "item_ids": sorted(seen_items)},
+            f"编辑出库批次 #{batch_id}（{len(normalized)} 箱 / {sum(totals.values())} 件）",
+            {"batch_id": batch_id, "item_ids": sorted(totals)},
         )
         return _batch_out(conn, batch_id)
 
@@ -993,11 +965,11 @@ def update_batch(
 def confirm_batch(batch_id: int) -> dict[str, Any]:
     """Confirm all shipped boxes in a batch as delivered (user signed)."""
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         batch = conn.execute(
-            "SELECT id FROM outbound_batches WHERE id = ?", (batch_id,)
+            "SELECT id, warehouse_id FROM outbound_batches WHERE id = ?", (batch_id,)
         ).fetchone()
-        if not batch:
-            raise HTTPException(status_code=404, detail="outbound batch not found")
+        ensure_visible(batch, "outbound batch not found")
         ships = conn.execute(
             """
             SELECT id FROM shipments
@@ -1012,33 +984,21 @@ def confirm_batch(batch_id: int) -> dict[str, Any]:
             now = _now()
             item_rows = conn.execute(
                 """
-                SELECT i.id, i.order_id, i.status, i.arrived_at
+                SELECT i.id, i.order_id
                 FROM shipment_items si
                 JOIN items i ON i.id = si.item_id
                 WHERE si.shipment_id = ?
                 """,
                 (shipment_id,),
             ).fetchall()
-            order_ids: set[int] = set()
-            for r in item_rows:
-                if r["status"] == "cancelled":
-                    continue
-                conn.execute(
-                    "UPDATE items SET status = 'delivered', arrived_at = ? WHERE id = ?",
-                    (now, r["id"]),
-                )
-                if r["order_id"] is not None:
-                    order_ids.add(int(r["order_id"]))
             conn.execute(
-                """
-                UPDATE shipments
-                SET status = 'delivered', delivered_at = ?
-                WHERE id = ?
-                """,
+                "UPDATE shipments SET status = 'delivered', delivered_at = ? WHERE id = ?",
                 (now, shipment_id),
             )
-            for oid in order_ids:
-                sync_order_status(conn, oid)
+            for row in item_rows:
+                sync_outbound_item_status(conn, row["id"])
+                if row["order_id"] is not None:
+                    sync_order_status(conn, int(row["order_id"]))
 
         if ships:
             action_log.record(
@@ -1086,7 +1046,7 @@ def export_fee_detail_xlsx(batch_id: int) -> bytes:
                 if not item_row:
                     continue
                 unit = _as_float(item_row["unit_cost"])
-                qty = int(item_row["qty"])
+                qty = int(item["qty"])
                 amount_jpy = round(unit * qty, 2) if unit is not None else None
                 rate = _as_float(item_row["exchange_rate"])
                 if rate is not None and rate <= 0:
@@ -1291,7 +1251,7 @@ def export_inv_xlsx(batch_id: int) -> tuple[bytes, str]:
                 ).fetchone()
                 if not item_row:
                     continue
-                qty = int(item_row["qty"] or item.get("qty") or 0)
+                qty = int(item["qty"])
                 kind = kind_to_en(item_row["product_kind"] or "")
                 product_lines.append(
                     {
@@ -1344,38 +1304,18 @@ def export_inv_preview_xlsx(payload: dict[str, Any]) -> tuple[bytes, str]:
     boxes = list(payload.get("boxes") or [])
     if not boxes:
         raise HTTPException(status_code=400, detail="boxes required")
-    item_ids: list[int] = []
-    for i, box in enumerate(boxes, start=1):
-        ids = [int(x) for x in (box.get("item_ids") or [])]
-        if not ids:
-            raise HTTPException(status_code=400, detail=f"第{i}箱没有明细行")
-        item_ids.extend(ids)
-    if len(set(item_ids)) != len(item_ids):
-        raise HTTPException(status_code=400, detail="明细行不能重复分箱")
-
+    allocations = [_box_allocations(box, i) for i, box in enumerate(boxes, start=1)]
     with get_conn() as conn:
-        placeholders = ",".join("?" * len(item_ids))
-        rows = conn.execute(
-            f"""
-            SELECT id, barcode, qty, unit_cost, product_kind
-            FROM items WHERE id IN ({placeholders})
-            """,
-            item_ids,
-        ).fetchall()
-        by_id = {int(r["id"]): r for r in rows}
-        if len(by_id) != len(set(item_ids)):
-            missing = [iid for iid in set(item_ids) if iid not in by_id]
-            raise HTTPException(status_code=404, detail=f"items not found: {missing}")
+        by_id, resolved, _ = _resolve_allocations(conn, allocations)
 
         product_lines: list[dict[str, Any]] = []
         packing_lines: list[dict[str, Any]] = []
-        for i, box in enumerate(boxes, start=1):
+        for i, (box, quantities) in enumerate(zip(boxes, resolved), start=1):
             box_no = int(box.get("box_no") or i)
             kind_counts: dict[str, int] = {}
             box_qty = 0
-            for iid in box.get("item_ids") or []:
-                row = by_id[int(iid)]
-                qty = int(row["qty"] or 0)
+            for iid, qty in quantities.items():
+                row = by_id[iid]
                 kind = kind_to_en(row["product_kind"] or "")
                 product_lines.append(
                     {
@@ -1421,3 +1361,179 @@ def export_inv_preview_xlsx(payload: dict[str, Any]) -> tuple[bytes, str]:
             packing_lines=packing_lines,
         )
         return content, filename
+
+
+# ============================================================
+# FEATURE: SF_EXPORT
+# [业务逻辑] export_sf_xlsx / export_sf_preview_xlsx
+# [接口] GET .../sf.xlsx  POST .../preview-sf.xlsx
+# ============================================================
+def export_sf_xlsx(batch_id: int) -> tuple[bytes, str]:
+    """Export SF declaration sheet. Returns (bytes, filename)."""
+    from app.services.sf_template import (
+        build_sf_workbook,
+        format_ship_box_no,
+        parse_ship_date,
+    )
+
+    with get_conn() as conn:
+        batch = _batch_out(conn, batch_id)
+        product_lines: list[dict[str, Any]] = []
+        for box in batch["boxes"]:
+            box_no = int(box.get("box_no") or 0)
+            ship_box = format_ship_box_no(batch_id, box_no)
+            for item in box["items"]:
+                item_row = conn.execute(
+                    """
+                    SELECT i.barcode, i.qty, i.unit_cost, i.name, i.ip
+                    FROM items i WHERE i.id = ?
+                    """,
+                    (item["id"],),
+                ).fetchone()
+                if not item_row:
+                    continue
+                product_lines.append(
+                    {
+                        "ship_box_no": ship_box,
+                        "barcode": item_row["barcode"] or "",
+                        "name_cn": item_row["name"] or "",
+                        "brand": (item_row["ip"] or "").strip(),
+                        "qty": int(item["qty"]),
+                        "unit_price": _as_float(item_row["unit_cost"]),
+                    }
+                )
+        ship_date = parse_ship_date(batch.get("invoice_ship_date"))
+        return build_sf_workbook(
+            batch_id=batch_id,
+            ship_date=ship_date,
+            product_lines=product_lines,
+        )
+
+
+def export_sf_preview_xlsx(payload: dict[str, Any]) -> tuple[bytes, str]:
+    """Draft SF preview using batch_id=0 in filename."""
+    from app.services.sf_template import (
+        build_sf_workbook,
+        format_ship_box_no,
+        parse_ship_date,
+    )
+
+    boxes = list(payload.get("boxes") or [])
+    if not boxes:
+        raise HTTPException(status_code=400, detail="boxes required")
+    allocations = [_box_allocations(box, i) for i, box in enumerate(boxes, start=1)]
+    with get_conn() as conn:
+        by_id, resolved, _ = _resolve_allocations(conn, allocations)
+        product_lines: list[dict[str, Any]] = []
+        for i, (box, quantities) in enumerate(zip(boxes, resolved), start=1):
+            ship_box = format_ship_box_no(0, int(box.get("box_no") or i))
+            for iid, qty in quantities.items():
+                row = by_id[iid]
+                product_lines.append({
+                    "ship_box_no": ship_box,
+                    "barcode": row["barcode"] or "",
+                    "name_cn": row["name"] or "",
+                    "brand": (row["ip"] or "").strip(),
+                    "qty": qty,
+                    "unit_price": _as_float(row["unit_cost"]),
+                })
+        ship_date = parse_ship_date(payload.get("invoice_ship_date"))
+        return build_sf_workbook(
+            batch_id=0,
+            ship_date=ship_date,
+            product_lines=product_lines,
+        )
+
+
+def _draft_export_parcels(conn, boxes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    allocations = [_box_allocations(box, i) for i, box in enumerate(boxes, 1)]
+    by_id, resolved, _ = _resolve_allocations(conn, allocations)
+    return [
+        {**box, "box_no": box.get("box_no") or i,
+         "items": [{**dict(by_id[iid]), "qty": qty} for iid, qty in quantities.items()]}
+        for i, (box, quantities) in enumerate(zip(boxes, resolved), 1)
+    ]
+
+
+def export_grocery_xlsx(
+    *,
+    boxes: list[dict[str, Any]] | None = None,
+    batch_id: int | None = None,
+    box_nos: list[int] | None = None,
+    shipping_route: str = "",
+    recipient_ids: dict[int, int] | None = None,
+    ship_method: str = "",
+    value_added: str = "",
+) -> bytes:
+    """Export the merchandise and quantities assigned to the requested parcels."""
+    from app.services import recipients as recipients_svc
+
+    people = recipients_svc.get_many(sorted(set((recipient_ids or {}).values())))
+    by_box = {int(box_no): people[rid] for box_no, rid in (recipient_ids or {}).items()}
+    from app.services.grocery_template import build_grocery_xlsx
+
+    with get_conn() as conn:
+        conn.execute("BEGIN")
+        if batch_id is None:
+            parcels = _draft_export_parcels(conn, boxes or [])
+        else:
+            parcels = _batch_out(conn, batch_id)["boxes"]
+            if box_nos is not None:
+                selected = set(box_nos)
+                parcels = [box for box in parcels if box["box_no"] in selected]
+                if {box["box_no"] for box in parcels} != selected:
+                    raise HTTPException(status_code=404, detail="所选小包已变化，请刷新后重试")
+            items = [item for box in parcels for item in box["items"]]
+            ids = sorted({item["id"] for item in items})
+            if ids:
+                params = ",".join("?" for _ in ids)
+                rows = conn.execute(
+                    f"SELECT id, product_kind, ip, unit_cost FROM items WHERE id IN ({params})", ids,
+                ).fetchall()
+                fields_by_id = {row["id"]: dict(row) for row in rows}
+                for item in items:
+                    item.update(fields_by_id[item["id"]])
+
+    return build_grocery_xlsx(parcels, shipping_route, by_box, ship_method, value_added)
+
+
+def export_packing_xlsx(*, batch_id: Optional[int] = None, boxes=None) -> bytes:
+    """One row per parcel and item allocation; draft exports need no tracking or weights."""
+    with get_conn() as conn:
+        if batch_id is None:
+            parcels = _draft_export_parcels(conn, boxes)
+        else:
+            parcels = _batch_out(conn, batch_id)["boxes"]
+
+        wb = Workbook()
+        totals = wb.active
+        totals.title = "小包汇总"
+        totals.append(["箱号", "运单号", "件数", "净重 kg", "毛重 kg", "备注"])
+        details = wb.create_sheet("装箱明细")
+        details.append(["箱号", "运单号", "订单号", "品名", "条码", "件数"])
+
+        def append_text_safe(sheet, values):
+            sheet.append(values)
+            for cell in sheet[sheet.max_row]:
+                if isinstance(cell.value, str):
+                    cell.data_type = "s"
+
+        for box in sorted(parcels, key=lambda parcel: parcel["box_no"]):
+            number, tracking = box["box_no"], box.get("tracking_no") or ""
+            append_text_safe(totals, [
+                number, tracking, sum(item["qty"] for item in box["items"]),
+                box.get("net_weight"), box.get("gross_weight"), box.get("note") or "",
+            ])
+            for item in box["items"]:
+                append_text_safe(details, [
+                    number, tracking, item["order_ref"], item["name"], item["barcode"], item["qty"],
+                ])
+        for sheet, widths in ((totals, (10, 24, 10, 14, 14, 32)), (details, (10, 24, 26, 46, 22, 10))):
+            sheet.freeze_panes = "A2"
+            sheet.auto_filter.ref = sheet.dimensions
+            for column, width in enumerate(widths, 1):
+                sheet.column_dimensions[get_column_letter(column)].width = width
+                sheet.cell(1, column).font = Font(bold=True)
+        output = BytesIO()
+        wb.save(output)
+        return output.getvalue()

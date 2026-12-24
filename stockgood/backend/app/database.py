@@ -347,6 +347,7 @@ def init_db() -> None:
                 batch_id INTEGER,
                 box_no INTEGER,
                 note TEXT NOT NULL DEFAULT '',
+                freight_jpy REAL,
                 FOREIGN KEY (order_id) REFERENCES orders(id) ON DELETE SET NULL,
                 FOREIGN KEY (batch_id) REFERENCES outbound_batches(id) ON DELETE CASCADE
             );
@@ -424,6 +425,7 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_items_status ON items(status);
             CREATE INDEX IF NOT EXISTS idx_items_shop ON items(shop);
             CREATE INDEX IF NOT EXISTS idx_items_order_ref ON items(order_ref);
+            CREATE INDEX IF NOT EXISTS idx_shipment_items_item ON shipment_items(item_id);
             CREATE INDEX IF NOT EXISTS idx_shipments_status ON shipments(status);
             CREATE INDEX IF NOT EXISTS idx_action_logs_created ON action_logs(id DESC);
             CREATE INDEX IF NOT EXISTS idx_order_requests_status ON order_requests(status);
@@ -431,6 +433,46 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_stock_box_orders_box ON stock_box_orders(box_id);
             CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
             CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+
+            -- FEATURE: OUTBOUND  分包工作台草稿（以前只存在浏览器里）
+            CREATE TABLE IF NOT EXISTS outbound_drafts (
+                scope TEXT PRIMARY KEY,
+                data_json TEXT,
+                rev INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+
+            -- FEATURE: RECIPIENTS  发货收件人（2026-12-12 用户同意保存地址，用于一键导出发货模板）
+            CREATE TABLE IF NOT EXISTS recipients (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                phone TEXT NOT NULL DEFAULT '',
+                country TEXT NOT NULL DEFAULT '中国',
+                postcode TEXT NOT NULL DEFAULT '',
+                province TEXT NOT NULL DEFAULT '',
+                city TEXT NOT NULL DEFAULT '',
+                district TEXT NOT NULL DEFAULT '',
+                address TEXT NOT NULL DEFAULT '',
+                id_number TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            -- FEATURE: PRODUCT CATALOG  商品库：按商品链接记住名字 / JAN / 图片，抓取时自动补空字段（2026-12-12）
+            CREATE TABLE IF NOT EXISTS product_catalog (
+                url_key TEXT NOT NULL,
+                name_key TEXT NOT NULL,
+                source_url TEXT NOT NULL DEFAULT '',
+                shop TEXT NOT NULL DEFAULT '',
+                name TEXT NOT NULL DEFAULT '',
+                barcode TEXT NOT NULL DEFAULT '',
+                image_url TEXT NOT NULL DEFAULT '',
+                release_date TEXT NOT NULL DEFAULT '',
+                ip TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (url_key, name_key)
+            );
 
             -- FEATURE: SYSTEM  已应用的幂等迁移记录
             CREATE TABLE IF NOT EXISTS schema_migrations (
