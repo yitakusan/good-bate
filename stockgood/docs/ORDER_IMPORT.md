@@ -334,6 +334,8 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 6. 页面脚本里的 `goodsStkNo` (Bic Camera), 只有一个时才算
 7. 只有一个款式时, 主图文件名就是 JAN (movic、アソビストア、sofmap、animate)
 
+商品编号本身就是 JAN 的店 (ジャンプ公式、EDITH、ufotable 等) 用 `jan_from_code`, 只认 13 位。HMV、1999、Bic Camera、gamers 的商品编号是 8 位, 每十个就有一个碰巧通过 JAN-8 的校验。
+
 **不扫**无标注的 13 位数字 (避免统计 ID、BASE 页面噪音)。Shopify 变体 `sku` 只有校验通过才当 JAN。
 
 ### 7.4 发售与发货时间 (`release_text.py`)

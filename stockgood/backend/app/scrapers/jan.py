@@ -285,6 +285,15 @@ def extract_jan_near_product_name(text: str, product_name: str) -> Optional[str]
     return extract_jan_from_labeled_text(text)
 
 
+def jan_from_code(code: str) -> str:
+    """有的店用条码当商品编号（ジャンプ公式、EDITH、ufotable）。
+
+    只认 13 位：8 位的商品编号每十个就有一个碰巧通过 JAN-8 的校验（HMV、1999、Bic Camera、gamers）。
+    """
+    digits = normalize_jan_digits(code)
+    return (canonicalize_jan(digits, require_jp_prefix=True) or "") if len(digits) == 13 else ""
+
+
 _JAN_IN_IMAGE_RE = re.compile(r"(?<!\d)(\d{13})(?!\d)")
 
 
@@ -292,4 +301,4 @@ def jan_in_image(image_url: str) -> str:
     """有的店页面上不写条码，但商品图的文件名就是条码（movic、アソビストア、ソフマップ、animate）。"""
     parts = urlparse(image_url or "")
     found = _JAN_IN_IMAGE_RE.search(f"{parts.path}?{parts.query}")
-    return (canonicalize_jan(found.group(1), require_jp_prefix=True) or "") if found else ""
+    return jan_from_code(found.group(1)) if found else ""

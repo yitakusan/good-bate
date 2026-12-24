@@ -17,7 +17,7 @@ from typing import Any
 
 import httpx
 
-from app.scrapers.jan import canonicalize_jan
+from app.scrapers.jan import jan_from_code
 from app.scrapers.page_status import no_answer_message, refusal_message
 from app.scrapers.preview import HEADERS, _extract_release_from_text, _product_dict, _to_price
 from app.scrapers.product_links import product_id_in_link, shop_host
@@ -62,7 +62,7 @@ def products_from_api(item: dict[str, Any], code: str = "") -> list[dict[str, An
             shop=SHOP,
             unit_cost=_to_price(variation.get("price")),
             image_url=str(images[0].get("url") or "") if images else "",
-            barcode=canonicalize_jan(product_code, require_jp_prefix=True) or "",
+            barcode=jan_from_code(product_code),
             search_text=" ".join(works),
             release_date=release,
         )

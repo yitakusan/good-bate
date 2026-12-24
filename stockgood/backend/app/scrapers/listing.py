@@ -22,7 +22,7 @@ from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup, Tag
 
-from app.scrapers.jan import canonicalize_jan, extract_jan_from_labeled_text, jan_in_image
+from app.scrapers.jan import extract_jan_from_labeled_text, jan_from_code, jan_in_image
 from app.scrapers.preview import (
     PRICE_RE,
     _clean_product_name,
@@ -209,7 +209,7 @@ def _from_cards(soup: BeautifulSoup, page_url: str) -> tuple[list[dict[str, Any]
             unit_cost=_card_price(card),
             image_url=image_url,
             ip=_guess_product_ip(name, heading),
-            barcode=canonicalize_jan(product_id, require_jp_prefix=True)
+            barcode=jan_from_code(product_id)
             or extract_jan_from_labeled_text(text)
             or jan_in_image(image_url),
             release_date=_card_release(name, card),

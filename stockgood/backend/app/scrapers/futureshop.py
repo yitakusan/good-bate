@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 
-from app.scrapers.jan import canonicalize_jan, extract_jan_from_html
+from app.scrapers.jan import extract_jan_from_html, jan_from_code
 from app.scrapers.preview import (
     _clean_product_name,
     _extract_release_from_text,
@@ -116,7 +116,7 @@ def parse_futureshop_product_html(html: str, page_url: str = "") -> Optional[dic
     image = _image_from_page(soup, page_url, goods)
     barcode = ""
     if goods:
-        barcode = canonicalize_jan(goods, require_jp_prefix=True) or ""
+        barcode = jan_from_code(goods)
     if not barcode:
         barcode = extract_jan_from_html(html, soup) or ""
     return _product_dict(
@@ -159,7 +159,7 @@ def parse_futureshop_page(html: str, page_url: str = "") -> list[dict[str, Any]]
             "name": name,
             "source_url": product["source_url"].replace(goods, code),
             "image_url": product["image_url"].replace(goods, code),
-            "barcode": canonicalize_jan(code, require_jp_prefix=True) or "",
+            "barcode": jan_from_code(code),
             "needs_choice": True,
         }
         for code, name in names.items()

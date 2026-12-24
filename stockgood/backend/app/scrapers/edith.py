@@ -18,7 +18,7 @@ from typing import Any
 
 from bs4 import BeautifulSoup  # type: ignore[import-untyped]
 
-from app.scrapers.jan import canonicalize_jan
+from app.scrapers.jan import jan_from_code
 from app.scrapers.preview import (
     _extract_release_from_text,
     _meta,
@@ -146,7 +146,7 @@ def parse_edith_product_html(html: str, page_url: str = "") -> dict[str, Any] | 
         shop=SHOP,
         unit_cost=_to_price(state.get("price")),
         image_url=_meta(soup, "og:image"),
-        barcode=canonicalize_jan(product_id_in_link(page_url), require_jp_prefix=True) or "",
+        barcode=jan_from_code(product_id_in_link(page_url)),
         search_text=state.get("work", ""),
         release_date=_extract_release_from_text(f"発送予定日: {state.get('ship', '')}")
         or _extract_release_from_text(state.get("description", "")),

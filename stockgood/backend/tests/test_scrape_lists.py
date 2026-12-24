@@ -74,6 +74,25 @@ class ListPageTests(unittest.TestCase):
         self.assertIn("列表页读到 1 件", result["message"])
         self.assertRegex(result["message"], "另有 2 件在源代码里没写品名，没有读.*Copy outerHTML")
 
+    def test_eight_digit_product_numbers_are_not_barcodes(self) -> None:
+        # 17500012 碰巧通过 JAN-8 的校验
+        url = "https://www.hmv.co.jp/select/vinyl/list/"
+        cards = "".join(
+            f'<li><a href="https://www.hmv.co.jp/product/detail/{number}">{name}</a><p>5,500円(税込)</p></li>'
+            for number, name in ((17500012, "Wings Over America"), (17416455, "Nevermind"))
+        )
+        result = scrape(url, {url: f"<ul>{cards}</ul>"})
+        self.assertEqual([row["barcode"] for row in result["products"]], ["", ""])
+        self.assertIn("列表页没写 JAN", result["message"])
+        # 13 位的条码当商品编号的店照样读
+        url = "https://jumpcs.shueisha.co.jp/shop/r/r20082/"
+        cards = "".join(
+            f'<li><a href="/shop/g/g{number}/">{name}</a><p>770円(税込)</p></li>'
+            for number, name in ((4530430599066, "缶バッジ"), (4530430599363, "ジオラマフィギュア"))
+        )
+        rows = scrape(url, {url: f"<ul>{cards}</ul>"})["products"]
+        self.assertEqual([row["barcode"] for row in rows], ["4530430599066", "4530430599363"])
+
     def test_pasted_list_page_without_its_address(self) -> None:
         html = gk_page(card(6105, "缶バッジ エリカ", "550円(税込)"), card(6106, "アクリルスタンド", "1,650円(税込)"))
         html = html.replace('href="/', f'href="{GK}/').replace('data-src="/', f'data-src="{GK}/')
