@@ -16,6 +16,8 @@ from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup, Tag  # type: ignore[import-untyped]
 
+from app.scrapers.styles import with_style
+
 _YEN_RE = re.compile(r"[¥￥]\s*([\d,]+)")
 _QTY_RE = re.compile(r"(\d[\d,]*)\s*(?:点|qty)(?!\w)", re.I)
 _HOST_SKIP = (
@@ -46,9 +48,10 @@ def is_thebase_receipt_html(html: str) -> bool:
     lower = text.lower()
     if "dynamicreceipts" in lower or "dynamic_receipts" in lower:
         return True
-    if "itemlist__titleclamp" not in lower and "itemlist__title" not in lower:
-        return False
-    return "x_uniquekey" in lower or "thebase" in lower or "点" in text or "qty" in lower
+    if "itemlist__titleclamp" in lower:
+        return True
+    # 店铺首页和分类页的商品格子也叫 itemList__title，要有注文 ID 才是订单
+    return "itemlist__title" in lower and ("x_uniquekey" in lower or "注文id" in lower or "order id" in lower)
 
 
 def _text(node: Optional[Tag]) -> str:
@@ -169,8 +172,7 @@ def _line_from_row(row: Tag, shop: str) -> Optional[dict[str, Any]]:
         return None
     name = _text(item.select_one(".itemList__titleClamp"))
     extra = _variation(_text(item.select_one(".itemList__additionalInfo")))
-    if extra and extra not in name:
-        name = f"{name} ({extra})"
+    name = with_style(name, extra)
     if not name:
         return None
     link = item.select_one("a.itemList__title") or item.select_one("a.itemList__imgContainer")

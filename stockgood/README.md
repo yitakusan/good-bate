@@ -331,8 +331,8 @@ npm install
 
 - Yamato 跳转到其官方查询 URL；佐川急便也跳转到官方查询 URL。界面的「查物流」在新标签页打开。
 - 应用不会抓取 Yamato 或佐川的物流轨迹页面，也不会用 iframe 嵌入这些页面。
-- Shopify 店铺根页或 `/products` 通过 `products.json` 最多抓取 5 页（约 250 件）；系列页通过 collection `products.json` 抓取；单品页同样返回单元素列表。
-- 其他站点使用页面元数据（`og:title`、`og:image`）和简单价格解析，导入前请核对。后端依赖已包含 `httpx`、`beautifulsoup4`；费用明细导出另需 `openpyxl`（见 `requirements.txt`）。
+- Shopify 店铺根页或 `/products` 通过 `products.json` 最多抓取 5 页（约 250 件）；系列页通过 collection `products.json` 抓取。同一商品有几个款式时每款一行。
+- 其他站点读网页本身：商品页读出一件或几个款式，列表页读出这一页的全部商品（最多 120 件）。列表页和多款式的商品要自己勾选。导入前请核对。后端依赖已包含 `httpx`、`beautifulsoup4`；费用明细导出另需 `openpyxl`（见 `requirements.txt`）。
 
 ## API 速查
 

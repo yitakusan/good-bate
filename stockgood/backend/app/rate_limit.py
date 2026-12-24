@@ -29,5 +29,10 @@ def rate_limit(request: Request, *, limit: int = 20, window: float = 60.0) -> No
         while q and now - q[0] > window:
             q.popleft()
         if len(q) >= limit:
-            raise HTTPException(status_code=429, detail="too many requests, try later")
+            wait = int(q[0] + window - now) + 1
+            raise HTTPException(
+                status_code=429,
+                detail="too many requests, try later",
+                headers={"Retry-After": str(wait)},
+            )
         q.append(now)

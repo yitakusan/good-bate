@@ -44,27 +44,21 @@ def is_eeo_order_detail_html(html: str) -> bool:
     if not text:
         return False
     lower = text.lower()
-    has_site = (
-        "eeo.today" in lower
-        or "eeo store" in lower
-        or "イーオストア" in text
-        or "eeostore" in lower
-    )
+    # 商品页和列表页也有 ec-imagegrid、店名和价格，说明里还会提到「ご注文番号」，都不能当依据
     has_page = (
         "ご注文履歴詳細" in text
         or "購入履歴詳細" in text
         or "page_mypage_history" in lower
         or "mypage/history" in lower
         or "ec-orderdelivery" in lower
+        or "ec-orderrole" in lower
     )
     has_items = (
         ("ec-orderdelivery__item" in lower or "ec-imagegrid" in lower)
         and ("products/detail" in lower)
         and ("￥" in text or "¥" in text or "円" in text)
     )
-    if has_items and (has_site or has_page):
-        return True
-    return bool(has_site and has_page and has_items)
+    return has_page and has_items
 
 
 def _text(el: Optional[Tag]) -> str:

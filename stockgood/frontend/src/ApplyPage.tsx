@@ -25,8 +25,11 @@ import { useEffect, useRef, useState } from "react";
 
 import {
   looksLikeHtmlOrJsonPaste,
+  mergeScrapeProducts,
   normalizeHtmlPaste,
+  notLinksText,
   parseScrapeUrls,
+  splitScrapeLines,
 } from "./scrapePaste";
 import {
   AuthUser,
@@ -41,7 +44,11 @@ import {
   logout,
   publicScrapeUrl,
 } from "./api";
-import { batchScrapeDelayMs, waitForBatchScrape } from "./scrapeDelay";
+import {
+  batchScrapeDelayMs,
+  retryWhenRateLimited,
+  waitForBatchScrape,
+} from "./scrapeDelay";
 
 /** 和后端 OrderRequestBatchCreate 的上限一致 */
 const MAX_ITEMS_PER_SUBMIT = 200;
@@ -227,23 +234,12 @@ export default function ApplyPage() {
     products: ScrapeProduct[],
     existing: ScrapeProduct[],
   ) {
-    if (!products.length) return { next: existing, added: [] as ScrapeProduct[] };
-    const seen = new Set(
-      existing.map((p) => (p.source_url || p.name).trim().toLowerCase()),
-    );
-    const added: ScrapeProduct[] = [];
-    for (const product of products) {
-      const key = (product.source_url || product.name).trim().toLowerCase();
-      if (key && seen.has(key)) continue;
-      if (key) seen.add(key);
-      added.push(product);
-    }
-    if (!added.length) return { next: existing, added };
-    const base = existing.length;
-    const next = [...existing, ...added];
-    const newIndexes = added.map((_, i) => base + i);
+    const { next, added: newIndexes } = mergeScrapeProducts(existing, products);
+    if (!newIndexes.length) return { next: existing, added: 0, unpicked: 0 };
+    // 列表页和多款式商品由顾客自己挑，不自动勾选
+    const toPick = newIndexes.filter((index) => !next[index].needs_choice);
     setCollection(next);
-    setCollectionPick((pick) => [...pick, ...newIndexes]);
+    setCollectionPick((pick) => [...pick, ...toPick]);
     setCollectionQty((qtyMap) => {
       const copy = { ...qtyMap };
       for (const index of newIndexes) copy[index] = copy[index] || "1";
@@ -267,7 +263,11 @@ export default function ApplyPage() {
       }
       return copy;
     });
-    return { next, added };
+    return {
+      next,
+      added: newIndexes.length,
+      unpicked: newIndexes.length - toPick.length,
+    };
   }
 
   async function onScrape() {
@@ -282,9 +282,9 @@ export default function ApplyPage() {
         const { added } = appendScrapeProducts(result.products || [], collection);
         setMessage(
           result.message ||
-            `已从 HTML 解析，新增 ${added.length} 条商品`,
+            `已从 HTML 解析，新增 ${added} 条商品`,
         );
-        if (added.length) setScrapeUrlValue("");
+        if (added) setScrapeUrlValue("");
       } catch (err) {
         setError(errorText(err));
       } finally {
@@ -293,10 +293,12 @@ export default function ApplyPage() {
       return;
     }
 
-    const urls = parseScrapeUrls(raw);
+    const { urls, notLinks } = splitScrapeLines(raw);
+    const skipped = notLinksText(notLinks);
     if (!urls.length) {
       setError(
-        "请粘贴网址（每行一个），或粘贴 F12→Elements 的列表 outerHTML / Network JSON（&mall）",
+        skipped +
+          "请粘贴网址（每行一个），或粘贴 F12→Elements 的列表 outerHTML / Network JSON（&mall）",
       );
       return;
     }
@@ -304,7 +306,9 @@ export default function ApplyPage() {
     setError("");
     setMessage("");
     let addedTotal = 0;
+    let unpickedTotal = 0;
     let ok = 0;
+    let onlyMessage = "";
     let working = collection;
     const failures: string[] = [];
     let previousFailed = false;
@@ -323,14 +327,20 @@ export default function ApplyPage() {
         setMessage(`正在抓取 ${i + 1}/${urls.length}…`);
         previousFailed = false;
         try {
-          const result = await publicScrapeUrl(url);
+          const result = await retryWhenRateLimited(
+            () => publicScrapeUrl(url),
+            (seconds) =>
+              setMessage(`抓得太快，等 ${seconds} 秒后继续 ${i + 1}/${urls.length}…`),
+          );
           ok += 1;
-          const { next, added } = appendScrapeProducts(
+          const { next, added, unpicked } = appendScrapeProducts(
             result.products || [],
             working,
           );
           working = next;
-          addedTotal += added.length;
+          addedTotal += added;
+          unpickedTotal += unpicked;
+          if (urls.length === 1) onlyMessage = result.message;
           if (!result.products?.length) {
             failures.push(`${url} → ${result.message || "无商品"}`);
             previousFailed = true;
@@ -343,10 +353,17 @@ export default function ApplyPage() {
       const failText = failures.length
         ? `；失败 ${failures.length}：${failures.slice(0, 3).join("；")}`
         : "";
+      const pickText = unpickedTotal
+        ? `，其中 ${unpickedTotal} 条是列表页或多款式的商品，请自己勾选要的`
+        : "";
       setMessage(
-        `抓取完成：成功 ${ok}/${urls.length} 个链接，新增 ${addedTotal} 条商品${failText}`,
+        onlyMessage
+          ? `${onlyMessage}${addedTotal ? "" : "（清单里已经有了）"}`
+          : `抓取完成：成功 ${ok}/${urls.length} 个链接，新增 ${addedTotal} 条商品${pickText}${failText}`,
       );
-      if (failures.length) setError(failures.slice(0, 5).join("\n"));
+      if (failures.length || skipped) {
+        setError([...failures.slice(0, 5), skipped].filter(Boolean).join("\n"));
+      }
     } finally {
       setScrapeBusy(false);
     }

@@ -168,7 +168,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       /* ignore */
     }
-    throw new Error(detail);
+    const retryAfter = Number(res.headers.get("Retry-After")) || 0;
+    throw Object.assign(new Error(detail), { retryAfter });
   }
   if (res.status === 204) return undefined as T;
   const text = await res.text();

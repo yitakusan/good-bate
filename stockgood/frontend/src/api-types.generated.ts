@@ -580,6 +580,7 @@ export interface ScrapeProduct {
   expected_ship_at: string | null;
   expected_ship_period: "early" | "mid" | "late" | null;
   release_date: string | null;
+  needs_choice: boolean;
 }
 
 export interface ScrapeRequest {

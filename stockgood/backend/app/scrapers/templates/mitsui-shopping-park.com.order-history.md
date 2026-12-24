@@ -26,14 +26,14 @@
 
 | 字段 | 来源 |
 |------|------|
-| name | `.order-history-product-detail .name`（或 `img[alt]` / JSON `itemName`） |
+| name | `.order-history-product-detail .name`（或 `img[alt]` / JSON `itemName`），后面接 `(颜色 / 尺码)`。`.color`「その他499」、`.size`「サイズなし」是没有颜色、尺码，不写 |
 | qty | `.quantity` 文本 `数量：N` / JSON `quantity` |
 | shop | 固定 `mitsui-shopping-park.com`（店名标签在 `shop_label`） |
 | image_url | `img[src*=product/color]` 或 JSON `imageUrl` |
-| source_url | 稳定键 `https://mitsui-shopping-park.com/ec/product/{色番}` |
+| source_url | 商品页 `https://mitsui-shopping-park.com/ec/p/{色番}`（`/ec/product/{色番}` 打不开） |
 | mall_sku_id | 链接 query `mallSkuId` / JSON 同字段 |
 | product_code | 图 URL `/product/color/{code}_…` 或 mallSkuId 前 13 位 |
-| expected_ship_at | 品名中 `YYYY年M月`（如 `【2026年9月以降発送予定】` → `2026-09`） |
+| expected_ship_at | 品名中的发货时间（如 `【2026年9月以降発送予定】` → `2026-09`，`【2月下旬以降順次お届け予定】` 取最近的那一年） |
 
 ## 合并规则
 

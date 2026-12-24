@@ -91,6 +91,15 @@ class OrderRequestBatchTests(IsolatedDbTestCase):
         codes = [self._submit([_item(n)]).status_code for n in range(11)]
         self.assertEqual(codes, [200] * 10 + [429])
 
+    def test_scraping_too_fast_says_how_long_to_wait(self) -> None:
+        def scrape():
+            return self.client.post("/api/public/scrape", json={"url": "不是链接"})
+
+        self.assertEqual({scrape().status_code for _ in range(30)}, {422})
+        refused = scrape()
+        self.assertEqual(refused.status_code, 429)
+        self.assertIn(int(refused.headers["retry-after"]), range(1, 62))
+
 
 if __name__ == "__main__":
     unittest.main()

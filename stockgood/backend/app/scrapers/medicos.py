@@ -16,6 +16,9 @@ from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup, Tag  # type: ignore[import-untyped]
 
+from app.scrapers.preview import parse_product_html
+from app.scrapers.product_links import product_id_in_link
+
 SHOP = "medicos-e-shop.net"
 BASE = "https://medicos-e-shop.net"
 
@@ -359,3 +362,22 @@ def parse_medicos_order_detail_html(html: str) -> dict[str, Any]:
         "order_total": extract_medicos_order_total(html),
         "raw_line_count": len(lines),
     }
+
+
+def is_medicos_product_url(url: str) -> bool:
+    return is_medicos_url(url) and bool(product_id_in_link(url))
+
+
+def parse_medicos_product_html(html: str, page_url: str = "") -> Optional[dict[str, Any]]:
+    """商品页。网页标题后面带店名，也没有 og:image，品名和主图要从正文取。"""
+    product = parse_product_html(html, page_url)
+    if not product:
+        return None
+    soup = BeautifulSoup(html, "html.parser")
+    title = soup.select_one("h2.ec-headingTitle")
+    if title:
+        product["name"] = title.get_text(" ", strip=True)
+    image = soup.select_one("img.product-main-image[data-large]")
+    if image:
+        product["image_url"] = urljoin(BASE, str(image["data-large"]))
+    return product

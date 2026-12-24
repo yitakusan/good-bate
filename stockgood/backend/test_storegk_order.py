@@ -174,5 +174,37 @@ class StoreGkOrderHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("税抜", result["message"])
 
 
+    async def test_pricafe_order_has_its_own_shop_links_and_ship_dates(self) -> None:
+        def row(number: str, name: str) -> str:
+            link = f"javascript:open_brand_detail('shopdetail/{number}/')"
+            return f"""<tr><td><dl class="orderItem">
+              <dt><a href="{link}">
+                <img src="https://makeshop-multi-images.akamaized.net/pricafe/itemimages/{number}1_x.jpg"></a></dt>
+              <dd><a href="{link}">{name}</a></dd>
+            </dl></td><td></td><td>500</td><td>2</td><td>10%</td><td>1,000円</td></tr>"""
+
+        html = f"""
+<html><body><div class="orderBlock">
+  <dl class="orderNum"><dt>注文番号：</dt><dd>P187766145113453999</dd></dl>
+  <dl class="orderDaytime"><dd>2026年12月20日 10:00:00</dd></dl>
+  <table class="orderList"><tbody>
+    {row("000000020353", "ブロマイドセット 【 01/26 発送予定】")}
+    {row("000000020354", "アクリルスタンド 【 12/28 発送予定】")}
+    {row("000000020355", "缶バッジ")}
+  </tbody></table>
+</div></body></html>
+"""
+        products = (await scrape_html_document(html))["products"]
+        self.assertEqual({p["shop"] for p in products}, {"pricafe.shop"})
+        self.assertEqual(
+            products[0]["source_url"], "https://www.pricafe.shop/view/item/000000020353"
+        )
+        self.assertEqual([p["unit_cost"] for p in products], [550.0] * 3)
+        # 品名没写年份的，按下单日期推断；没写发货日的按这笔订单里第一个
+        self.assertEqual(
+            [p["expected_ship_at"] for p in products], ["2027-01", "2026-12", "2027-01"]
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

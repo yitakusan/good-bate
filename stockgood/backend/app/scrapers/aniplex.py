@@ -1,17 +1,28 @@
-"""online.aniplex.co.jp order detail (Demandware Order-Details).
+"""online.aniplex.co.jp order detail (Demandware Order-Details) and product page.
 
-Unit price is the tax-inclusive 単価. The line 合計 is qty times that price.
+Order detail: unit price is the tax-inclusive 単価. The line 合計 is qty times that price.
 Product codes such as MD23-0440001 are not JAN codes.
 Do not read the address, name, or phone block.
+
+Product page: when there are several editions (Blu-ray / DVD) the page only shows
+「¥ 27,500 - ¥ 30,800」. Each edition's own price comes from the Product-Variation address the page
+itself calls when an edition is clicked. That answer also has the product code, which for figures
+is the JAN. All editions share one product link.
 """
 
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import Any, Optional
 from urllib.parse import urljoin
 
+import httpx
 from bs4 import BeautifulSoup, Tag  # type: ignore[import-untyped]
+
+from app.scrapers.jan import canonicalize_jan
+from app.scrapers.preview import _to_price, parse_product_html
+from app.scrapers.product_links import product_id_in_link, shop_host
 
 SHOP = "online.aniplex.co.jp"
 BASE = "https://online.aniplex.co.jp/"
@@ -189,3 +200,39 @@ def parse_aniplex_order_html(html: str) -> dict[str, Any]:
         "raw_line_count": len(lines),
         "multi": False,
     }
+
+
+def is_aniplex_product_url(url: str) -> bool:
+    return shop_host(url) == SHOP and bool(product_id_in_link(url))
+
+
+def parse_aniplex_product_html(html: str, page_url: str = "") -> list[dict[str, Any]]:
+    """`edition_url` on a row is where `fill_editions` gets its price and JAN."""
+    product = parse_product_html(html, page_url)
+    if not product:
+        return []
+    editions = BeautifulSoup(html, "html.parser").select("li.variation__list-item[data-attr-value]")
+    rows = [{**product, "edition_url": str(edition.get("data-attr-url") or "")} for edition in editions]
+    if len(rows) > 1:
+        for row, edition in zip(rows, editions):
+            row["name"] = str(edition["data-attr-value"]).strip()
+            row["unit_cost"] = None
+            row["needs_choice"] = True
+    return rows or [product]
+
+
+async def fill_editions(client: httpx.AsyncClient, products: list[dict[str, Any]]) -> None:
+    async def one(product: dict[str, Any]) -> None:
+        url = product.pop("edition_url", "")
+        if not url.startswith(BASE) or (product["unit_cost"] and product["barcode"]):
+            return
+        try:
+            edition = (await client.get(url, timeout=15.0)).json()["product"]
+            product["unit_cost"] = _to_price(edition["price"]["sales"]["value"])
+            # 4571452943888, with a bonus SET-4571452944090. Other goods have codes like MD22-1308001
+            code = str(edition["id"]).removeprefix("SET-")
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            return
+        product["barcode"] = product["barcode"] or canonicalize_jan(code) or ""
+
+    await asyncio.gather(*(one(product) for product in products))

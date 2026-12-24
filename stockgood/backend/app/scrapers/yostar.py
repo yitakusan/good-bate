@@ -1,4 +1,7 @@
-"""shop.yostar.co.jp（Yostar OFFICIAL SHOP）商品 / 注文解析。
+"""shop.yostar.co.jp（Yostar OFFICIAL SHOP，现名 StarFolio SHOP）商品 / 注文解析。
+
+网站改到 shop.starfolio.co.jp，旧域名会跳转过去，商品编号和接口不变。
+链接和店名仍统一记成 shop.yostar.co.jp，和已有订单对得上。
 
 站点为 SPA（#app 空壳 + ecshop-api）。商品页通过
 POST /ecshop-api/api/v1/product/detail {"product_id": int} 拉取。
@@ -16,25 +19,29 @@ from urllib.parse import urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+from app.scrapers.page_status import gone_message, no_answer_message
 from app.scrapers.preview import (
     HEADERS,
     _clean_product_name,
     _extract_release_from_text,
     _product_dict,
 )
+from app.scrapers.product_links import shop_host
+from app.scrapers.styles import is_written
 
 SHOP = "shop.yostar.co.jp"
 BASE = "https://shop.yostar.co.jp"
-API_PRODUCT_DETAIL = f"{BASE}/ecshop-api/api/v1/product/detail"
+HOSTS = (SHOP, "shop.starfolio.co.jp")
+API_PRODUCT_DETAIL = "/ecshop-api/api/v1/product/detail"
+# 接口对下架或不存在的商品返回这个 code
+_API_NOT_FOUND = 3022003
 
 _PRODUCT_ID_RE = re.compile(r"/products/detail/(\d+)", re.I)
 
 
 def is_yostar_url(url: str) -> bool:
-    host = urlparse(url).netloc.lower()
-    if host.startswith("www."):
-        host = host[4:]
-    return host == "shop.yostar.co.jp" or host.endswith(".yostar.co.jp")
+    host = shop_host(url)
+    return host in HOSTS or host.endswith(".yostar.co.jp")
 
 
 def product_id_from_url(url: str) -> Optional[int]:
@@ -62,6 +69,7 @@ def is_yostar_spa_shell_html(html: str) -> bool:
     lower = html[:8000].lower()
     markers = (
         "yostar official shop",
+        "starfolio shop",
         "shop.yostar.co.jp",
         "webusstatic.yo-star.com/ecshop",
         "yo-star.com/ecshop",
@@ -246,7 +254,7 @@ def product_from_api_data(
                 release_date=release,
             )
             item["product_id"] = str(pid) if pid is not None else ""
-            item["qty"] = 1
+            item["needs_choice"] = True
             out.append(item)
         return out
 
@@ -260,7 +268,6 @@ def product_from_api_data(
         release_date=release,
     )
     item["product_id"] = str(pid) if pid is not None else ""
-    item["qty"] = 1
     return [item]
 
 
@@ -321,6 +328,7 @@ def is_yostar_order_detail_html(html: str) -> bool:
         "shop.yostar.co.jp" in lower
         or "yo-star.com/ecshop" in lower
         or "yostar official shop" in lower
+        or "starfolio shop" in lower
     )
 
 
@@ -360,8 +368,8 @@ def parse_yostar_order_html(html: str) -> dict[str, Any]:
         if not name:
             continue
         href = str(link.get("href") or "").strip()
-        source_url = urljoin(BASE + "/", href) if href else BASE
-        pid = product_id_from_url(source_url)
+        pid = product_id_from_url(urljoin(BASE + "/", href))
+        source_url = product_page_url(pid)
         image = block.select_one("img.delivery-item-img") or block.find("img")
         image_url = str(image.get("src") or "").strip() if image else ""
         single = block.select_one(".price-single")
@@ -439,7 +447,7 @@ def parse_yostar_order_json(text: str) -> dict[str, Any]:
             continue
         name = _clean_product_name(str(row.get("name") or ""))
         sku_label = _clean_product_name(str(row.get("sku_name") or ""))
-        if sku_label and sku_label not in ("-",) and sku_label not in name:
+        if sku_label and sku_label not in ("-",) and not is_written(name, sku_label):
             name = f"{name} {sku_label}".strip()
         if not name:
             continue
@@ -475,42 +483,37 @@ def parse_yostar_order_json(text: str) -> dict[str, Any]:
     }
 
 
-async def scrape_yostar_product(url: str) -> Optional[dict[str, Any]]:
-    """Fetch product via ecshop-api; return scrape list payload or None."""
+async def scrape_yostar_product(url: str) -> list[dict[str, Any]]:
+    """Fetch product via ecshop-api. Empty when the answer has no product."""
     pid = product_id_from_url(url)
     if pid is None:
-        return None
-    page_url = product_page_url(pid)
+        return []
+    host = shop_host(url)
+    base = f"https://{host}" if host in HOSTS else BASE
     headers = {
         **HEADERS,
         "Accept": "application/json, text/plain, */*",
         "Content-Type": "application/json",
-        "Origin": BASE,
-        "Referer": page_url,
+        "Origin": base,
+        "Referer": f"{base}/products/detail/{pid}",
     }
     async with httpx.AsyncClient(
         headers=headers, follow_redirects=True, timeout=30.0
     ) as client:
-        resp = await client.post(API_PRODUCT_DETAIL, json={"product_id": pid})
+        try:
+            resp = await client.post(base + API_PRODUCT_DETAIL, json={"product_id": pid})
+        except httpx.HTTPError as exc:
+            raise ValueError(no_answer_message(url)) from exc
     if resp.status_code != 200:
-        return None
+        return []
     try:
         body = resp.json()
     except ValueError:
-        return None
-    if not isinstance(body, dict) or body.get("code") != 200:
-        return None
-    data = body.get("data")
-    if not isinstance(data, dict) or not data:
-        return None
-    products = product_from_api_data(data, page_url=page_url)
-    if not products:
-        return None
-    return {
-        "kind": "list",
-        "products": products,
-        "message": (
-            f"已从 Yostar OFFICIAL SHOP 商品 API 抓取 {len(products)} 件"
-            f"（product_id={pid}），请核对后导入"
-        ),
-    }
+        return []
+    if not isinstance(body, dict):
+        return []
+    if body.get("code") == _API_NOT_FOUND:
+        raise ValueError(gone_message(url))
+    if body.get("code") != 200:
+        return []
+    return product_from_api_data(body.get("data") or {}, page_url=product_page_url(pid))

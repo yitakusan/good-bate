@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import unittest
 from pathlib import Path
 
-from app.scrapers.preview import scrape_html_document
+from app.scrapers.preview import scrape_html_document, scrape_url
 from app.scrapers.storesjp import (
     is_stores_mypage_order_shell_html,
     is_stores_order_detail_html,
@@ -17,7 +18,6 @@ from app.scrapers.storesjp import (
     parse_stores_order_detail_html,
     parse_stores_order_json,
     parse_stores_product_html,
-    scrape_stores_product,
 )
 
 TEMPLATES = Path(__file__).resolve().parent / "app" / "scrapers" / "templates"
@@ -36,8 +36,9 @@ class StoresJpScraperTests(unittest.TestCase):
     def test_live_curl_product_url(self) -> None:
         """Live: curl should bypass Cloudflare where httpx cannot."""
         url = "https://shibuyatsutaya.stores.jp/items/6a22862e9d5f2b0605ba1eca"
-        product = asyncio.run(scrape_stores_product(url))
-        if product is None:
+        try:
+            product = asyncio.run(scrape_url(url))["products"][0]
+        except ValueError:
             self.skipTest("STORES curl fetch blocked in this environment")
         self.assertIn("缶バッジ", product["name"])
         self.assertEqual(product["unit_cost"], 2750.0)
@@ -46,10 +47,9 @@ class StoresJpScraperTests(unittest.TestCase):
     def test_product_html(self) -> None:
         html = PRODUCT_FIXTURE.read_text(encoding="utf-8")
         self.assertTrue(is_stores_product_html(html))
-        product = parse_stores_product_html(
+        [product] = parse_stores_product_html(
             html, "https://shibuyatsutaya.stores.jp/items/6a22862e9d5f2b0605ba1eca"
         )
-        assert product is not None
         self.assertIn("トレーディング缶バッジ", product["name"])
         self.assertEqual(product["unit_cost"], 2750.0)
         self.assertEqual(product["product_id"], "6a22862e9d5f2b0605ba1eca")
@@ -95,6 +95,29 @@ class StoresJpScraperTests(unittest.TestCase):
         self.assertEqual(by_id["6a229233e37c5b1427388747"]["qty"], 1)
         self.assertEqual(by_id["6a229233e37c5b1427388747"]["unit_cost"], 660.0)
 
+    def test_two_styles_of_one_product_stay_apart(self) -> None:
+        def item(style: str, quantity: int) -> dict:
+            return {
+                "name": "ポスター",
+                "variationName": style,
+                "quantity": quantity,
+                "itemUrl": "https://internetangel.shop/items/6735ab57dacada00b8142fd4",
+                "salesDetail": {"salesPayment": 1320 * quantity},
+            }
+
+        order = {"number": "1", "items": [item("WHITE", 1), item("BLACK", 2), item("BLACK", 1)]}
+        products = parse_stores_order_json(json.dumps(order))["products"]
+        self.assertEqual(
+            [(p["name"], p["qty"], p["unit_cost"]) for p in products],
+            [("ポスター WHITE", 1, 1320.0), ("ポスター BLACK", 3, 1320.0)],
+        )
+
+    def test_order_of_a_shop_on_its_own_domain(self) -> None:
+        html = ORDER_HTML_FIXTURE.read_text(encoding="utf-8")
+        self.assertEqual(parse_stores_order_detail_html(html)["products"][0]["shop"], "shibuyatsutaya.stores.jp")
+        html = html.replace("shibuyatsutaya.stores.jp", "internetangel.shop")
+        self.assertEqual(parse_stores_order_detail_html(html)["products"][0]["shop"], "internetangel.shop")
+
     def test_shell(self) -> None:
         html = SHELL_FIXTURE.read_text(encoding="utf-8")
         self.assertTrue(is_stores_mypage_order_shell_html(html))
@@ -105,7 +128,7 @@ class StoresJpScraperTests(unittest.TestCase):
         result = asyncio.run(scrape_html_document(html))
         self.assertEqual(len(result["products"]), 1)
         self.assertEqual(result["products"][0]["unit_cost"], 2750.0)
-        self.assertIn("STORES", result["message"])
+        self.assertIn("shibuyatsutaya.stores.jp", result["message"])
 
     def test_scrape_html_document_order_json(self) -> None:
         raw = ORDER_JSON_FIXTURE.read_text(encoding="utf-8")

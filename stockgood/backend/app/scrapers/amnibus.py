@@ -1,8 +1,12 @@
-"""amnibus.com order card HTML (historyCard).
+"""amnibus.com: order card HTML (historyCard) and product page.
 
-The price next to the quantity is the tax-inclusive unit price.
+Order card: the price next to the quantity is the tax-inclusive unit price.
 A blank price on a 景品 row is stored as 0.
 Do not read the address or phone block.
+
+Product page: 単品 and BOX, or the sizes, share one link, so each is one row, named like the
+order card, for example 「缶バッジ (BOX)」. The page has no JAN. Its ship date is written by script,
+so `fill_ship_date` asks the address that script uses.
 """
 
 from __future__ import annotations
@@ -10,7 +14,13 @@ from __future__ import annotations
 import re
 from typing import Any, Optional
 
+import httpx
 from bs4 import BeautifulSoup, Tag  # type: ignore[import-untyped]
+
+from app.scrapers.preview import _guess_product_ip, parse_product_html, set_release
+from app.scrapers.product_links import product_id_in_link, shop_host
+from app.scrapers.release_text import extract_release
+from app.scrapers.styles import with_style
 
 SHOP = "amnibus.com"
 _PERIOD = {"上旬": "early", "中旬": "mid", "下旬": "late"}
@@ -100,8 +110,7 @@ def _line_from_item(item: Tag) -> Optional[dict[str, Any]]:
     kind = ""
     if "：" in unit_label or ":" in unit_label:
         kind = re.split(r"[:：]", unit_label, maxsplit=1)[-1].strip()
-    if kind and kind not in name:
-        name = f"{name} ({kind})"
+    name = with_style(name, kind)
     code_text = _text(item.select_one(".historyCardItemContainer__detail--productNumber"))
     code_match = re.search(r"(?:商品コード|景品コード)[:：]\s*([A-Za-z0-9_-]+)", code_text)
     code = code_match.group(1) if code_match else ""
@@ -174,3 +183,51 @@ def parse_amnibus_order_html(html: str) -> dict[str, Any]:
         "raw_line_count": len(lines),
         "multi": False,
     }
+
+
+def is_amnibus_product_url(url: str) -> bool:
+    return shop_host(url) == SHOP and bool(product_id_in_link(url))
+
+
+def parse_amnibus_product_html(html: str, page_url: str = "") -> list[dict[str, Any]]:
+    product = parse_product_html(html, page_url)
+    if not product:
+        return []
+    soup = BeautifulSoup(html, "html.parser")
+    name = _text(soup.select_one(".productDetail__title--product")) or product["name"]
+    work = _text(soup.select_one(".productDetail__title--artwork"))
+    product["ip"] = _guess_product_ip(name, work) or work
+    # While on sale, each style is a radio button with its own price. Afterwards only the price
+    # block is left: it still tells 単品 from BOX, but no longer names the sizes.
+    styles = {
+        str(radio["data-class-category-name"]): _parse_yen(str(radio.get("data-price-inc-tax")))
+        for radio in soup.select("input[name='productClassId'][data-class-category-name]")
+    }
+    if not styles:
+        for price in soup.select(".productDetail__price--incTax"):
+            kind = _text(price.find("span")).rstrip("：:")
+            styles["" if kind == "価格" else kind] = _parse_yen(
+                _text(price.select_one(".productDetail__price--incTaxAmount"))
+            )
+    return [
+        {
+            **product,
+            "name": with_style(name, style),
+            "unit_cost": unit_cost,
+            "needs_choice": len(styles) > 1,
+        }
+        for style, unit_cost in styles.items()
+    ] or [{**product, "name": name}]
+
+
+async def fill_ship_date(client: httpx.AsyncClient, products: list[dict[str, Any]]) -> None:
+    if products[0]["release_date"]:
+        return
+    code = product_id_in_link(products[0]["source_url"])
+    try:
+        resp = await client.get(f"https://{SHOP}/api/products/stock/{code}", timeout=15.0)
+        # 「2027年4月中旬より順次発送」, or for goods in stock 「ご入金確認後3〜7営業日以内に発送予定」
+        schedule = resp.json()["stock"]["deliverySchedule"]
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        return
+    set_release(products, extract_release(schedule or ""))

@@ -15,6 +15,7 @@ from typing import Any, Optional
 from bs4 import BeautifulSoup, Tag  # type: ignore[import-untyped]
 
 from app.scrapers.jan import canonicalize_jan
+from app.scrapers.styles import with_style
 
 _YEN_RE = re.compile(r"[¥￥]\s*([\d,]+)")
 _UNIT_RE = re.compile(r"[¥￥]\s*([\d,]+)\s*/\s*ユニット")
@@ -159,8 +160,10 @@ def _line_from_row(row: Tag, shop: str) -> Optional[dict[str, Any]]:
                     line_total = value
         if line_total is not None:
             unit_cost = round(line_total / qty, 2)
-    if variant and variant not in name:
-        name = f"{name} ({variant})"
+    if variant:
+        # 13 位数字的商品链接是默认那一款的条码，不一定是买的这一款（cocollabo 的 M / L）
+        barcode = ""
+        name = with_style(name, variant)
     return {
         "name": name,
         "shop": shop,

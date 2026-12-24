@@ -74,5 +74,15 @@ class ShopifyCustomerOrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("税込", result["message"])
 
 
+    async def test_jan_in_the_link_is_not_used_for_a_product_with_styles(self) -> None:
+        link = '<a href="https://acaciacreate.shop/products/4570140164796"></a>'
+        html = HTML.replace("<div><span>数量</span>2</div>", f"<div><span>数量</span>2</div>{link}")
+        first = (await scrape_html_document(html))["products"][0]
+        self.assertEqual(first["barcode"], "")
+        html = html.replace("<small><span>沢渡ココ</span></small>", "")
+        first = (await scrape_html_document(html))["products"][0]
+        self.assertEqual(first["barcode"], "4570140164796")
+
+
 if __name__ == "__main__":
     unittest.main()

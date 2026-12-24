@@ -3,16 +3,20 @@
 规则：
 - 只补「空」字段，不覆盖抓取到的内容；价格不自动补（价格会变）。
 - 同一链接下按商品名区分（WEGO 等同链接多款不同 JAN）；只有链接下库里仅一条时才按链接补。
+- Shopify 商品页每个款式各记一条，链接带 ?variant=。订单页只有不带款式的链接，按款式名对上再补；
+  对不上就留空，不拿别的款式的条码来补。
 - 抓取结果里的数据会被记下来（有值的字段才覆盖旧值，空值保留旧值）。
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 from datetime import datetime, timezone
+from itertools import combinations
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from app.database import get_conn
 from app.scrapers.jan import canonicalize_jan
@@ -46,6 +50,10 @@ def url_key(url: Any) -> str:
     if parts.scheme not in ("http", "https") or not parts.netloc:
         return ""
     path = parts.path.rstrip("/") or "/"
+    if "/products/" in path:
+        # Shopify 的订单页写 /products/%E3%83%88…，商品接口给的是日文原字，要当成同一个链接。
+        # 其他店照原样：animate、gamers 的 %E3… 链接以前就是这样记的，改了会找不到已记下的条码
+        path = unquote(path)
     query = f"?{parts.query}" if parts.query else ""
     return f"{parts.netloc.lower()}{path}{query}"
 
@@ -65,50 +73,96 @@ def name_key(name: Any) -> str:
     return "".join(str(name or "").split()).lower()
 
 
+_VARIANT_QUERY = "?variant="
+# 款式写在品名后面：订单页「品名 (白 / M)」，商品页「品名 - 白 / M」
+_STYLE_START_RE = re.compile(r" (?:\(|- )")
+
+
+def _is_one_style(url: Any, name: Any) -> bool:
+    """这一行是同一链接下的某一款。链接本身的条码、别的款式的条码都不一定是它的。"""
+    return _VARIANT_QUERY in str(url or "") or bool(
+        re.search(r"\S \(.+\)$", str(name or "").strip())
+    )
+
+
+def _style_name_keys(name: Any) -> list[str]:
+    """订单页的品名 → 商品页上同一款可能的写法。所有款式都相同的选项（如尺寸只有 F），商品页不写。"""
+    text = str(name or "").strip()
+    keys: list[str] = []
+    for start in _STYLE_START_RE.finditer(text):
+        style = text[start.end() :]
+        if start[0].endswith("("):
+            if not style.endswith(")"):
+                continue
+            style = style[:-1]
+        options = style.split(" / ")
+        for count in range(len(options), 0, -1):
+            keys += [
+                name_key(f"{text[: start.start()]} - {' / '.join(chosen)}")
+                for chosen in combinations(options, count)
+            ]
+    return keys
+
+
+def _rows_for_link(conn: sqlite3.Connection, key: str, name: Any) -> list[sqlite3.Row]:
+    """商品库里属于这一款的记录，最贴切的在前。"""
+    same_link = conn.execute(
+        "SELECT * FROM product_catalog WHERE url_key = ?", (key,)
+    ).fetchall()
+    found = [row for row in same_link if row["name_key"] == name_key(name)]
+    if _VARIANT_QUERY not in key:
+        variants = conn.execute(
+            "SELECT * FROM product_catalog WHERE url_key > ? AND url_key < ?",
+            (key + _VARIANT_QUERY, key + _VARIANT_QUERY + "~"),
+        ).fetchall()
+        by_name = {row["name_key"]: row for row in variants}
+        style = next((k for k in _style_name_keys(name) if k in by_name), None)
+        if style:
+            found.append(by_name[style])
+    if found or len(same_link) != 1:
+        return found
+    only = same_link[0]
+    different_style = _is_one_style(key, name) and _is_one_style(key, only["name"])
+    return [] if different_style else [only]
+
+
+def _rows_for_name(conn: sqlite3.Connection, name: Any) -> list[sqlite3.Row]:
+    """页面没有商品链接（如 EDITH 订单页）：按完整商品名找，只有唯一一个链接时才用。"""
+    for key in (name_key(name), *_style_name_keys(name)):
+        rows = conn.execute(
+            "SELECT * FROM product_catalog WHERE name_key = ?", (key,)
+        ).fetchall()
+        if key and rows:
+            only_one = len({row["url_key"] for row in rows}) == 1 and rows[0]["source_url"]
+            return rows[:1] if only_one else []
+    return []
+
+
 def enrich_products(conn: sqlite3.Connection, products: list[dict[str, Any]]) -> int:
     """用商品库补空字段，返回补了几个商品。"""
     filled = 0
     for product in products:
         key = url_key(product.get("source_url"))
-        nk = name_key(product.get("name"))
-        if key:
-            rows = conn.execute(
-                "SELECT * FROM product_catalog WHERE url_key = ?", (key,)
-            ).fetchall()
-            if not rows:
-                continue
-            row = next((r for r in rows if r["name_key"] == nk), None)
-            if row is None:
-                if len(rows) != 1:
-                    continue
-                row = rows[0]
-        else:
-            # 页面没有商品链接（如 EDITH 订单页）：按完整商品名找，只有唯一一个链接时才用。
-            if not nk:
-                continue
-            rows = conn.execute(
-                "SELECT * FROM product_catalog WHERE name_key = ?", (nk,)
-            ).fetchall()
-            if len({r["url_key"] for r in rows}) != 1:
-                continue
-            row = rows[0]
-            if not row["source_url"]:
-                continue
-            product["source_url"] = row["source_url"]
+        name = product.get("name")
+        rows = _rows_for_link(conn, key, name) if key else _rows_for_name(conn, name)
+        if rows and not key:
+            product["source_url"] = rows[0]["source_url"]
         changed = False
         for field in _FILLABLE:
-            if str(product.get(field) or "").strip() or not row[field]:
-                continue
-            product[field] = row[field]
-            changed = True
+            value = next((row[field] for row in rows if row[field]), "")
+            if value and not str(product.get(field) or "").strip():
+                product[field] = value
+                changed = True
         if changed:
             filled += 1
     for product in products:
-        if not str(product.get("barcode") or "").strip():
-            jan = jan_from_url(product.get("source_url"))
-            if jan:
-                product["barcode"] = jan
-                filled += 1
+        url = product.get("source_url")
+        if str(product.get("barcode") or "").strip() or _is_one_style(url, product.get("name")):
+            continue
+        jan = jan_from_url(url)
+        if jan:
+            product["barcode"] = jan
+            filled += 1
     return filled
 
 
