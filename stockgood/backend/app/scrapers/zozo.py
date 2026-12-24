@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import date
 from typing import Any, Literal, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup, Tag
@@ -25,6 +26,8 @@ from app.scrapers.preview import (
     _page_url_from_html,
     _product_dict,
 )
+from app.scrapers.product_links import clean_product_url
+from app.scrapers.release_text import period_of
 
 _GOODS_RE = re.compile(r"/goods(?:-sale)?/(\d{6,})(?:/|$|\?)", re.I)
 _GID_DID_RE = re.compile(r"[?&]gid=(\d+).*?[?&]did=(\d+)|[?&]did=(\d+).*?[?&]gid=(\d+)", re.I)
@@ -201,23 +204,33 @@ def gone_message(url: str = "") -> str:
 # --- Product page HTML ---
 
 
-def _shelves(soup: BeautifulSoup) -> dict[str, dict[str, Any]]:
-    """did → 这个颜色和尺码的库存资料。尺码和予約のお届け时间只写在这里，结构化数据里没有。"""
+def _page_data(soup: BeautifulSoup, *keys: str) -> Any:
+    """页面自带的资料（__NEXT_DATA__）里的一项，没有时返回空列表。"""
     tag = soup.find("script", id="__NEXT_DATA__")
     try:
-        page = json.loads(tag.get_text())["props"]["pageProps"]["frontServerResult"]
-        return {str(shelf["goodsDetailId"]): shelf for shelf in page["goodsShelfInfo"]["shelves"]}
+        data = json.loads(tag.get_text())["props"]["pageProps"]
+        for key in keys:
+            data = data[key]
+        return data
     except (AttributeError, KeyError, TypeError, ValueError):
-        return {}
+        return []
+
+
+def _shop_label(url: str) -> str:
+    slug = shop_slug_from_url(url)
+    return f"zozo.jp/{slug}" if slug else "zozo.jp"
+
+
+def _shelves(soup: BeautifulSoup) -> dict[str, dict[str, Any]]:
+    """did → 这个颜色和尺码的库存资料。尺码和予約のお届け时间只写在这里，结构化数据里没有。"""
+    shelves = _page_data(soup, "frontServerResult", "goodsShelfInfo", "shelves")
+    return {str(shelf["goodsDetailId"]): shelf for shelf in shelves}
 
 
 def _reserve_period(shelf: dict[str, Any]) -> Optional[str]:
     """页面上写「お届け 2027年1月下旬」，资料里是 2027-01-25。"""
-    found = re.match(r"(20\d\d-\d\d)-(\d\d)", str(shelf.get("reserveDeliveryDatetime") or ""))
-    if not found:
-        return None
-    day = int(found.group(2))
-    return f"{found.group(1)}-{'上旬' if day <= 10 else '中旬' if day <= 20 else '下旬'}"
+    found = re.match(r"20\d\d-\d\d-\d\d", str(shelf.get("reserveDeliveryDatetime") or ""))
+    return period_of(date.fromisoformat(found.group())) if found else None
 
 
 def parse_zozo_product_html(html: str, page_url: str = "") -> list[dict[str, Any]]:
@@ -227,7 +240,6 @@ def parse_zozo_product_html(html: str, page_url: str = "") -> list[dict[str, Any
     """
     soup = BeautifulSoup(html or "", "html.parser")
     page_url = (page_url or _page_url_from_html(html, soup)).split("?")[0]
-    slug = shop_slug_from_url(page_url)
     shelves = _shelves(soup)
     reserved = any(_reserve_period(shelf) for shelf in shelves.values())
     # 页面文字里的「お届け」只是正在显示的那个颜色的。都不是预约商品时才看说明文字
@@ -244,7 +256,7 @@ def parse_zozo_product_html(html: str, page_url: str = "") -> list[dict[str, Any
             _product_dict(
                 name=f"{name}（{label}）" if label else name,
                 source_url=f"{page_url}?did={did}" if page_url else "",
-                shop=f"zozo.jp/{slug}" if slug else "zozo.jp",
+                shop=_shop_label(page_url),
                 unit_cost=_ld_price(ld),
                 image_url=_first_json_ld_image(ld),
                 search_text=_page_context(soup, ld),
@@ -255,6 +267,31 @@ def parse_zozo_product_html(html: str, page_url: str = "") -> list[dict[str, Any
         for product in products:
             product["needs_choice"] = True
     return products
+
+
+def parse_zozo_list(soup: BeautifulSoup) -> list[dict[str, Any]]:
+    """店铺页、品牌页、搜索页。
+
+    卡片上不写品名，只有图片说明里有，而图片要滚动到那里才加载。页面自带的资料里每件都有。
+    每个颜色是一件，有几个尺码在这里看不出来。
+    """
+    rows = []
+    for goods in _page_data(soup, "goodsCatalogContents", "goods"):
+        name = _clean_product_name(str(goods.get("goodsName") or ""))
+        url = clean_product_url(urljoin("https://zozo.jp/", str(goods.get("goodsUrl") or "")))
+        # 不打折时 salePrice 也有数，但页面上显示的是 properPrice
+        discounted = goods.get("discountPercent") not in (None, "", "0%")
+        price = goods.get("salePrice" if discounted else "properPrice")
+        row = _product_dict(
+            name=f"{name}（{goods['colorName']}）" if goods.get("colorName") else name,
+            source_url=url,
+            shop=_shop_label(url),
+            unit_cost=_parse_yen(str(price or "")),
+            image_url=str(goods.get("goodsImageUrl") or ""),
+        )
+        row["sold_out"] = bool(goods.get("isSoldOut"))
+        rows.append(row)
+    return rows
 
 
 # --- Order detail HTML (会員 注文内容の詳細) ---

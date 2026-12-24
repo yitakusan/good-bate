@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import html as html_lib
 import re
-from datetime import date
+from datetime import date, datetime, timedelta
 from typing import Any, Optional
 from urllib.parse import parse_qs, urljoin, urlparse
 
@@ -23,7 +23,7 @@ from app.release_date import map_release_to_expected_ship
 from app.scrapers.biccamera import is_biccamera_blocked_page, is_biccamera_url
 from app.scrapers.hmv import is_hmv_empty_shell, is_hmv_url
 from app.scrapers.jan import extract_jan_from_html, extract_jan_from_shopify_product
-from app.scrapers.release_text import extract_release
+from app.scrapers.release_text import extract_release, period_of
 from app.settings import get_settings
 
 HEADERS = {
@@ -578,7 +578,9 @@ def _shopify_rows(
 
 
 # 发货时间只写在网页上、商品 JSON 里没有的店
-_SHIP_DATE_ON_PAGE_HOSTS = ("bushiroad-store.com", "shop.anique.jp")
+_SHIP_DATE_ON_PAGE_HOSTS = ("bushiroad-store.com", "shop.anique.jp", "cocollabo.net")
+# cocollabo：页面上的「2026年11月上旬〜中旬頃に発送予定」由脚本写出，源代码里是这个时间（UTC）
+_SHIPPING_START_RE = re.compile(r'"shippingStart":"(20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d)Z"')
 
 
 async def _fill_release_from_page(
@@ -595,7 +597,15 @@ async def _fill_release_from_page(
         return
     if resp.status_code != 200:
         return
-    release = _extract_release_from_text(resp.text)
+    found = _SHIPPING_START_RE.search(resp.text)
+    if found:
+        release = period_of(datetime.fromisoformat(found.group(1)) + timedelta(hours=9))
+    else:
+        release = _extract_release_from_text(resp.text)
+    set_release(products, release)
+
+
+def set_release(products: list[dict[str, Any]], release: Optional[str]) -> None:
     ship_at, ship_period = map_release_to_expected_ship(release)
     if not ship_at:
         return

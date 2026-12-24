@@ -65,6 +65,7 @@ class ScrapeMessageTests(unittest.TestCase):
 
         self.assertIn("要排队", message("<title>Just a moment...</title>"))
         self.assertIn("要排队", message("<p>ただいまアクセスが集中しています</p>"))
+        self.assertIn("要排队", message("<div>Powered and protected by</div><a>Privacy</a>"))
         self.assertEqual(message(f"<title>ROBOT魂 缶バッジ</title>{FILLER}"), "")
         self.assertEqual(
             message(f"<title>缶バッジ</title><p>アクセスが集中して遅れる場合があります</p>{FILLER * 3}"), ""
@@ -77,6 +78,9 @@ class ScrapeMessageTests(unittest.TestCase):
         self.fails("不是商品页，源代码里也没有商品列表", about, {about: f"<title>会社概要</title>{FILLER}"})
         spa = "https://edith-online.com/products"
         self.fails("靠脚本加载.*Copy outerHTML", spa, {spa: '<div id="__nuxt"></div><script>1</script>'})
+        # 只有一段脚本，网页要靠它再取一次。「查看网页源代码」看到的也是这个
+        shell = "https://p-bandai.jp/item/item-1000252452/"
+        self.fails("靠脚本加载.*Copy outerHTML", shell, {shell: "<script>sendXhr()</script>"})
 
     def test_pasted_order_page_of_an_unknown_shop_is_not_read_as_a_product(self) -> None:
         html = f"<html><title>注文履歴</title><body><h1>注文履歴</h1><p>1,000円</p>{FILLER}</body></html>"
@@ -106,6 +110,14 @@ class ScrapeMessageTests(unittest.TestCase):
             f'<html><link rel="canonical" href="https://www.nekobu.com/"><h1>猫部</h1><p>3,739円</p>{FILLER}</html>',
         ):
             with self.subTest(html[:60]), self.assertRaisesRegex(ValueError, "没有认出商品"):
+                paste(html)
+
+    def test_pasted_security_check_page(self) -> None:
+        for html in (
+            "<html><title>请稍候…</title><h1>www.amiami.jp</h1><p>正在进行安全验证</p></html>",
+            f"<html><title>Just a moment...</title><body>{FILLER}</body></html>",
+        ):
+            with self.subTest(html[:40]), self.assertRaisesRegex(ValueError, "排队或安全检查页面.*再复制一次"):
                 paste(html)
 
     def test_page_translated_by_the_browser(self) -> None:

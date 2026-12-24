@@ -22,12 +22,13 @@ _LINK_RE = re.compile(r"https?://\S+", re.I)
 _HOST_RE = re.compile(r"(?:[\w-]+\.)+[a-z]{2,}", re.I)
 _WAITING_HOSTS = (".queue-it.net",)
 _WAITING_RE = re.compile(
-    r"captcha|just a moment|robot check|混み(?:あ|合)って|混雑して|アクセスが集中", re.I
+    r"captcha|just a moment|robot check|混み(?:あ|合)って|混雑して|アクセスが集中"
+    r"|请稍候|安全验证|しばらくお待ちください|powered and protected by",
+    re.I,
 )
 _HIDDEN_RE = re.compile(
     r"<!--.*?-->|<(script|style|noscript|template|head)\b.*?</\1\s*>", re.S | re.I
 )
-_SCRIPT_SHELL_RE = re.compile(r"<div[^>]+id=[\"']?(?:app|root|__nuxt|__next)\b", re.I)
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 _MEMBER_PATH_RE = re.compile(
     r"/(?:cart|mypage|login|checkouts?|account|orders?|order_?history|customer)(?:[/._]|$)", re.I
@@ -85,6 +86,14 @@ def visible_text(html: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def is_waiting_page(html: str) -> bool:
+    """排队页、机器人检查页。正文只看很短的页面：普通商品页的说明里也会提到「アクセスが集中して…」"""
+    title = _TITLE_RE.search(html or "")
+    text = visible_text(html)
+    notice = (title.group(1) if title else "") + (text if len(text) < 400 else "")
+    return bool(_WAITING_RE.search(notice))
+
+
 def no_answer_message(url: str) -> str:
     return f"{shop_host(url)} 没有响应。请稍后再试，或先在浏览器确认网站能打开。"
 
@@ -99,11 +108,7 @@ def gone_message(url: str, detail: str = "") -> str:
 def refusal_message(url: str, *, status: int, final_url: str, html: str) -> str:
     """网页打不开或打开的不是要的那一页时的原因；正常时返回空字符串。"""
     shop = shop_host(url)
-    title = _TITLE_RE.search(html or "")
-    text = visible_text(html)
-    # 正文只看很短的页面：普通商品页的说明里也会提到「アクセスが集中して…」
-    notice = (title.group(1) if title else "") + (text if len(text) < 400 else "")
-    waiting = shop_host(final_url).endswith(_WAITING_HOSTS) or bool(_WAITING_RE.search(notice))
+    waiting = shop_host(final_url).endswith(_WAITING_HOSTS) or is_waiting_page(html)
     if status in (404, 410):
         return gone_message(url, f"（{status}）")
     if status == 429:
@@ -152,12 +157,13 @@ def unreadable_message(url: str, html: str, *, pasted: bool) -> str:
     shop = shop_host(url) or "这个页面"
     if pasted and is_browser_translated(html):
         return f"这一页被浏览器翻译过，价格和品名都不是原文，认不出商品。{TRANSLATED_HINT}"
+    if pasted and is_waiting_page(html):
+        return "粘贴的是网站的排队或安全检查页面。请等浏览器里显示出商品，再复制一次。"
     if len(visible_text(html)) < 40:
         if pasted:
             return f"粘贴的源代码里没有商品内容，这个网站靠脚本加载。请{ELEMENTS_HINT}"
-        if _SCRIPT_SHELL_RE.search(html):
-            return f"{shop} 的内容靠脚本加载，自动抓取读不到商品。请打开这个页面，{ELEMENTS_HINT}"
-        return f"{shop} 只返回了空白页，自动抓取读不到商品。请{PASTE_HINT}"
+        # プレミアムバンダイ 也是这样：「查看网页源代码」看到的同样是空白页，只能从 Elements 复制
+        return f"{shop} 的内容靠脚本加载，自动抓取读不到商品。请打开这个页面，{ELEMENTS_HINT}"
     if pasted:
         return (
             "粘贴的内容里没有认出商品。请确认复制的是商品页或列表页的整页源代码；"

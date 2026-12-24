@@ -44,6 +44,7 @@ from app.scrapers.product_links import (
     shopify_handle,
 )
 from app.scrapers.storegk import makeshop_shop_in
+from app.scrapers.zozo import parse_zozo_list
 
 LIST_LIMIT = 300
 
@@ -59,14 +60,12 @@ _PLACEHOLDER_RE = re.compile(
     r"loading|spacer|blank|dummy|noimage|no_image|/img/(?:sys|category)/|/icons?[/_]|\.svg|^data:",
     re.I,
 )
+_LABEL_RE = re.compile(r"NEW|予約|再販|在庫|カート|詳細|もっと見る|すべて見る|お気に入り|SOLD", re.I)
 # 价格、按钮、状态这类短文字不是品名
 _NOT_NAME_RE = re.compile(
-    r"^[\s¥￥\d,.%()（）円]*$|^(?:NEW|予約|再販|在庫|カート|詳細|もっと見る|すべて見る|お気に入り|SOLD)",
-    re.I,
+    rf"^[\s¥￥\d,.%()（）円]*$|^(?:{_LABEL_RE.pattern}).{{0,8}}$|^.{{0,8}}\d+\s*[%％]\s*OFF$", re.I
 )
 _SOLD_OUT_RE = re.compile(r"sold\s*out|売り?切れ|品切れ?|完売|在庫(?:なし|切れ)|販売終了", re.I)
-# ZOZO 的卡片上不写品名，只在图片说明里有：「店名（读音）の「品名（分类）」」
-_ALT_NAME_RE = re.compile(r"^[^「]*（[^（）]*）の「(.+)（[^（）]*）」$")
 # 有的店把库存、价格和品名写在同一个标签里
 _NAME_TAIL_RE = re.compile(r"\s*(?:在庫\s*[◎○△×]|(?:特別|販売|通常)?価格|[¥￥]\s*\d|\d[\d,]*\s*円).*$", re.S)
 
@@ -147,17 +146,16 @@ def _card_name(card: Tag, own_links: list[Tag]) -> str:
     tags = [*card.find_all(class_=_NAME_CLASS_RE), *own_links]
     texts = [tag.get_text(" ", strip=True) for tag in tags]
     texts += [str(link.get("title") or "") for link in own_links]
-    alts = [
-        _ALT_NAME_RE.sub(r"\1", str(img.get("alt") or "")) for img in card.find_all(_IMAGE_TAGS)
-    ]
+    alts = [str(img.get("alt") or "") for img in card.find_all(_IMAGE_TAGS)]
     names = [_clean_product_name(re.sub(r"\s+", " ", text)) for text in texts + alts]
     alts = names[len(texts) :]
     # 先挑只有品名的，都带价格时再把后面的价格去掉
-    for name in [n for n in names if not PRICE_RE.search(n)] + [_NAME_TAIL_RE.sub("", n) for n in names]:
-        if len(name) >= 4 and not _NOT_NAME_RE.search(name):
-            # 品名前面多写了厂商或作品名（Bic Camera、CyStore），图片说明里只有品名
-            return next((alt for alt in alts if len(alt) >= 8 and name.endswith(f" {alt}")), name)
-    return ""
+    names = [n for n in names if not PRICE_RE.search(n)] + [_NAME_TAIL_RE.sub("", n) for n in names]
+    names = [n for n in names if len(n) >= 2 and not _NOT_NAME_RE.search(n)]
+    # 「再販：…」这样以状态开头的、「うちわ」这样很短的，没有别的可选时才用
+    name = min(names, key=lambda n: (len(n) < 4, bool(_LABEL_RE.match(n))), default="")
+    # 品名前面多写了厂商或作品名（Bic Camera、CyStore），图片说明里只有品名
+    return next((alt for alt in alts if len(alt) >= 8 and name.endswith(f" {alt}")), name)
 
 
 def _card_image(card: Tag, own_links: list[Tag], page_url: str) -> str:
@@ -190,16 +188,18 @@ def _card_release(name: str, card: Tag) -> Optional[str]:
     return "{}-{:0>2}-{:0>2}".format(*dates[0]) if len(dates) == 1 else None
 
 
-def _from_cards(soup: BeautifulSoup, page_url: str) -> list[dict[str, Any]]:
+def _from_cards(soup: BeautifulSoup, page_url: str) -> tuple[list[dict[str, Any]], int]:
     anchors = _product_anchors(soup, page_url)
     heading = _page_heading(soup)
     rows: dict[str, dict[str, Any]] = {}
+    unnamed: set[str] = set()
     for product_id, card in _main_cards(anchors):
         if product_id in rows or len(rows) >= LIST_LIMIT:
             continue
         links = [a for a in anchors[product_id] if a is card or card in a.parents]
         name = _card_name(card, links)
         if not name:
+            unnamed.add(product_id)
             continue
         text = card.get_text(" ", strip=True)
         image_url = _card_image(card, links, page_url)
@@ -215,7 +215,7 @@ def _from_cards(soup: BeautifulSoup, page_url: str) -> list[dict[str, Any]]:
             release_date=_card_release(name, card),
         )
         rows[product_id]["sold_out"] = bool(_SOLD_OUT_RE.search(text))
-    return list(rows.values())
+    return list(rows.values()), len(unnamed - rows.keys())
 
 
 def is_series_page(soup: BeautifulSoup) -> bool:
@@ -248,6 +248,10 @@ def _guess_page_url(soup: BeautifulSoup, html: str) -> str:
     return site if count >= 5 and is_known_shop(site) else ""
 
 
-def parse_listing_html(html: str, page_url: str = "") -> list[dict[str, Any]]:
+def parse_listing_html(html: str, page_url: str = "") -> tuple[list[dict[str, Any]], int]:
+    """→ (商品, 有链接但源代码里没写品名的件数)。"""
     soup = BeautifulSoup(html or "", "html.parser")
+    rows = parse_zozo_list(soup)
+    if rows:
+        return rows[:LIST_LIMIT], 0
     return _from_cards(soup, page_url or _guess_page_url(soup, html or ""))

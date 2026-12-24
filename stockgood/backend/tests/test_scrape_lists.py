@@ -49,6 +49,31 @@ class ListPageTests(unittest.TestCase):
         self.assertIn("1 件标着已售完，1 件没写价格", result["message"])
         self.assertIn("列表页没写 JAN", result["message"])
 
+    def test_names_that_begin_like_a_label(self) -> None:
+        url = f"{GK}/shopbrand/ct269/"
+        html = gk_page(
+            card(6105, "再販：ステンドグラス風アクリルパネル", "550円(税込)", "<p>予約受付中</p>"),
+            card(6106, "New Part3 フチ子 旗のフチ子", "509円(税込)"),
+            card(6107, "うちわ", "880円(税込)"),
+        )
+        rows = scrape(url, {url: html})["products"]
+        self.assertEqual(
+            [row["name"] for row in rows],
+            ["再販：ステンドグラス風アクリルパネル", "New Part3 フチ子 旗のフチ子", "うちわ"],
+        )
+
+    def test_products_whose_name_is_not_in_the_source_are_counted(self) -> None:
+        url = f"{GK}/shopbrand/ct269/"
+        html = gk_page(
+            card(6105, "缶バッジ エリカ", "550円(税込)"),
+            card(6106, "タイムセール 20%OFF", "440円(税込)"),
+            card(6107, "", "880円(税込)"),
+        )
+        result = scrape(url, {url: html})
+        self.assertEqual([row["name"] for row in result["products"]], ["缶バッジ エリカ"])
+        self.assertIn("列表页读到 1 件", result["message"])
+        self.assertRegex(result["message"], "另有 2 件在源代码里没写品名，没有读.*Copy outerHTML")
+
     def test_pasted_list_page_without_its_address(self) -> None:
         html = gk_page(card(6105, "缶バッジ エリカ", "550円(税込)"), card(6106, "アクリルスタンド", "1,650円(税込)"))
         html = html.replace('href="/', f'href="{GK}/').replace('data-src="/', f'data-src="{GK}/')

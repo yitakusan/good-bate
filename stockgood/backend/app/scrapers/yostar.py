@@ -254,7 +254,6 @@ def product_from_api_data(
                 release_date=release,
             )
             item["product_id"] = str(pid) if pid is not None else ""
-            item["qty"] = 1
             item["needs_choice"] = True
             out.append(item)
         return out
@@ -269,7 +268,6 @@ def product_from_api_data(
         release_date=release,
     )
     item["product_id"] = str(pid) if pid is not None else ""
-    item["qty"] = 1
     return [item]
 
 

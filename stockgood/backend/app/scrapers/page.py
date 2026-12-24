@@ -16,9 +16,13 @@ import httpx
 from bs4 import BeautifulSoup
 
 from app.release_date import map_release_to_expected_ship
-from app.scrapers.amnibus import is_amnibus_product_url, parse_amnibus_product_html
+from app.scrapers.amnibus import (
+    fill_ship_date,
+    is_amnibus_product_url,
+    parse_amnibus_product_html,
+)
 from app.scrapers.aniplex import (
-    fill_edition_prices,
+    fill_editions,
     is_aniplex_product_url,
     parse_aniplex_product_html,
 )
@@ -34,6 +38,7 @@ from app.scrapers.medicos import is_medicos_product_url, parse_medicos_product_h
 from app.scrapers.miraithings import is_miraithings_url, parse_miraithings_product_html
 from app.scrapers.movic import is_movic_goods_url, parse_movic_goods_html
 from app.scrapers.page_status import (
+    ELEMENTS_HINT,
     PASTE_HINT,
     TRANSLATED_HINT,
     is_browser_translated,
@@ -253,7 +258,7 @@ def product_result(products: list[Product], page_url: str) -> dict[str, Any]:
     }
 
 
-def list_result(rows: list[Product], page_url: str) -> dict[str, Any]:
+def list_result(rows: list[Product], page_url: str, unnamed: int = 0) -> dict[str, Any]:
     clear_past_ship(rows)
     shop = shop_host(page_url) or rows[0].get("shop") or "粘贴的页面"
     for row in rows:
@@ -275,6 +280,11 @@ def list_result(rows: list[Product], page_url: str) -> dict[str, Any]:
         message += f"。一次最多读 {LIST_LIMIT} 件，后面的没有读"
     if notes:
         message += f"。其中 {'，'.join(notes)}"
+    if unnamed:
+        message += (
+            f"。另有 {unnamed} 件在源代码里没写品名，没有读。"
+            f"可以先把网页拉到底，再{ELEMENTS_HINT.rstrip('。')}"
+        )
     if not any(row["barcode"] for row in rows):
         message += "。列表页没写 JAN，需要时再单独抓那个商品的链接"
     return {"kind": "list", "products": rows, "message": message}
@@ -282,13 +292,6 @@ def list_result(rows: list[Product], page_url: str) -> dict[str, Any]:
 
 def read_page(html: str, page_url: str = "", *, pasted: bool = False) -> dict[str, Any]:
     """网页源代码 → 抓取结果。里面没有商品时报错并写明原因。"""
-    result = _read_page(html, page_url, pasted=pasted)
-    if pasted and is_browser_translated(html):
-        result["message"] += f"。注意：这一页被浏览器翻译过，品名可能不是原文。{TRANSLATED_HINT}"
-    return result
-
-
-def _read_page(html: str, page_url: str, *, pasted: bool) -> dict[str, Any]:
     soup = BeautifulSoup(html or "", "html.parser")
     page_url = page_url or _page_url_from_html(html, soup)
     headings = " ".join(tag.get_text(" ", strip=True) for tag in soup.find_all(["title", "h1", "h2"]))
@@ -301,9 +304,9 @@ def _read_page(html: str, page_url: str, *, pasted: bool) -> dict[str, Any]:
     if _is_product_page(soup, page_url):
         products = parse_product_page(html, page_url)
     else:
-        rows = parse_listing_html(html, page_url)
+        rows, unnamed = parse_listing_html(html, page_url)
         if rows:
-            return list_result(rows, page_url)
+            return list_result(rows, page_url, unnamed)
         if not _is_other_page(soup, page_url):
             products = parse_product_page(html, page_url)
     # 网址和价格都没有时，读到的「品名」只是网页标题
@@ -315,13 +318,18 @@ def _read_page(html: str, page_url: str, *, pasted: bool) -> dict[str, Any]:
 async def read_whole_page(
     client: httpx.AsyncClient, html: str, page_url: str = "", *, pasted: bool = False
 ) -> dict[str, Any]:
-    """read_page，再补上要另外打开才有的内容：Aniplex 各版本的价格。"""
+    """read_page，再补上要另外打开才有的内容：Aniplex 的价格和条码、AMNIBUS 的发货时间。"""
     result = read_page(html, page_url, pasted=pasted)
     products = result["products"]
-    if not any("edition_url" in product for product in products):
-        return result
-    await fill_edition_prices(client, products)
-    return product_result(products, page_url)
+    if any("edition_url" in product for product in products):
+        await fill_editions(client, products)
+        result = product_result(products, page_url)
+    elif is_amnibus_product_url(page_url):
+        await fill_ship_date(client, products)
+        result = product_result(products, page_url)
+    if pasted and is_browser_translated(html):
+        result["message"] += f"。注意：这一页被浏览器翻译过，品名可能不是原文。{TRANSLATED_HINT}"
+    return result
 
 
 async def read_pasted_page(html: str, page_url: str = "") -> dict[str, Any]:

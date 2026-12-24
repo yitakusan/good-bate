@@ -121,13 +121,10 @@ class StyleTests(unittest.TestCase):
             <span class="productDetail__price--incTaxAmount">¥ 8,778</span>（税込）</p>"""
         title = '<h1 class="productDetail__title--product">ジップパーカー/メンズ</h1>'
         url = "https://amnibus.com/products/detail/121241"
-        got = self.rows(url, f"{title}{price}{size('XS')}{size('XL')}<p>発送予定：2027年4月中旬より順次発送</p>")
+        got = self.rows(url, f"{title}{price}{size('XS')}{size('XL')}")
         self.assertEqual(
-            [(row["name"], row["unit_cost"], row["release_date"]) for row in got],
-            [
-                ("ジップパーカー/メンズ (XS)", 8778.0, "2027-04-中旬"),
-                ("ジップパーカー/メンズ (XL)", 8778.0, "2027-04-中旬"),
-            ],
+            [(row["name"], row["unit_cost"]) for row in got],
+            [("ジップパーカー/メンズ (XS)", 8778.0), ("ジップパーカー/メンズ (XL)", 8778.0)],
         )
         [ended] = scrape(url, {url: title + price})["products"]
         self.assertEqual((ended["name"], ended["needs_choice"]), ("ジップパーカー/メンズ", False))

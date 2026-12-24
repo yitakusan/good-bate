@@ -91,6 +91,11 @@ def nearest_year(month: int, today: date) -> int:
     return today.year
 
 
+def period_of(day: date) -> str:
+    """2027-01-25 → 2027-01-下旬。网页上写「1月下旬」，资料里却是具体一天的店用。"""
+    return f"{day:%Y-%m}-{'上旬' if day.day <= 10 else '中旬' if day.day <= 20 else '下旬'}"
+
+
 def _format(match: re.Match[str], today: date) -> str:
     year = match.group("y1") or match.group("y2")
     month = int(match.group("m1") or match.group("m2") or match.group("m3"))

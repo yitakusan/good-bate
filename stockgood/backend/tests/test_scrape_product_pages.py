@@ -109,6 +109,27 @@ class ProductPageTests(unittest.TestCase):
         self.assertEqual((single["name"], single["unit_cost"]), ("チェキプリント ver.B", 15378.0))
         self.assertEqual(single["ip"], "にじさんじ")
 
+    def test_amnibus_ship_date_comes_from_the_address_the_page_asks(self) -> None:
+        url = "https://amnibus.com/products/detail/138665"
+        stock = "https://amnibus.com/api/products/stock/138665"
+        html = f"""<link rel="canonical" href="{url}"><h1 class="productDetail__title--product">缶バッジ</h1>
+            <p class="productDetail__price--incTax"><span>価格：</span>
+            <span class="productDetail__price--incTaxAmount">¥ 880</span></p>"""
+        for schedule, release, ship in (
+            ("2027年4月中旬より順次発送", "2027-04-中旬", ("2027-04", "mid")),
+            ("2026年6月中旬より順次発送", "2026-06-中旬", (None, None)),
+            ("ご入金確認後3〜7営業日以内に発送予定", None, (None, None)),
+            (None, None, (None, None)),
+        ):
+            answer = {stock: {"stock": {"id": 138665, "deliverySchedule": schedule}}}
+            for result in (scrape(url, {url: html, **answer}), paste(html, answer)):
+                [got] = result["products"]
+                self.assertEqual(got["release_date"], release)
+                self.assertEqual((got["expected_ship_at"], got["expected_ship_period"]), ship)
+                self.assertEqual("发货时间" in result["message"], release is None)
+        [got] = scrape(url, {url: html})["products"]
+        self.assertEqual((got["name"], got["unit_cost"]), ("缶バッジ", 880.0))
+
     def test_edith_reads_the_page_data(self) -> None:
         got = self.one(
             "https://edith-online.com/products/4570236029695",
@@ -154,6 +175,24 @@ class ProductPageTests(unittest.TestCase):
         pasted = paste(f'<html><link rel="canonical" href="{url}">{html}</html>', {f"{prices}1": 404})
         self.assertEqual([p["unit_cost"] for p in pasted["products"]], [None, None])
         self.assertFalse(any("edition_url" in p for p in pasted["products"]))
+
+    def test_aniplex_figure_code_is_its_jan(self) -> None:
+        url = "https://online.aniplex.co.jp/itemOPiPWrkH.html"
+        edition = "https://online.aniplex.co.jp/on/demandware.store/Product-Variation?v=1"
+        html = f"""<meta property="og:type" content="product">
+            <meta property="og:title" content="ヴェルジュ 1/7スケールフィギュア"><p>¥ 31,900</p>
+            <ul><li class="variation__list-item" data-attr-value="ヴェルジュ" data-attr-url="{edition}"></li></ul>"""
+        for code, jan in (
+            ("4571452943888", "4571452943888"),
+            ("SET-4571452944090", "4571452944090"),
+            ("MD22-1308001", ""),
+        ):
+            answer = {"product": {"id": code, "price": {"sales": {"value": 31900}}}}
+            [got] = scrape(url, {url: html, edition: answer})["products"]
+            self.assertEqual((got["name"], got["barcode"]), ("ヴェルジュ 1/7スケールフィギュア", jan))
+            self.assertEqual(got["unit_cost"], 31900.0)
+        [got] = scrape(url, {url: html})["products"]
+        self.assertEqual((got["unit_cost"], got["barcode"]), (31900.0, ""))
 
     def test_general_reader_prefers_the_selling_price_with_tax(self) -> None:
         for prices, expected in (

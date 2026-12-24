@@ -5,7 +5,8 @@ A blank price on a 景品 row is stored as 0.
 Do not read the address or phone block.
 
 Product page: 単品 and BOX, or the sizes, share one link, so each is one row, named like the
-order card, for example 「缶バッジ (BOX)」. The page has no JAN. The ship date is gone after the sale.
+order card, for example 「缶バッジ (BOX)」. The page has no JAN. Its ship date is written by script,
+so `fill_ship_date` asks the address that script uses.
 """
 
 from __future__ import annotations
@@ -13,10 +14,12 @@ from __future__ import annotations
 import re
 from typing import Any, Optional
 
+import httpx
 from bs4 import BeautifulSoup, Tag  # type: ignore[import-untyped]
 
-from app.scrapers.preview import _guess_product_ip, parse_product_html
+from app.scrapers.preview import _guess_product_ip, parse_product_html, set_release
 from app.scrapers.product_links import product_id_in_link, shop_host
+from app.scrapers.release_text import extract_release
 from app.scrapers.styles import with_style
 
 SHOP = "amnibus.com"
@@ -215,3 +218,16 @@ def parse_amnibus_product_html(html: str, page_url: str = "") -> list[dict[str, 
         }
         for style, unit_cost in styles.items()
     ] or [{**product, "name": name}]
+
+
+async def fill_ship_date(client: httpx.AsyncClient, products: list[dict[str, Any]]) -> None:
+    if products[0]["release_date"]:
+        return
+    code = product_id_in_link(products[0]["source_url"])
+    try:
+        resp = await client.get(f"https://{SHOP}/api/products/stock/{code}", timeout=15.0)
+        # 「2027年4月中旬より順次発送」, or for goods in stock 「ご入金確認後3〜7営業日以内に発送予定」
+        schedule = resp.json()["stock"]["deliverySchedule"]
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        return
+    set_release(products, extract_release(schedule or ""))

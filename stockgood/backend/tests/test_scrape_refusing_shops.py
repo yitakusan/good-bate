@@ -104,35 +104,70 @@ class ZozoTests(RefusingShopTests):
         self.assertFalse(got.get("needs_choice"))
         self.assertEqual(got["release_date"], "2027-02-中旬")
 
-    def test_list_takes_the_name_from_the_picture(self) -> None:
-        def card(did: str, name: str) -> str:
-            return f"""<div><div class="css-14zq3tz"><a href="/shop/zozospot/goods/101706018/?did={did}">
-                <img src="https://c.imgz.jp/018/{did}_d_215.jpg"
-                 alt="ZOZOSPOT（ゾゾスポット）の「{name}（その他雑貨）」"></a></div>
-                <div><b>ZOZOSPOT</b><a href="/shop/zozospot/image.html?gid=101706018&amp;did={did}"></a>
-                <div>その他雑貨</div><div>¥3,850</div></div></div>"""
+    def test_list_is_read_from_the_page_data(self) -> None:
+        # 滚动到之前，卡片里没有图片，也就没有写在图片说明里的品名
+        def goods(did: int, link: str, name: str, color: str, **more: object) -> dict:
+            return {
+                "goodsDetailId": did,
+                "goodsUrl": f"/shop/{link}/?did={did}",
+                "goodsName": name,
+                "colorName": color,
+                "goodsImageUrl": f"https://c.imgz.jp/018/{did}_d_500.jpg",
+                "properPrice": "¥3,850",
+                "salePrice": "¥2,695",
+                "discountPercent": "0%",
+                "isSoldOut": False,
+                **more,
+            }
 
+        listed = [
+            goods(163766656, "zozospot/goods/101706018", "B2変形タペストリー", "その他2"),
+            goods(163766655, "zozospot/goods/101706018", "B2変形タペストリー", "その他1", isSoldOut=True),
+            goods(
+                163428222,
+                "heather/goods-sale/101456292",
+                "ミニワンピース",
+                "レッド",
+                properPrice="¥9,900",
+                salePrice="¥7,920",
+                discountPercent="20%",
+            ),
+        ]
+        cards = "".join(
+            f"""<div><a href="{row['goodsUrl']}"><div></div></a><b>ZOZOSPOT</b><div>その他雑貨</div>
+            <div>{row['properPrice']}</div></div>"""
+            for row in listed
+        )
+        data = {"props": {"pageProps": {"goodsCatalogContents": {"goods": listed}}}}
         got = paste(
-            f"{og_url('https://zozo.jp/shop/zozospot/')}<h1>ZOZOSPOT</h1><div class='css-wkdacd'>"
-            + card("163766658", "プロジェクトセカイ B2変形タペストリー")
-            + card("163766655", "【鳴潮×ZOZOTOWN】「忌炎」グッズセット（全2種）")
-            + "</div>"
-        )["products"]
+            f"{og_url('https://zozo.jp/shop/zozospot/')}<h1>ZOZOSPOT</h1><div>{cards}</div>"
+            f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(data)}</script>'
+        )
+        zozo = "https://zozo.jp/shop"
         self.assertEqual(
-            [(row["name"], row["unit_cost"], row["source_url"]) for row in got],
+            [(row["name"], row["unit_cost"], row["shop"], row["source_url"]) for row in got["products"]],
             [
                 (
-                    "プロジェクトセカイ B2変形タペストリー",
+                    "B2変形タペストリー（その他2）",
                     3850.0,
-                    "https://zozo.jp/shop/zozospot/goods/101706018/?did=163766658",
+                    "zozo.jp/zozospot",
+                    f"{zozo}/zozospot/goods/101706018/?did=163766656",
                 ),
                 (
-                    "【鳴潮×ZOZOTOWN】「忌炎」グッズセット（全2種）",
+                    "B2変形タペストリー（その他1）",
                     3850.0,
-                    "https://zozo.jp/shop/zozospot/goods/101706018/?did=163766655",
+                    "zozo.jp/zozospot",
+                    f"{zozo}/zozospot/goods/101706018/?did=163766655",
+                ),
+                (
+                    "ミニワンピース（レッド）",
+                    7920.0,
+                    "zozo.jp/heather",
+                    f"{zozo}/heather/goods/101456292/?did=163428222",
                 ),
             ],
         )
+        self.assertIn("1 件标着已售完", got["message"])
 
     def test_sold_out_goods_are_gone(self) -> None:
         self.assertIn(

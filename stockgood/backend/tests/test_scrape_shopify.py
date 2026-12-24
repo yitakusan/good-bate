@@ -92,6 +92,16 @@ class ShopifyTests(ShopifyCase):
         self.assertEqual((rows[0]["name"], rows[0]["unit_cost"]), ("缶バッジ", 1100.0))
         self.assertEqual((rows[0]["expected_ship_at"], rows[0]["expected_ship_period"]), ("2099-03", "late"))
 
+    def test_cocollabo_ship_date_is_in_the_page_data(self) -> None:
+        url = "https://www.cocollabo.net/products/4570140164796"
+        # 页面上写「2027年3月中旬〜下旬頃に発送予定」。时间是 UTC
+        for start in ("2027-03-11T03:00:00Z", "2027-03-10T15:00:00Z"):
+            page = f"""<p>予約締切：1月26日(火)23:59まで</p>
+                <div data-product-reservation='{{"orderEnd":"2027-01-26T14:59:00Z","shippingStart":"{start}"}}'></div>"""
+            item = product("4570140164796", "アクリルスタンド", variant(1, ["F"], "1980"))
+            [got] = scrape(url, {f"{url}.json": {"product": item}, url: page})["products"]
+            self.assertEqual((got["release_date"], got["expected_ship_period"]), ("2027-03-中旬", "mid"))
+
     def test_collection_rows_get_jan_from_each_product(self) -> None:
         result = scrape(f"{SHOP}/collections/new", self.collection(5))
         self.assertEqual([p["barcode"] for p in result["products"]], ["4570140164796"] * 5)
