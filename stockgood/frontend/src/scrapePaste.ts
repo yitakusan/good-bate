@@ -112,7 +112,14 @@ const PRODUCT_ID_PATHS = [
   /\/products\/([^/]+)/i, // Shopify, EDITH
   /^\/(.+)\.html$/i, // Yahoo!, Aniplex, フェリシモ
 ];
-const PRODUCT_ID_PARAMS = ["sku", "pid", "product_id", "scode", "gcode"];
+// 写法太普通，别的店的 /item/、/product/ 后面可能不是商品编号，只对这几家用
+const SHOP_PRODUCT_ID_PATHS: Record<string, RegExp> = {
+  "victor-store.jp": /^\/item\/(\d+)/i,
+  "team-ec.jp": /^\/product\/(\d+)/i, // 编号后面的品名可有可无
+  "official-goods-store.jp": /\/product\/detail\/([\w-]+)/i,
+  "zutomayomart.net": /\/product\/detail\/([\w-]+)/i,
+};
+const PRODUCT_ID_PARAMS = ["sku", "pid", "product_id", "scode", "gcode", "ItmID"];
 // 链接里指定款式的参数：Shopify, ZOZO
 const STYLE_PARAMS = ["variant", "did"];
 const TRACKING_PARAM_RE = /^(?:utm_|_|fbclid|gclid|yclid|srsltid|ref$|category_page_id$)/i;
@@ -141,7 +148,9 @@ export function scrapeProductMatchKey(product: {
   host = host.endsWith(".stores.jp") ? "stores.jp" : SAME_SHOP[host] ?? host;
   const id =
     PRODUCT_ID_PARAMS.map((key) => url.searchParams.get(key)).find(Boolean) ??
-    PRODUCT_ID_PATHS.map((pattern) => url.pathname.match(pattern)?.[1]).find(Boolean);
+    [SHOP_PRODUCT_ID_PATHS[host], ...PRODUCT_ID_PATHS]
+      .map((pattern) => pattern && url.pathname.match(pattern)?.[1])
+      .find(Boolean);
   if (id) return `${host}#${id}`.toLowerCase();
   const query = [...url.searchParams]
     .filter(([key]) => !TRACKING_PARAM_RE.test(key))
@@ -410,6 +419,12 @@ export const SCRAPE_SITE_GUIDE: ScrapeSiteGuide[] = [
     name: "还支持订单页的店",
     supports: ["订单页源代码"],
     note: "canime.jp（ポニーキャニオン）、camos-store.com、hmv.co.jp、hobbystock.jp、wego.jp、p-bandai.jp、felissimo.co.jp、tohoentertainmentonline.com，以及 bushiroad-store 等旧版 Shopify。粘贴单笔订单详情页的整页源代码。",
+  },
+  {
+    id: "goods-shops",
+    name: "周边、书店和人偶店",
+    supports: ["商品 URL", "列表页 URL", "商品页源代码"],
+    note: "online.parco.jp、store.toei-anim.co.jp、lifetunes-mall.jp、ichijin-shop.jp、kyoanishop.com、pochimart.com、fumo-collection.com、jumpshop-benelic.com、market.algernonproduct.co.jp、7net.omni7.jp、melonbooks.co.jp、dollfie.ec.volks.co.jp、dolk.jp、victor-store.jp、official-goods-store.jp、team-ec.jp。颜色、尺码等款式各一行，请勾选要的。メロンブックス 的 R18 作品要先在浏览器里确认年龄，再粘贴源代码。订单页尚未接入。",
   },
   {
     id: "other-products",

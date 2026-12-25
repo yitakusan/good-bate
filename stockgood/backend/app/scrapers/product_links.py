@@ -37,6 +37,17 @@ _PRODUCT_LINKS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("hobbystock.jp", re.compile(r"^/item/view/([\w-]+)")),
     ("edith-online.com", re.compile(r"^/products/([\w-]+)/?$")),
     ("ufotable.co.jp", re.compile(r"^/product/detail/([\w-]+)")),
+    ("7net.omni7.jp", re.compile(r"^/detail/(\d{10})\.html")),
+    # 商品页里成套、关联的作品写成 /products/detail.php?product_id=，由下面的 EC-CUBE 写法认
+    ("melonbooks.co.jp", re.compile(r"^/detail/detail\.php\?(?:.*&)?product_id=(\d+)")),
+    # 分类页也以 .html 结尾（/category/D_WIG.html），商品编号都是条码
+    ("dollfie.ec.volks.co.jp", re.compile(r"^/(?:item|category/\w+)/(\d{8,})\.html")),
+    ("victor-store.jp", re.compile(r"^/item/(\d+)(?:[/?]|$)")),
+    # 同一个网站里有很多家店，网址第一段是店：/hkt48/v2/product/detail/HKT1193-001。也有用自己域名的
+    ("official-goods-store.jp", re.compile(r"/product/detail/([\w-]+)")),
+    ("zutomayomart.net", re.compile(r"/product/detail/([\w-]+)")),
+    ("team-ec.jp", re.compile(r"^/product/(\d+)(?:[/?]|$)")),
+    ("dolk.jp", re.compile(r"^/portal/itemDetail/?\?(?:.*&)?ItmID=(\d+)", re.I)),
     ("", re.compile(r"/shop/g/g([^/?#]+)")),  # ecbeing
     ("", re.compile(r"/(?:view/item|shopdetail)/(\d{6,})", re.I)),  # MakeShop
     ("", re.compile(r"/products/detail(?:/|\.php\?product_id=)(\w[\w-]*)")),  # EC-CUBE
@@ -53,12 +64,17 @@ _KNOWN_SHOPS = (
     "movic.jp",
     "karaokemanekineko-onlineshop.com",
     "tohoentertainmentonline.com",
+    "online.parco.jp",
+    "store.toei-anim.co.jp",
+    "lifetunes-mall.jp",
     # MakeShop
     "store-gk.com",
     "the-chara.com",
     "shop.twincre.com",
     "pricafe.shop",
     "miraithings.com",
+    "ichijin-shop.jp",
+    "kyoanishop.com",
     # EC-CUBE
     "vvstore.jp",
     "eeo.today",
@@ -68,6 +84,11 @@ _KNOWN_SHOPS = (
     "asobistore.jp",
     "yostar.co.jp",
     "starfolio.co.jp",
+    # 这两家加进来时网站在维护，只核对过链接的写法，还没见过真实的商品页
+    "hakuichi.jp",
+    "shop.koeitecmo.com",
+    # BASE
+    "market.algernonproduct.co.jp",
     # STORES 的店都是 {店名}.stores.jp
     "stores.jp",
 )
@@ -75,7 +96,7 @@ _SHOPIFY_RE = re.compile(r"/products/(?!(?:detail|list|title)/?$)([^/.]+)/?$")
 _SHOPIFY_COLLECTION_RE = re.compile(r"/collections/[^/]+(?=/products/)")
 # Shopify 给搜索结果和推荐位的链接加的来源记号，每次打开都不一样
 _SHOPIFY_TRACKING_RE = re.compile(r"_(?:pos|sid|ss|psq|v|fid|fids)|pr_\w+")
-_ID_PARAMS = ("sku", "pid", "scode", "gcode", "product_id")
+_ID_PARAMS = ("sku", "pid", "scode", "gcode", "product_id", "itmid")
 _MAKESHOP_RE = re.compile(r"/(view/item|shopdetail)/(\d{6,})", re.I)
 # 这几家的注文履歴里是 /shopdetail/{id}/，商品页也统一成这种，同一商品才对得上
 _SHOPDETAIL_HOSTS = ("store-gk.com", "the-chara.com", "shop.twincre.com")
@@ -134,6 +155,11 @@ def clean_product_url(url: str) -> str:
         return url
     if host == "hmv.co.jp":
         return f"{base}/product/detail/{product_id}"
+    if host == "melonbooks.co.jp":
+        return f"{base}/detail/detail.php?product_id={product_id}"
+    if host == "dollfie.ec.volks.co.jp":
+        # 同一商品放在几个分类里，网页自己写的商品链接是不带分类的这种
+        return f"{base}/item/{product_id}.html"
     makeshop = _MAKESHOP_RE.search(parts.path)
     if makeshop:
         kind = "shopdetail" if host in _SHOPDETAIL_HOSTS else makeshop.group(1).lower()

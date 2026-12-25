@@ -103,7 +103,7 @@ from app.settings import get_settings
 from app.tunnel_status import get_tunnel_status, start_tunnel, stop_tunnel
 
 ITEM_IMAGES_DIR = DATA_DIR / "item_images"
-APP_VERSION = "0.20.1"
+APP_VERSION = "0.21.1"
 
 # ============================================================
 # SHARED MODULE

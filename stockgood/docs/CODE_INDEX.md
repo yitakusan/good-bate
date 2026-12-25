@@ -364,10 +364,12 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 - `backend/app/scrapers/listing.py`（列表页 → 这一页的全部商品，不按店写规则）
 - `backend/app/scrapers/styles.py`（在同一页里选颜色、尺码的店：每款读成一行；`with_style` 是各店订单行接规格的写法，商品页要一样）
 - `backend/app/scrapers/product_links.py`（各店商品链接的写法：`is_product_link`、`product_id_in_link`、`clean_product_url`；新店在这里登记域名）
-- `backend/app/scrapers/page_status.py`（不是链接、已下架、被拒绝、要排队时的提示；公开接口不打开 localhost 和 IP；还原网站自己做的翻译）
+- `backend/app/scrapers/page_status.py`（不是链接、已下架、被拒绝、要排队、网站维护、要确认年龄时的提示；公开接口不打开 localhost 和 IP；还原网站自己做的翻译）
 - `backend/app/scrapers/curl_fetch.py`（用系统 curl 打开 1999.co.jp 和 STORES 的商品页，不要给别的店加）
 - `backend/app/scrapers/release_text.py`（发售日 / 发货时间，各站共用）
-- `backend/app/scrapers/makeshop.py`（GK Store、THEキャラ、ツインクル、プリンセスカフェ 等 MakeShop 店的商品页）
+- `backend/app/scrapers/makeshop.py`（GK Store、THEキャラ、ツインクル、プリンセスカフェ、一迅社、京アニ 等 MakeShop 店的商品页）
+- `backend/app/scrapers/ecbeing.py`（PARCO、LIFETUNES、カラオケまねきねこ 等 ecbeing 店的商品页，按标记认，不按店名）
+- `backend/app/scrapers/murket.py`、`skiyaki.py`、`dolk.py`（VICTOR、ティームストア、DOLK 的商品页；DOLK 的列表也在这里）
 - `backend/app/services/product_catalog.py`（商品库：记住条码、图片，下次补空字段；同一链接有几个款式时按款式名对上才补）
 - `backend/app/scrapers/*.py`（站点特化：zozo、andmall/&mall、vvstore、sofmap、cystore、animate、eeo、lafary、medicos、hmv、hobbysearch、futureshop 等）
   - &mall：整页 SSR HTML、Elements 列表 outerHTML、Network `shop-order-skus` JSON；相同 SKU 合并数量。Ctrl+U 不含もっと見る结果。

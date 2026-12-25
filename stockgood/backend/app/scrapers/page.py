@@ -28,6 +28,8 @@ from app.scrapers.aniplex import (
 )
 from app.scrapers.asobistore import is_asobi_url, parse_asobi_product_html
 from app.scrapers.curl_fetch import fetch_with_curl
+from app.scrapers.dolk import is_dolk_product_url, parse_dolk_product_html
+from app.scrapers.ecbeing import is_ecbeing_goods_html, parse_ecbeing_page
 from app.scrapers.edith import is_edith_product_url, parse_edith_product_html
 from app.scrapers.futureshop import is_futureshop_product_url, parse_futureshop_page
 from app.scrapers.hobbysearch import is_1999_url, parse_1999_html
@@ -37,11 +39,18 @@ from app.scrapers.makeshop import is_makeshop_product_url, parse_makeshop_produc
 from app.scrapers.medicos import is_medicos_product_url, parse_medicos_product_html
 from app.scrapers.miraithings import is_miraithings_url, parse_miraithings_product_html
 from app.scrapers.movic import is_movic_goods_url, parse_movic_goods_html
+from app.scrapers.murket import is_murket_product_url, parse_murket_product_html
 from app.scrapers.page_status import (
     ELEMENTS_HINT,
     PASTE_HINT,
     TRANSLATED_HINT,
+    age_check_message,
+    closed_message,
+    gone_message,
     is_browser_translated,
+    is_closed_page,
+    is_gone_page,
+    is_notice_page,
     is_site_address,
     looks_like_order_page,
     no_answer_message,
@@ -70,6 +79,7 @@ from app.scrapers.product_links import (
 )
 from app.scrapers.public_address import PUBLIC_SITES_ONLY
 from app.scrapers.release_text import today_jst
+from app.scrapers.skiyaki import is_skiyaki_product_url, parse_skiyaki_product_html
 from app.scrapers.sofmap import is_sofmap_product_url, parse_sofmap_product_html
 from app.scrapers.storesjp import (
     ITEM_OPTIONS_ATTR,
@@ -77,7 +87,7 @@ from app.scrapers.storesjp import (
     item_id_from_url,
     parse_stores_product_html,
 )
-from app.scrapers.styles import split_styles
+from app.scrapers.styles import shopify_styles, split_styles
 from app.scrapers.zozo import (
     classify_fetch,
     fetch_failure_message,
@@ -116,6 +126,9 @@ _PARSERS: tuple[tuple[Callable[[str], bool], Parser], ...] = (
     (is_amnibus_product_url, parse_amnibus_product_html),
     (is_edith_product_url, parse_edith_product_html),
     (is_aniplex_product_url, parse_aniplex_product_html),
+    (is_murket_product_url, parse_murket_product_html),
+    (is_skiyaki_product_url, parse_skiyaki_product_html),
+    (is_dolk_product_url, parse_dolk_product_html),
     (is_1999_url, parse_1999_html),
     (is_stores_url, parse_stores_product_html),
     (is_zozo_url, parse_zozo_product_html),
@@ -213,16 +226,22 @@ def parse_product_page(html: str, page_url: str = "") -> list[Product]:
     if not parse and ITEM_OPTIONS_ATTR in html:
         # 用自有域名的 STORES 店（internetangel.shop），从网址认不出来
         parse = parse_stores_product_html
+    elif not parse and is_ecbeing_goods_html(html):
+        parse = parse_ecbeing_page
     if parse:
         found = parse(html, page_url)
         products = found if isinstance(found, list) else [found] if found else []
     if len(products) < 2 and not any(product.get("unit_cost") is not None for product in products):
         # 有几个款式时不能换成通用规则的结果，那只有一行，价格也分不出是哪一款的
         generic = parse_product_html(html, page_url)
-        if generic and (not products or generic["unit_cost"] is not None):
+        # 价格、图片、条码都没有的是「页面不存在」这类页面，读到的只是标题
+        if generic and (
+            generic["unit_cost"] is not None
+            or (not products and (generic["image_url"] or generic["barcode"]))
+        ):
             products = [generic]
     if len(products) == 1:
-        products = split_styles(products[0], html)
+        products = shopify_styles(products[0], html) or split_styles(products[0], html)
     if len(products) == 1 and not products[0]["barcode"]:
         # 有几个款式时主图是共用的，不能当成每一款的条码
         products[0]["barcode"] = jan_in_image(products[0]["image_url"])
@@ -244,6 +263,7 @@ def clear_past_ship(products: list[Product]) -> None:
 def product_result(products: list[Product], page_url: str) -> dict[str, Any]:
     clear_past_ship(products)
     shop = shop_host(page_url) or products[0].get("shop") or "粘贴的页面"
+    unsplit = products[0].pop("unsplit_styles", 0)
     if len(products) > 1:
         what = f"已从 {shop} 商品页读到 {len(products)} 个款式，请勾选要的款式"
     else:
@@ -256,7 +276,13 @@ def product_result(products: list[Product], page_url: str) -> dict[str, Any]:
     return {
         "kind": "list",
         "products": products,
-        "message": what + (f"。没读到：{'、'.join(missing)}" if missing else ""),
+        "message": what
+        + (f"。没读到：{'、'.join(missing)}" if missing else "")
+        + (
+            f"。选项有 {unsplit} 种组合，太多了，没有分开列。价格没算选项的加价，请自己核对"
+            if unsplit
+            else ""
+        ),
     }
 
 
@@ -302,6 +328,13 @@ def read_page(html: str, page_url: str = "", *, pasted: bool = False) -> dict[st
             "这看起来是订单页，但没认出是哪家店的格式。"
             "请确认复制的是单笔订单详情页的整页源代码。"
         )
+    if is_gone_page(html):
+        raise ValueError(gone_message(page_url))
+    if is_closed_page(html):
+        raise ValueError(closed_message(page_url, pasted=pasted))
+    age_check = age_check_message(page_url, soup, pasted=pasted)
+    if age_check:
+        raise ValueError(age_check)
     products: list[Product] = []
     if _is_product_page(soup, page_url):
         products = parse_product_page(html, page_url)
@@ -311,8 +344,10 @@ def read_page(html: str, page_url: str = "", *, pasted: bool = False) -> dict[st
             return list_result(rows, page_url, unnamed)
         if not _is_other_page(soup, page_url):
             products = parse_product_page(html, page_url)
-    # 网址和价格都没有时，读到的「品名」只是网页标题
-    if products and (page_url or any(p["unit_cost"] is not None for p in products)):
+    # 网址和价格都没有时，读到的「品名」只是网页标题。
+    # 网址是商品链接，内容却是「404 Not Found」、验证页时也一样
+    priced = any(p["unit_cost"] is not None for p in products)
+    if priced or (products and page_url and not is_notice_page(html)):
         return product_result(products, page_url)
     raise ValueError(unreadable_message(page_url, html, pasted=pasted))
 
