@@ -168,6 +168,20 @@ def extract_jan_from_keywords(soup: BeautifulSoup) -> Optional[str]:
     return found.pop() if len(found) == 1 else None
 
 
+_CODE_LABEL_RE = re.compile(r"^(?:ISBN|(?:型番|品番)(?:[(（](?:型番|品番)[)）])?)\s*[:：]?$")
+
+
+def extract_jan_from_code_row(soup: BeautifulSoup) -> Optional[str]:
+    """有的店把条码写在「型番（品番）」「ISBN」一栏（セブンネット）。只认 13 位，短的是店里自己的编号。"""
+    for label in soup.find_all(["dt", "th"]):
+        value = label.find_next_sibling(["dd", "td"])
+        if value and _CODE_LABEL_RE.match(label.get_text(" ", strip=True)):
+            digits = normalize_jan_digits(value.get_text(" ", strip=True))
+            if re.match(r"(?:45|49|978)\d{10,}$", digits) and is_valid_jan(digits):
+                return digits
+    return None
+
+
 _STOCK_NUMBER_RE = re.compile(r'"goodsStkNo"\s*:\s*"(\d{13})"')
 
 
@@ -243,8 +257,9 @@ def extract_jan_from_html(html: str, soup: Optional[BeautifulSoup] = None) -> Op
       1) JSON-LD / meta gtin*
       2) Labeled table / definition list rows
       3) Labeled text patterns (JANコード：…)
-      4) meta keywords, only when it holds exactly one JAN
-      5) the stock number in Bic Camera's page script
+      4) 13-digit codes in rows labeled 型番 / ISBN
+      5) meta keywords, only when it holds exactly one JAN
+      6) the stock number in Bic Camera's page script
     Never picks unlabeled bare 13-digit runs (avoids analytics IDs).
     """
     soup = soup or BeautifulSoup(html or "", "html.parser")
@@ -253,6 +268,7 @@ def extract_jan_from_html(html: str, soup: Optional[BeautifulSoup] = None) -> Op
         lambda: extract_jan_from_meta(soup),
         lambda: extract_jan_from_definition_lists(soup),
         lambda: extract_jan_from_labeled_text(soup.get_text(" ", strip=True)),
+        lambda: extract_jan_from_code_row(soup),
         lambda: extract_jan_from_keywords(soup),
         lambda: extract_jan_from_stock_number(html),
     ):

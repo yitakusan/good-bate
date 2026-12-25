@@ -60,12 +60,22 @@ _PLACEHOLDER_RE = re.compile(
     r"loading|spacer|blank|dummy|noimage|no_image|/img/(?:sys|category)/|/icons?[/_]|\.svg|^data:",
     re.I,
 )
-_LABEL_RE = re.compile(r"NEW|予約|再販|在庫|カート|詳細|もっと見る|すべて見る|お気に入り|SOLD", re.I)
+_LABEL_RE = re.compile(
+    r"NEW|予約|再販|在庫|カート|詳細|もっと見る|すべて見る|お気に入り|SOLD|店舗受取", re.I
+)
+# 特典名和活动名，class 里也有 title、ttl，写在品名前面（メロンブックス）
+_BADGES = ".privilege_title, .item-ttl.pop"
+# 打折前的价格
+_OLD_PRICES = (
+    "del, s, strike, .original_price, .org-price, [class*='compare' i], [class*='strike' i]"
+)
 # 价格、按钮、状态这类短文字不是品名
 _NOT_NAME_RE = re.compile(
     rf"^[\s¥￥\d,.%()（）円]*$|^(?:{_LABEL_RE.pattern}).{{0,8}}$|^.{{0,8}}\d+\s*[%％]\s*OFF$", re.I
 )
-_SOLD_OUT_RE = re.compile(r"sold\s*out|売り?切れ|品切れ?|完売|在庫(?:なし|切れ)|販売終了", re.I)
+_SOLD_OUT_RE = re.compile(
+    r"sold\s*out|売り?切れ|品切れ?|完売|在庫(?:なし|切れ)|販売終了|商品入荷待ち", re.I
+)
 # 有的店把库存、价格和品名写在同一个标签里
 _NAME_TAIL_RE = re.compile(r"\s*(?:在庫\s*[◎○△×]|(?:特別|販売|通常)?価格|[¥￥]\s*\d|\d[\d,]*\s*円).*$", re.S)
 
@@ -172,7 +182,7 @@ def _card_image(card: Tag, own_links: list[Tag], page_url: str) -> str:
 def _card_price(card: Tag) -> Optional[float]:
     """打折的商品旁边还写着原价，取现在的价格。"""
     current = copy(card)
-    for tag in current.select("del, s, strike, .original_price, [class*='compare' i]"):
+    for tag in current.select(_OLD_PRICES):
         tag.decompose()
     price = _display_price(current.get_text(" ", strip=True))
     return price if price is not None else _display_price(card.get_text(" ", strip=True))
@@ -189,6 +199,8 @@ def _card_release(name: str, card: Tag) -> Optional[str]:
 
 
 def _from_cards(soup: BeautifulSoup, page_url: str) -> tuple[list[dict[str, Any]], int]:
+    for badge in soup.select(_BADGES):
+        badge.decompose()
     anchors = _product_anchors(soup, page_url)
     heading = _page_heading(soup)
     rows: dict[str, dict[str, Any]] = {}
