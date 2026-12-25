@@ -37,6 +37,16 @@ restrict,port-forwarding,permitlisten="127.0.0.1:8013",permitopen="127.0.0.1:1",
 
 服务：`stockgood-site`（客户网站）、`stockgood-tunnel`（隧道）。
 
+安装和更新都用 `install.sh`。它先检查端口、用户和 SSH 设置，有冲突就停，不改别的网站。把这个目录和打包好的 `dist/` 放在一起，从电脑传过去运行：
+
+```bash
+tar czf - customer-site.mjs link.sh install.sh stockgood-*.service dist | ssh 管理员连接 'd=$(mktemp -d) && tar xzf - -C "$d" && bash "$d/install.sh" "ssh-ed25519 电脑的公钥"; rm -rf "$d"'
+```
+
+做完「开放前检查」再开隧道：`systemctl enable --now stockgood-tunnel`。
+
+卸载：停用并删除这两个服务文件，删除 `/srv/stockgood` 和两个用户，服务器就和安装前一样。
+
 ### 电脑
 
 1. 在 `~/.ssh/config` 里给 `stockgood-link` 加一个名字，用单独的密钥。
