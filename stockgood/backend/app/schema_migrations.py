@@ -290,6 +290,16 @@ def migrate_product_kind_backfill(conn: sqlite3.Connection) -> None:
     )
 
 
+def migrate_close_deposit_step(conn: sqlite3.Connection) -> None:
+    """0.20.0 起没有定金这一步，停在「待付定金」的旧申请直接交给员工处理。
+
+    定金金额留在原来的列里；deposit_paid_at 为空表示当时没有付。
+    """
+    conn.execute(
+        "UPDATE order_requests SET status = 'submitted' WHERE status = 'pending_payment'"
+    )
+
+
 MIGRATIONS: list[tuple[str, MigrationFn]] = [
     ("0001_ensure_legacy_columns", migrate_ensure_legacy_columns),
     ("0002_drop_shipments_tracking_unique", migrate_drop_shipments_tracking_unique),
@@ -298,6 +308,7 @@ MIGRATIONS: list[tuple[str, MigrationFn]] = [
     ("0005_product_kind_backfill", migrate_product_kind_backfill),
     ("0006_shipments_freight_jpy", migrate_shipments_freight_jpy),
     ("0007_warehouses", migrate_warehouses),
+    ("0008_close_deposit_step", migrate_close_deposit_step),
 ]
 
 MIGRATION_NAMES: tuple[str, ...] = tuple(name for name, _ in MIGRATIONS)

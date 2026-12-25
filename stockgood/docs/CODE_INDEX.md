@@ -43,16 +43,14 @@
 
 - `GET /api/order-requests/{request_id}`：员工列表多用列表接口；**前端未调用详情接口**
 - `POST /api/shipments`：通用建单；**进库 UI 走** `POST /api/orders/{id}/inbound`
-- `frontend/src/api.ts` 中 `createItem()`、`fetchOrderRequestByCode()`：**已封装，页面未调用**
+- `frontend/src/api.ts` 中 `createItem()`：**已封装，页面未调用**
 - 前端单元测试：`frontend/tests/*.test.mjs`，在 `frontend/` 下运行 `node --test tests/*.test.mjs`
 
 ### 待实现 / 旧行为（不是 bug）
 
-规范第 8 节已确定、代码未落地。现码仍走旧定金确认流程，不要擅自改成规范新行为：
+规范第 8 节已确定、代码未落地，不要擅自改：
 
 - `/me` 改昵称 / 改密码（`POST /api/auth/change-password` 后端有、前端未接）
-- 定金凭证截图 + 支付单号、员工二次确认
-- 未登录不可查看公开申请列表
 
 ---
 
@@ -191,7 +189,7 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 
 ### 功能说明
 
-登录客户查看自己的申请、确认定金。路由 `/me`。
+登录客户查看自己的订单和进度。路由 `/me`。
 
 ### 用户入口
 
@@ -201,13 +199,12 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 
 - `frontend/src/MePage.tsx`
 - `frontend/src/AuthPanel.tsx`
-- `frontend/src/api.ts`：`fetchMe`、`fetchMyOrderRequests`、`confirmDeposit`
+- `frontend/src/api.ts`：`fetchMe`、`fetchMyOrderRequests`
 
 ### 后端接口
 
 - `GET /api/auth/me`
 - `GET /api/me/order-requests`
-- `POST /api/me/order-requests/{code}/confirm-deposit`
 
 ### 后端实现
 
@@ -220,7 +217,7 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 
 ### 相关文档
 
-- `docs/client-product-rules.md`（第 8 节已确定、代码未落地；现码为旧行为，不是 bug）
+- `docs/client-product-rules.md`（第 8 节已确定、代码未落地，不是 bug）
 
 ### 依赖关系
 
@@ -228,7 +225,7 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 
 ### 待实现 / 旧行为
 
-改昵称 / 改密码 / 定金凭证上传 / 员工二次确认 / 未登录公开列表：规范第 8 节待实现，现码仍为旧定金流程。不要擅自改。
+改昵称 / 改密码：规范第 8 节待实现。不要擅自改。
 
 ---
 
@@ -466,32 +463,29 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 
 ### 功能说明
 
-顾客申请：登录后提交 → 待付定金（约 30%）→ 确认后 submitted → 员工确认下单或拒绝。可选生成库存订单。
+顾客申请：登录后提交（submitted）→ 员工确认下单或拒绝。可选生成库存订单。没有定金（0.20.0 起）。
 
 ### 用户入口
 
-- 公开页 `/apply`（`ApplyPage.tsx`）：同页步骤「选商品 → 确认清单 → 提交」，「进度」查看待付定金和已申请订单
+- 公开页 `/apply`（`ApplyPage.tsx`）：一页完成贴链接、获取商品、填数量、确认提交；没登录时在同一页登录
 - 员工 Tab「申请单」
-- 客户 `/me` 确认定金（`CUSTOMER_PORTAL`）
+- 客户 `/me` 看自己的订单（`CUSTOMER_PORTAL`）
 
 ### 前端
 
 - `frontend/src/ApplyPage.tsx`
 - `frontend/src/App.tsx`（`tab === "requests"`）
-- `frontend/src/api.ts`：`publicScrapeUrl`、`createOrderRequests`、`fetchPublicOrderRequests`、`fetchOrderRequestByCode`、`fetchOrderRequests`、`confirmOrderRequest`、`rejectOrderRequest`、`staffConfirmDeposit`、`confirmDeposit`
+- `frontend/src/api.ts`：`publicScrapeUrl`、`createOrderRequests`、`fetchOrderRequests`、`confirmOrderRequest`、`rejectOrderRequest`
 
 ### 后端接口
 
 - `POST /api/public/scrape`
 - `POST /api/public/order-requests/batch`（申请页用，整张清单一次提交）
 - `POST /api/public/order-requests`（单款，保留给旧页面）
-- `GET /api/public/order-requests`
-- `GET /api/public/order-requests/{code}`
 - `GET /api/order-requests`
 - `GET /api/order-requests/{request_id}`
 - `POST /api/order-requests/{request_id}/confirm-ordered`
 - `POST /api/order-requests/{request_id}/reject`
-- `POST /api/order-requests/{request_id}/confirm-deposit`
 
 ### 后端实现
 
@@ -500,7 +494,7 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 
 ### 数据库
 
-- `order_requests`（含 `account_order_no`、`deposit_*`、`user_id`、`stock_order_id` 等迁移列）
+- `order_requests`（含 `account_order_no`、`user_id`、`stock_order_id` 等迁移列；`deposit_*`、`payment_ref` 只有 0.20.0 以前的旧申请有值）
 
 ### 依赖关系
 
@@ -508,7 +502,7 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 
 ### 测试
 
-- `backend/tests/test_order_request_batch.py`（一次提交 25 款、一款不合格全部不创建、限流按提交次数算）
+- `backend/tests/test_order_request_batch.py`（一次提交 25 款、提交后直接到员工、没标价也能提交、只能看自己的、一款不合格全部不创建、限流按提交次数算）
 
 ---
 

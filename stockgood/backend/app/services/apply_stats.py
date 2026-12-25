@@ -91,7 +91,7 @@ def apply_summary(
             """
             SELECT
                 r.request_code, r.status, r.name, r.shop, r.unit_cost, r.qty,
-                r.source_url, r.ip, r.user_id, r.created_at, r.deposit_amount,
+                r.source_url, r.ip, r.user_id, r.created_at, r.deposit_amount, r.deposit_paid_at,
                 u.email AS user_email, u.display_name AS user_display_name
             FROM order_requests r
             LEFT JOIN users u ON u.id = r.user_id
@@ -113,7 +113,7 @@ def apply_summary(
         by_status[status] = by_status.get(status, 0) + 1
         goods = _goods_amount(row["unit_cost"], row["qty"])
         total_goods += goods
-        if row["deposit_amount"] is not None:
+        if row["deposit_paid_at"] and row["deposit_amount"] is not None:
             try:
                 total_deposit += float(row["deposit_amount"])
             except (TypeError, ValueError):

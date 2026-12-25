@@ -278,16 +278,12 @@ export default function HomeDesk({
   const tasks: Task[] = [];
   if (data) {
     const submitted = (data.requests || []).filter((request) => request.status === "submitted");
-    const unpaidDeposit = (data.requests || []).filter(
-      (request) => request.status === "pending_payment",
-    ).length;
     if (submitted.length) {
       tasks.push({
         key: "requests",
         count: submitted.length,
         unit: "单",
-        title: "顾客已付定金，等你下单",
-        detail: unpaidDeposit ? `另有 ${unpaidDeposit} 单在等顾客付定金` : undefined,
+        title: "顾客提交了，等你下单",
         action: "处理申请",
         run: onRequests,
         urgent: true,

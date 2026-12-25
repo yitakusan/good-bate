@@ -1,6 +1,6 @@
 # Stockgood AI Handoff
 
-新会话的第一份地图. 原地图日期: 2026-10-14. 正式版: **0.19.0**; 较新修改以 `docs/CHANGELOG_AI.md` 和实际代码为准.
+新会话的第一份地图. 原地图日期: 2026-10-14. 正式版: **0.20.0**; 较新修改以 `docs/CHANGELOG_AI.md` 和实际代码为准.
 
 本文件只记决策和路径. 细节以 `docs/CODE_INDEX.md` 的单个 FEATURE 为准, 原因以 `docs/CHANGELOG_AI.md` 为准. 不要把这里的摘要当成比代码更新的事实.
 
@@ -29,7 +29,7 @@ Effort 规则在 `AGENTS.md`. 单 FEATURE 常规改动用 Medium 或 High. 不�
 
 | 项 | 值 |
 |---|---|
-| 版本 | `0.19.0`, 落点: `VERSION`, `backend/app/main.py` 的 `APP_VERSION`, `frontend/package.json` |
+| 版本 | `0.20.0`, 落点: `VERSION`, `backend/app/main.py` 的 `APP_VERSION`, `frontend/package.json` |
 | 分包测试 | http://127.0.0.1:8017/packing , 专用影子库 `backend/data/stockgood.parcels-trial.sqlite` , 沿用该地址上的浏览器草稿 |
 | 界面 | http://localhost:5174 |
 | API | http://localhost:8002 , 文档 http://localhost:8002/docs |
@@ -62,8 +62,8 @@ cd backend
 
 ### 主链
 
-1. 顾客 `/apply` 登录后提交申请. 新建为「待付定金」(商品金额 30%, `STOCKGOOD_DEPOSIT_RATE`). 确认付款后才是「已提交」.
-2. 员工「申请单」确认已下单或拒绝. 未付定金不能确认已下单. 确认时可选写成库存订单.
+1. 顾客 `/apply` 登录后提交申请, 直接是「已提交」. 没有定金 (0.20.0, 2026-12-25 用户决定).
+2. 员工「申请单」确认已下单或拒绝. 确认时可选写成库存订单.
 3. 库存订单 (也可由抓取导入或模板加购付款后生成). 一单一汇率, 手填, 不实时查汇.
 4. 进库: 选一笔订单, `POST /api/orders/{id}/inbound`, 确认到仓后在库. 通用 `POST /api/shipments` 不是进库 UI 的路径.
 5. 库存合箱: 不改货品状态, 与出库分箱分开.
@@ -105,12 +105,9 @@ cd backend
 
 ### 顾客端
 
-`/apply` (`ApplyPage.tsx`) 两个视图:
+`/apply` (`ApplyPage.tsx`) 只有一页: 贴链接, 获取商品, 填数量, 确认提交. 没登录时在同一页登录.
 
-- **下单**: 同页三步 `pick` 选商品, `review` 确认清单, `submit` 提交. 提交后是待付定金, 确认付款后才正式提交.
-- **进度**: 待付定金和已申请订单.
-
-`/me` (`MePage.tsx`) 仍是进度页 (看自己的申请, 确认定金). 0.10.1 只对齐了页头, 没有改成三步下单.
+`/me` (`MePage.tsx`) 是「我的订单」, 登录后只看自己的.
 
 路由分流: `frontend/src/main.tsx`.
 
@@ -118,13 +115,13 @@ cd backend
 
 ## 5. 功能与文件路径
 
-未接线 (不是必须立刻补的 bug): `GET /api/order-requests/{request_id}` 前端未用; `POST /api/shipments` 进库 UI 不用; `api.ts` 的 `createItem()` / `fetchOrderRequestByCode()` 页面未调. 前端单元测试在 `frontend/tests/*.test.mjs`.
+未接线 (不是必须立刻补的 bug): `GET /api/order-requests/{request_id}` 前端未用; `POST /api/shipments` 进库 UI 不用; `api.ts` 的 `createItem()` 页面未调. 前端单元测试在 `frontend/tests/*.test.mjs`.
 
 | FEATURE | 入口 | 前端 | API | 后端 |
 |---|---|---|---|---|
 | AUTH | 员工登录已短路; `/apply` `/me` 仍登录 | `AuthPanel.tsx`, `App.tsx`, `ApplyPage.tsx`, `MePage.tsx` | `/api/auth/login` `logout` `me` `register`. `change-password` 仅后端 | `auth.py`, `auth_context.py`, `admin_auth.py`. 表 `users` `sessions` |
 | USER_MANAGEMENT | 系统 / 用户, 仅 admin | `App.tsx` `tab === "users"` | `/api/users` | `auth.py` `list_users` / `create_user` / `set_user_active` |
-| CUSTOMER_PORTAL | `/me` | `MePage.tsx` | `/api/me/order-requests`, `.../confirm-deposit` | `order_requests.py` |
+| CUSTOMER_PORTAL | `/me` | `MePage.tsx` | `/api/me/order-requests` | `order_requests.py` |
 | ORDER | 库存步骤 / 订单 | `App.tsx` `orders` | `/api/orders`, `/api/items`, `/api/stats` | `orders.py`, `items.py`, `order_status.py` |
 | ORDER_IMPORT | 库存步骤 / 抓取导入 | `App.tsx` `scrape`, `scrapePaste.ts` | `POST /api/scrape`, 导入走 `POST /api/orders` | `scrapers/preview.py` 与 `scrapers/*.py`. 见 `docs/ORDER_IMPORT.md` |
 | RETAILER_CART | 库存步骤 / 模板加购 | `App.tsx` `retailer-cart` | `/api/retailer-cart/template.csv` `parse` `add`; 建单 `POST /api/orders` | `services/retailer_cart.py`. 加购本身不写订单 |
@@ -174,7 +171,7 @@ CHANGELOG_AI **没有**写 0.10.0-0.10.3 或模板加购各站「已在浏览器
 
 ### 明确不要做
 
-- `docs/client-product-rules.md` **第 8 节已拍板但未落地**, 现码仍是旧定金流程. **不要当成 bug 改.** 包括: `/me` 改密改昵称, 定金凭证截图 + 支付单号, 员工二次确认后才变「已提交」, 未登录不可看公开申请列表. `POST /api/auth/change-password` 后端有, 前端未接, 同属这一节.
+- `docs/client-product-rules.md` **第 8 节已拍板但未落地**, **不要当成 bug 改.** 包括: `/me` 改密改昵称. `POST /api/auth/change-password` 后端有, 前端未接, 同属这一节.
 - 用户没说恢复之前, 不要恢复员工自动登录.
 - 不要把模板加购和抓取导入合成一个按钮或代付.
 - 改 `shipments` 重建表时, 关外键前必须先 `commit`. 不要补写已省略的事故恢复细节.

@@ -1,13 +1,13 @@
 """Customer order-request (C-end apply) service.
 
-Lifecycle: pending_payment -> submitted -> ordered | rejected
-Login required; 30% deposit must be confirmed before status becomes submitted.
+Lifecycle: submitted -> ordered | rejected
+Login required. There is no deposit step: a submitted list goes straight to staff.
 """
 
 # ============================================================
 # FEATURE: ORDER_REQUEST
 #
-# [用途] 顾客申请生命周期：pending_payment → submitted → ordered | rejected
+# [用途] 顾客申请生命周期：submitted → ordered | rejected
 # [接口] /api/public/order-requests*  /api/order-requests*  /api/me/order-requests*
 # [数据库] order_requests
 # [代码索引] docs/CODE_INDEX.md#feature-order_request
@@ -32,10 +32,8 @@ from app.models import (
 from app.notifications import notify_order_request_status
 from app.services import action_log
 from app.services import orders as orders_svc
-from app.settings import get_settings
 
 STATUS_LABEL = {
-    "pending_payment": "待付定金",
     "submitted": "已提交",
     "ordered": "已下单",
     "rejected": "已拒绝",
@@ -113,24 +111,6 @@ def _gen_account_order_no(conn, user_id: int) -> str:
     raise HTTPException(status_code=500, detail="could not allocate account order no")
 
 
-def _deposit_rate() -> float:
-    rate = float(get_settings().deposit_rate or 0.3)
-    if rate <= 0 or rate > 1:
-        return 0.3
-    return rate
-
-
-def _calc_deposit(unit_cost: Optional[float], qty: int) -> tuple[float, Optional[float]]:
-    rate = _deposit_rate()
-    if unit_cost is None:
-        return rate, None
-    try:
-        goods = float(unit_cost) * max(1, int(qty))
-    except (TypeError, ValueError):
-        return rate, None
-    return rate, round(goods * rate, 2)
-
-
 def _row_out(row) -> dict[str, Any]:
     data = row_to_dict(row) or {}
     return data
@@ -166,25 +146,12 @@ def _public_out(row) -> dict[str, Any]:
         "reject_reason": data.get("reject_reason") or "",
         "created_at": data.get("created_at") or "",
         "updated_at": data.get("updated_at") or "",
-        "deposit_rate": data.get("deposit_rate"),
-        "deposit_amount": data.get("deposit_amount"),
-        "deposit_paid_at": data.get("deposit_paid_at"),
-        "payment_ref": data.get("payment_ref") or "",
     }
 
 
 def _insert_request(conn, payload: OrderRequestCreate, user_id: int, now: str):
-    if payload.unit_cost is None:
-        raise HTTPException(status_code=400, detail="unit_cost required for deposit")
-    try:
-        if float(payload.unit_cost) < 0:
-            raise HTTPException(status_code=400, detail="invalid unit_cost")
-    except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail="invalid unit_cost") from exc
-
-    rate, deposit_amount = _calc_deposit(payload.unit_cost, payload.qty)
-    if deposit_amount is None:
-        raise HTTPException(status_code=400, detail="cannot calculate deposit")
+    if payload.unit_cost is not None and payload.unit_cost < 0:
+        raise HTTPException(status_code=400, detail="invalid unit_cost")
 
     code = _gen_global_code(conn)
     account_no = _gen_account_order_no(conn, user_id)
@@ -192,10 +159,8 @@ def _insert_request(conn, payload: OrderRequestCreate, user_id: int, now: str):
         """
         INSERT INTO order_requests (
             request_code, account_order_no, status, name, shop, unit_cost, image_url, source_url,
-            ip, barcode, qty, contact, note, user_id,
-            deposit_rate, deposit_amount, deposit_paid_at, payment_ref,
-            created_at, updated_at
-        ) VALUES (?, ?, 'pending_payment', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', ?, ?)
+            ip, barcode, qty, contact, note, user_id, created_at, updated_at
+        ) VALUES (?, ?, 'submitted', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             code,
@@ -211,8 +176,6 @@ def _insert_request(conn, payload: OrderRequestCreate, user_id: int, now: str):
             (payload.contact or "").strip(),
             (payload.note or "").strip(),
             user_id,
-            rate,
-            deposit_amount,
             now,
             now,
         ),
@@ -221,12 +184,11 @@ def _insert_request(conn, payload: OrderRequestCreate, user_id: int, now: str):
     action_log.record(
         conn,
         "create_order_request",
-        f"待付定金 {account_no}（全站 {code}）· {payload.name.strip()[:40]} ×{payload.qty} · 定金 {deposit_amount}",
+        f"顾客提交 {account_no}（全站 {code}）· {payload.name.strip()[:40]} ×{payload.qty}",
         {
             "order_request_id": request_id,
             "request_code": code,
             "account_order_no": account_no,
-            "deposit_amount": deposit_amount,
         },
     )
     return conn.execute(
@@ -247,7 +209,7 @@ def create_requests(
         conn.execute("BEGIN IMMEDIATE")
         rows = [_insert_request(conn, payload, int(user_id), now) for payload in payloads]
     for row in rows:
-        notify(_row_out(row), "pending_payment")
+        notify(_row_out(row), "submitted")
     return [_public_out(row) for row in rows]
 
 
@@ -255,82 +217,11 @@ def create_request(payload: OrderRequestCreate, user_id: Optional[int] = None) -
     return create_requests([payload], user_id=user_id)[0]
 
 
-def confirm_deposit(
-    *,
-    code: Optional[str] = None,
-    request_id: Optional[int] = None,
-    user_id: Optional[int] = None,
-    payment_ref: str = "",
-    staff: bool = False,
-) -> dict[str, Any]:
-    """Confirm 30% deposit paid → status submitted. Finance webhook can call this later."""
-    now = _now()
-    with get_conn() as conn:
-        if request_id is not None:
-            row = conn.execute(
-                "SELECT * FROM order_requests WHERE id = ?", (request_id,)
-            ).fetchone()
-        else:
-            code_n = (code or "").strip().upper()
-            if not code_n:
-                raise HTTPException(status_code=404, detail="request not found")
-            row = conn.execute(
-                "SELECT * FROM order_requests WHERE upper(request_code) = ?",
-                (code_n,),
-            ).fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail="request not found")
-        if not staff:
-            if not user_id or int(row["user_id"] or 0) != int(user_id):
-                raise HTTPException(status_code=403, detail="not your request")
-        if row["status"] == "submitted":
-            return _public_out(row) if not staff else _row_out(row)
-        if row["status"] != "pending_payment":
-            raise HTTPException(
-                status_code=400,
-                detail=f"cannot confirm deposit in status {row['status']}",
-            )
-        conn.execute(
-            """
-            UPDATE order_requests SET
-                status = 'submitted',
-                deposit_paid_at = ?,
-                payment_ref = ?,
-                updated_at = ?
-            WHERE id = ?
-            """,
-            (now, (payment_ref or "").strip(), now, row["id"]),
-        )
-        action_log.record(
-            conn,
-            "confirm_deposit",
-            f"定金已确认 {row['request_code']} · {row['deposit_amount']}",
-            {
-                "order_request_id": row["id"],
-                "request_code": row["request_code"],
-                "payment_ref": (payment_ref or "").strip(),
-            },
-        )
-        out = conn.execute(
-            "SELECT * FROM order_requests WHERE id = ?", (row["id"],)
-        ).fetchone()
-        result = _row_out(out) if staff else _public_out(out)
-    notify_order_request_status(_row_out(out), "submitted")
-    return result
-
-
-def get_by_code(code: str) -> dict[str, Any]:
-    code = (code or "").strip().upper()
-    if not code:
-        raise HTTPException(status_code=404, detail="request not found")
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT * FROM order_requests WHERE upper(request_code) = ?",
-            (code,),
-        ).fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail="request not found")
-        return _public_out(row)
+_STAFF_SELECT = """
+    SELECT r.*, COALESCE(NULLIF(TRIM(u.display_name), ''), u.email, '') AS customer_name
+    FROM order_requests r
+    LEFT JOIN users u ON u.id = r.user_id
+"""
 
 
 def list_requests(status: Optional[str] = None) -> list[dict[str, Any]]:
@@ -339,35 +230,15 @@ def list_requests(status: Optional[str] = None) -> list[dict[str, Any]]:
     if status:
         if status not in STATUS_LABEL:
             raise HTTPException(status_code=400, detail="invalid status")
-        clauses.append("status = ?")
+        clauses.append("r.status = ?")
         params.append(status)
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with get_conn() as conn:
         rows = conn.execute(
-            f"SELECT * FROM order_requests {where} ORDER BY id DESC",
+            f"{_STAFF_SELECT} {where} ORDER BY r.id DESC",
             params,
         ).fetchall()
         return [_row_out(r) for r in rows]
-
-
-def list_public_requests(status: Optional[str] = None) -> list[dict[str, Any]]:
-    """Public board: hide unpaid drafts."""
-    clauses: list[str] = ["status != 'pending_payment'"]
-    params: list[Any] = []
-    if status:
-        if status not in STATUS_LABEL:
-            raise HTTPException(status_code=400, detail="invalid status")
-        if status == "pending_payment":
-            return []
-        clauses.append("status = ?")
-        params.append(status)
-    where = "WHERE " + " AND ".join(clauses)
-    with get_conn() as conn:
-        rows = conn.execute(
-            f"SELECT * FROM order_requests {where} ORDER BY id DESC",
-            params,
-        ).fetchall()
-        return [_public_out(r) for r in rows]
 
 
 def list_for_user(user_id: int, status: Optional[str] = None) -> list[dict[str, Any]]:
@@ -390,7 +261,7 @@ def list_for_user(user_id: int, status: Optional[str] = None) -> list[dict[str, 
 def get_request(request_id: int) -> dict[str, Any]:
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT * FROM order_requests WHERE id = ?", (request_id,)
+            f"{_STAFF_SELECT} WHERE r.id = ?", (request_id,)
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="request not found")
@@ -406,8 +277,6 @@ def confirm_ordered(
     now = _now()
 
     current = get_request(request_id)
-    if current["status"] == "pending_payment":
-        raise HTTPException(status_code=400, detail="deposit not paid yet")
     if current["status"] == "rejected":
         raise HTTPException(status_code=400, detail="request already rejected")
     if current["status"] == "ordered" and current.get("stock_order_id"):

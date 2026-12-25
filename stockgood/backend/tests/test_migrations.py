@@ -45,6 +45,29 @@ class SchemaMigrationTests(IsolatedDbTestCase):
             self.assertFalse(_shipments_tracking_has_unique(conn))
 
 
+class CloseDepositStepTests(IsolatedDbTestCase):
+    def test_unpaid_requests_go_to_staff(self) -> None:
+        with get_conn() as conn:
+            conn.execute("DELETE FROM schema_migrations WHERE name = '0008_close_deposit_step'")
+            for code, status in (("SG-0001", "pending_payment"), ("SG-0002", "rejected")):
+                conn.execute(
+                    """
+                    INSERT INTO order_requests
+                        (request_code, status, name, deposit_amount, created_at, updated_at)
+                    VALUES (?, ?, '商品', 300, '2026-12-01', '2026-12-01')
+                    """,
+                    (code, status),
+                )
+        init_db()
+        with get_conn() as conn:
+            rows = conn.execute(
+                "SELECT status, deposit_amount, deposit_paid_at FROM order_requests ORDER BY id"
+            ).fetchall()
+        self.assertEqual(
+            [tuple(row) for row in rows], [("submitted", 300, None), ("rejected", 300, None)]
+        )
+
+
 class DropTrackingUniqueTests(IsolatedDbTestCase):
     auto_init_db = False
 

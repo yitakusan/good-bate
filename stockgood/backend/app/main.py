@@ -38,7 +38,6 @@ from app.models import (
     ActionLogOut,
     ChangePasswordIn,
     CreateUserIn,
-    DepositConfirmIn,
     FinanceSummaryOut,
     InboundCreate,
     ItemBatchCreate,
@@ -102,7 +101,7 @@ from app.settings import get_settings
 from app.tunnel_status import get_tunnel_status, start_tunnel, stop_tunnel
 
 ITEM_IMAGES_DIR = DATA_DIR / "item_images"
-APP_VERSION = "0.19.0"
+APP_VERSION = "0.20.0"
 
 # ============================================================
 # SHARED MODULE
@@ -260,7 +259,6 @@ def meta(
         "auth_required": auth_required(),
         "version": APP_VERSION,
         "user": user,
-        "deposit_rate": get_settings().deposit_rate,
     }
 
 
@@ -425,9 +423,8 @@ def tunnel_stop(_: dict = Depends(require_admin_role)) -> dict[str, object]:
 # FEATURE: ORDER_REQUEST
 #
 # [接口] POST /api/public/scrape
-#        POST|GET /api/public/order-requests
+#        POST /api/public/order-requests
 #        POST /api/public/order-requests/batch
-#        GET /api/public/order-requests/{code}
 #        GET|POST /api/order-requests*
 # [前端调用] ApplyPage + App.tsx 申请单 Tab
 # [业务逻辑] backend/app/services/order_requests.py
@@ -467,14 +464,14 @@ async def public_scrape(payload: ScrapeRequest, request: Request) -> dict:
     "/api/public/order-requests",
     response_model=OrderRequestPublicOut,
     tags=["顾客申请（公开）"],
-    summary="提交申请（需登录，先待付定金）",
+    summary="提交申请（需登录）",
 )
 def public_create_order_request(
     payload: OrderRequestCreate,
     request: Request,
     user: Optional[dict] = Depends(get_optional_user),
 ) -> dict:
-    """须登录。创建为 pending_payment；确认 30% 定金后变为 submitted。"""
+    """须登录。创建后就是 submitted，直接进员工的「申请单」。"""
     rate_limit(request, limit=10, window=60.0)
     if not user or not user.get("id"):
         raise HTTPException(status_code=401, detail="login required to submit order")
@@ -485,7 +482,7 @@ def public_create_order_request(
     "/api/public/order-requests/batch",
     response_model=list[OrderRequestPublicOut],
     tags=["顾客申请（公开）"],
-    summary="一次提交整张清单（需登录，先待付定金）",
+    summary="一次提交整张清单（需登录）",
 )
 def public_create_order_requests(
     payload: OrderRequestBatchCreate,
@@ -504,42 +501,11 @@ def public_create_order_requests(
     )
 
 
-@app.get(
-    "/api/public/order-requests",
-    response_model=list[OrderRequestPublicOut],
-    tags=["顾客申请（公开）"],
-    summary="公开申请列表",
-)
-def public_list_order_requests(
-    request: Request,
-    status: Optional[str] = Query(
-        default=None,
-        description="状态筛选：submitted / ordered / rejected（不含待付定金）",
-    ),
-) -> list[dict]:
-    """顾客端可见的申请列表（字段已脱敏；不含未付定金草稿）。"""
-    rate_limit(request, limit=30, window=60.0)
-    return order_requests_svc.list_public_requests(status=status)
-
-
-@app.get(
-    "/api/public/order-requests/{code}",
-    response_model=OrderRequestPublicOut,
-    tags=["顾客申请（公开）"],
-    summary="按编号查申请",
-)
-def public_get_order_request(code: str, request: Request) -> dict:
-    """用申请编号（如 SG5-0001）查询进度。"""
-    rate_limit(request, limit=30, window=60.0)
-    return order_requests_svc.get_by_code(code)
-
-
 # ============================================================
 # FEATURE: CUSTOMER_PORTAL
 #
 # [接口] GET /api/me/order-requests
-#        POST /api/me/order-requests/{code}/confirm-deposit
-# [前端调用] MePage.tsx → fetchMyOrderRequests / confirmDeposit
+# [前端调用] MePage.tsx → fetchMyOrderRequests
 # [代码索引] docs/CODE_INDEX.md#feature-customer_portal
 # ============================================================
 @app.get(
@@ -555,41 +521,6 @@ def my_order_requests(
     if not user or not user.get("id"):
         raise HTTPException(status_code=401, detail="login required")
     return order_requests_svc.list_for_user(int(user["id"]), status=status)
-
-
-@app.post(
-    "/api/me/order-requests/{code}/confirm-deposit",
-    response_model=OrderRequestPublicOut,
-    tags=["顾客（登录）"],
-    summary="确认定金已付（正式提交）",
-)
-def my_confirm_deposit(
-    code: str,
-    payload: DepositConfirmIn = DepositConfirmIn(),
-    user: Optional[dict] = Depends(get_optional_user),
-) -> dict:
-    """定金确认后 status → submitted。财务系统对接后由支付回调调用同等逻辑。"""
-    if not user or not user.get("id"):
-        raise HTTPException(status_code=401, detail="login required")
-    return order_requests_svc.confirm_deposit(
-        code=code, user_id=int(user["id"]), payment_ref=payload.payment_ref or "", staff=False
-    )
-
-
-@app.post(
-    "/api/order-requests/{request_id}/confirm-deposit",
-    response_model=OrderRequestOut,
-    tags=["申请单（管理）"],
-    summary="员工确认定金已付",
-)
-def staff_confirm_deposit(
-    request_id: int,
-    payload: DepositConfirmIn = DepositConfirmIn(),
-    _: dict = Depends(require_warehouse),
-) -> dict:
-    return order_requests_svc.confirm_deposit(
-        request_id=request_id, payment_ref=payload.payment_ref or "", staff=True
-    )
 
 
 @app.get(
