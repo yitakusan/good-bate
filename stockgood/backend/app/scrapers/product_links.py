@@ -68,6 +68,8 @@ _KNOWN_SHOPS = (
     "asobistore.jp",
     "yostar.co.jp",
     "starfolio.co.jp",
+    # BASE
+    "market.algernonproduct.co.jp",
     # STORES 的店都是 {店名}.stores.jp
     "stores.jp",
 )

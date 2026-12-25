@@ -57,9 +57,10 @@ _NAME_CLASS_RE = re.compile(r"name|title|ttl", re.I)
 _IMAGE_TAGS = ("img", "st-lazy-image")  # 后一个是 STORES 自己的标签
 _IMAGE_ATTRS = ("data-src", "data-original", "data-lazy", "data-lazy-src", "src")
 _PLACEHOLDER_RE = re.compile(
-    r"loading|spacer|blank|dummy|noimage|no_image|/img/(?:sys|category)/|/icons?[/_]|\.svg|^data:",
+    r"loading|spacer|blank(?!et)|dummy|noimage|no_image|/img/(?:sys|category)/|/icons?[/_]|/new\.\w+|\.svg|^data:",
     re.I,
 )
+_TEMPLATE_RE = re.compile(r"(</?)template\b", re.I)
 _LABEL_RE = re.compile(r"NEW|予約|再販|在庫|カート|詳細|もっと見る|すべて見る|お気に入り|SOLD", re.I)
 # 价格、按钮、状态这类短文字不是品名
 _NOT_NAME_RE = re.compile(
@@ -192,6 +193,7 @@ def _from_cards(soup: BeautifulSoup, page_url: str) -> tuple[list[dict[str, Any]
     anchors = _product_anchors(soup, page_url)
     heading = _page_heading(soup)
     rows: dict[str, dict[str, Any]] = {}
+    image_jans: dict[str, str] = {}
     unnamed: set[str] = set()
     for product_id, card in _main_cards(anchors):
         if product_id in rows or len(rows) >= LIST_LIMIT:
@@ -203,18 +205,22 @@ def _from_cards(soup: BeautifulSoup, page_url: str) -> tuple[list[dict[str, Any]
             continue
         text = card.get_text(" ", strip=True)
         image_url = _card_image(card, links, page_url)
+        image_jans[product_id] = jan_in_image(image_url)
         rows[product_id] = _product_dict(
             name=name,
             source_url=clean_product_url(urljoin(page_url, str(anchors[product_id][0]["href"]))),
             unit_cost=_card_price(card),
             image_url=image_url,
             ip=_guess_product_ip(name, heading),
-            barcode=jan_from_code(product_id)
-            or extract_jan_from_labeled_text(text)
-            or jan_in_image(image_url),
+            barcode=jan_from_code(product_id) or extract_jan_from_labeled_text(text) or "",
             release_date=_card_release(name, card),
         )
         rows[product_id]["sold_out"] = bool(_SOLD_OUT_RE.search(text))
+    used = Counter(image_jans.values())
+    for product_id, row in rows.items():
+        # 几个尺码共用一张图时（JUMP SHOP），文件名是其中一件的条码，分不出是哪一件
+        if not row["barcode"] and used[image_jans[product_id]] == 1:
+            row["barcode"] = image_jans[product_id]
     return list(rows.values()), len(unnamed - rows.keys())
 
 
@@ -254,4 +260,9 @@ def parse_listing_html(html: str, page_url: str = "") -> tuple[list[dict[str, An
     rows = parse_zozo_list(soup)
     if rows:
         return rows[:LIST_LIMIT], 0
-    return _from_cards(soup, page_url or _guess_page_url(soup, html or ""))
+    page_url = page_url or _guess_page_url(soup, html or "")
+    found = _from_cards(soup, page_url)
+    if not any(found) and "<template" in html:
+        # 有的店把商品列表写在 <template> 里，由脚本搬到页面上（JUMP SHOP、BASE 的 Euforia 版面）
+        found = _from_cards(BeautifulSoup(_TEMPLATE_RE.sub(r"\1div", html), "html.parser"), page_url)
+    return found

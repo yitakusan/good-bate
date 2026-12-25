@@ -41,9 +41,10 @@ PRICE_RE = re.compile(
 )
 
 # 标明「税込」的金额，税込写在前面或后面都有。
-# 「10,000円（税込11,000円）」里前一个是税抜，税込后面紧跟着金额时取后面那个
+# 「10,000円（税込11,000円）」里前一个是税抜，税込后面紧跟着金额时取后面那个。
+# 「¥31,980 〜 (税込) 290 ポイント」是几个款式里最便宜的价格
 _TAX_IN_RE = re.compile(
-    r"(\d[\d,]*)\s*円?\s*"
+    r"(\d[\d,]*)\s*円?\s*[〜～~]?\s*"
     r"(?:[(（\[]\s*税込(?!(?:み|価格)?\s*[:：]?\s*[¥￥]?\s*\d)|税込(?!(?:み|価格)?[:：]?[¥￥]?\d))"
     r"|税込(?:み|価格)?\s*[)）\]]?\s*[:：]?\s*[¥￥]?\s*(\d[\d,]*)"
 )
@@ -179,6 +180,11 @@ def _parse_price_from_page(soup: BeautifulSoup, html: str) -> Optional[float]:
                 value = _display_price(tag.get_text(" ", strip=True))
             if value is not None:
                 return value
+
+    # BASE：正文里第一个「税込」金额可能是 Pay ID 后付的上限「55,000円（税込）まで」
+    value = _to_price(_meta(soup, "product:price:amount")) if "thebase.in" in html else None
+    if value is not None:
+        return value
 
     m = re.search(r"price\s*:\s*(\d+)\s*,\s*//\s*商品金額", html)
     if m:
@@ -489,6 +495,16 @@ def _shopify_list_result(
     return {"kind": "list", "products": rows, "message": message}
 
 
+# 商品页的「発売日 2026年12月25日」在接口里是标签「20261225」的店
+_RELEASE_TAG_HOSTS = ("jumpshop-benelic.com",)
+_RELEASE_TAG_RE = re.compile(r"(?<!\d)(20\d\d)(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)")
+
+
+def _release_in_tags(tags: str, shop_host: str) -> Optional[str]:
+    found = _RELEASE_TAG_RE.search(tags) if shop_host.endswith(_RELEASE_TAG_HOSTS) else None
+    return "-".join(found.groups()) if found else None
+
+
 def _from_shopify_product(item: dict[str, Any], shop_host: str, base: str) -> dict[str, Any]:
     handle = item.get("handle") or ""
     title = str(item.get("title") or handle)
@@ -506,7 +522,7 @@ def _from_shopify_product(item: dict[str, Any], shop_host: str, base: str) -> di
     search_text = " ".join(p for p in (vendor, product_type, tags_text, body) if p)
     release_date = _extract_release_from_text(
         f"<p>{title}</p>{body_html}<p>{tags_text}</p>", today=_shopify_listed_on(item)
-    )
+    ) or _release_in_tags(tags_text, shop_host)
     return _product_dict(
         name=title,
         source_url=f"{base}/products/{handle}" if handle else base,
@@ -578,7 +594,12 @@ def _shopify_rows(
 
 
 # 发货时间只写在网页上、商品 JSON 里没有的店
-_SHIP_DATE_ON_PAGE_HOSTS = ("bushiroad-store.com", "shop.anique.jp", "cocollabo.net")
+_SHIP_DATE_ON_PAGE_HOSTS = (
+    "bushiroad-store.com",
+    "shop.anique.jp",
+    "cocollabo.net",
+    "fumo-collection.com",
+)
 # cocollabo：页面上的「2026年11月上旬〜中旬頃に発送予定」由脚本写出，源代码里是这个时间（UTC）
 _SHIPPING_START_RE = re.compile(r'"shippingStart":"(20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d)Z"')
 

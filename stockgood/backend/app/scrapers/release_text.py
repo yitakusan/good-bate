@@ -10,7 +10,8 @@
 - 没写年份：取离今天最近的那一年（12 月看到「2月下旬」是明年 2 月）；「26年07月」是 2026 年
 
 販売期間、予約期間、受注締切、開催期間 这类日期不是发货时间，不取；
-「12月25日(金)にお届け」是现货下单后的送达日，也不取。
+「12月25日(金)にお届け」是现货下单后的送达日，也不取；
+「12月28日14時以降のご注文につきましては、1月4日より順次発送」是全店的放假通知，也不取。
 返回 `YYYY-MM-上旬|中旬|下旬`、`YYYY-MM-DD` 或 `YYYY-MM`，与 `map_release_to_expected_ship` 对应。
 """
 
@@ -56,6 +57,8 @@ _LABEL_LINE_RE = re.compile(
     r"(?:時期|予定日?|開始(?:予定)?日?|日|について|時期について)?[\s\]】):]*$"
 )
 _NOT_SHIP_RE = re.compile(r"期間|締切|締め切|受付|終了|開催|入金|更新|販売開始|予約開始|まで")
+# 日期前面写着这些：年末年始放假前后下的单什么时候发，和这件商品无关
+_HOLIDAY_RE = re.compile(r"休業|以降の?ご?注文")
 _PERIOD = {"初旬": "上旬", "初め": "上旬", "半ば": "中旬", "末": "下旬"}
 
 _HTML_RE = re.compile(r"<[a-zA-Z!/]")
@@ -128,11 +131,13 @@ def _date_in_line(line: str, previous: str, today: date) -> Optional[str]:
         no_year = match.group("d3") or match.group("d1") and not match.group("y1")
         if no_year and _ARRIVES_RE.match(line, end):
             continue
+        before = line[: match.start()]
+        if _HOLIDAY_RE.search(before):
+            continue
         if _AFTER_RE.match(line, end):
             return _format(match, today)
         if match.group("m3"):
             continue
-        before = line[: match.start()]
         labels = list(_LABEL_RE.finditer(before))
         if labels:
             gap = before[labels[-1].end():]
