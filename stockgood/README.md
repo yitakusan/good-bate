@@ -284,6 +284,8 @@ npm install
 
 日本 / 海外电脑跑本机服务，国内用浏览器打开，对方无需 VPN。
 
+客户网站已经放到服务器上时（有 `customer-link.txt`）不用这一节：网址在侧栏底部，`启动隧道.bat` 也不会再开。见 [`docs/deploy.md`](docs/deploy.md)。
+
 1. 安装一次 [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)（或 `winget install --id Cloudflare.cloudflared`）
 2. 双击根目录 **`启动隧道.bat`**  
    - 若本机尚未启动，会自动后台拉起前后端，再开隧道  
