@@ -42,8 +42,10 @@ from app.scrapers.page_status import (
     ELEMENTS_HINT,
     PASTE_HINT,
     TRANSLATED_HINT,
+    closed_message,
     gone_message,
     is_browser_translated,
+    is_closed_page,
     is_gone_page,
     is_site_address,
     looks_like_order_page,
@@ -308,6 +310,8 @@ def read_page(html: str, page_url: str = "", *, pasted: bool = False) -> dict[st
         )
     if is_gone_page(html):
         raise ValueError(gone_message(page_url))
+    if is_closed_page(html):
+        raise ValueError(closed_message(page_url, pasted=pasted))
     products: list[Product] = []
     if _is_product_page(soup, page_url):
         products = parse_product_page(html, page_url)

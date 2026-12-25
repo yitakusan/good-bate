@@ -62,6 +62,8 @@ _KNOWN_SHOPS = (
     "shop.twincre.com",
     "pricafe.shop",
     "miraithings.com",
+    "ichijin-shop.jp",
+    "kyoanishop.com",
     # EC-CUBE
     "vvstore.jp",
     "eeo.today",
@@ -71,6 +73,9 @@ _KNOWN_SHOPS = (
     "asobistore.jp",
     "yostar.co.jp",
     "starfolio.co.jp",
+    # 这两家加进来时网站在维护，只核对过链接的写法，还没见过真实的商品页
+    "hakuichi.jp",
+    "shop.koeitecmo.com",
     # STORES 的店都是 {店名}.stores.jp
     "stores.jp",
 )

@@ -6,6 +6,7 @@ Shopify 的系列页走商品接口（preview.py），能带出款式和条码�
 1. 用各系统固定的商品链接写法（product_links.py）找出页面上所有商品链接；
 2. 每个商品取「只含它自己」的最大一块当作它的卡片；
 3. 放在同一种容器里、带价格的卡片最多的那一组才是列表本身，侧栏、页脚、最近浏览不要。
+   卖完后不写价格、只写「SOLD OUT」的店，整页都卖完时按这个标记认；
    一个列表分成几段时（プレミアムバンダイ 的新着按日期分），各段都要；
 4. 从卡片里读品名、税込价、图片、发售时间。
 
@@ -17,7 +18,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from copy import copy
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup, Tag
@@ -119,14 +120,17 @@ def _main_cards(anchors: dict[str, list[Tag]]) -> list[tuple[str, Tag]]:
         if not _SIDE_RE.search(" ".join(key)):
             groups.setdefault(key, []).append((product_id, card))
 
-    def priced(key: tuple[str, ...]) -> int:
-        return len(
-            {pid for pid, card in groups[key] if _display_price(card.get_text(" ", strip=True))}
-        )
+    def count(key: tuple[str, ...], shows: Callable[[str], Any]) -> int:
+        return len({pid for pid, card in groups[key] if shows(card.get_text(" ", strip=True))})
 
-    best = max(groups, key=priced, default=None)
+    best = max(groups, key=lambda key: count(key, _display_price), default=None)
+    if best is not None and not count(best, _display_price):
+        # 整页都卖完了，写价格的地方只写着「SOLD OUT」（一迅社）
+        best = max(groups, key=lambda key: count(key, _SOLD_OUT_RE.search))
+        if not count(best, _SOLD_OUT_RE.search):
+            return []
     # 只有一件有价格时，其他的是卖完后不写价格的（STORES）
-    if best is None or not priced(best) or len({pid for pid, _ in groups[best]}) < 2:
+    if best is None or len({pid for pid, _ in groups[best]}) < 2:
         return []
 
     def parents(key: tuple[str, ...]) -> set[int]:
@@ -196,13 +200,18 @@ def _from_cards(soup: BeautifulSoup, page_url: str) -> tuple[list[dict[str, Any]
     heading = _page_heading(soup)
     rows: dict[str, dict[str, Any]] = {}
     unnamed: set[str] = set()
-    for product_id, card in _main_cards(anchors):
+    cards = _main_cards(anchors)
+    with_text = {id(_container(card)) for _, card in cards if card.get_text(strip=True)}
+    for product_id, card in cards:
         if product_id in rows or len(rows) >= LIST_LIMIT:
             continue
         links = [a for a in anchors[product_id] if a is card or card in a.parents]
         name = _card_name(card, links)
         if not name:
             unnamed.add(product_id)
+            continue
+        if id(_container(card)) not in with_text:
+            # 整栏只有图片，是顶部的轮播广告（京アニショップ），图片说明不是品名
             continue
         text = card.get_text(" ", strip=True)
         image_url = _card_image(card, links, page_url)
