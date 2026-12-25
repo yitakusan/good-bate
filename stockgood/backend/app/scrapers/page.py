@@ -28,6 +28,7 @@ from app.scrapers.aniplex import (
 )
 from app.scrapers.asobistore import is_asobi_url, parse_asobi_product_html
 from app.scrapers.curl_fetch import fetch_with_curl
+from app.scrapers.dolk import is_dolk_product_url, parse_dolk_product_html
 from app.scrapers.ecbeing import is_ecbeing_goods_html, parse_ecbeing_page
 from app.scrapers.edith import is_edith_product_url, parse_edith_product_html
 from app.scrapers.futureshop import is_futureshop_product_url, parse_futureshop_page
@@ -126,6 +127,7 @@ _PARSERS: tuple[tuple[Callable[[str], bool], Parser], ...] = (
     (is_aniplex_product_url, parse_aniplex_product_html),
     (is_murket_product_url, parse_murket_product_html),
     (is_skiyaki_product_url, parse_skiyaki_product_html),
+    (is_dolk_product_url, parse_dolk_product_html),
     (is_1999_url, parse_1999_html),
     (is_stores_url, parse_stores_product_html),
     (is_zozo_url, parse_zozo_product_html),
@@ -260,6 +262,7 @@ def clear_past_ship(products: list[Product]) -> None:
 def product_result(products: list[Product], page_url: str) -> dict[str, Any]:
     clear_past_ship(products)
     shop = shop_host(page_url) or products[0].get("shop") or "粘贴的页面"
+    unsplit = products[0].pop("unsplit_styles", 0)
     if len(products) > 1:
         what = f"已从 {shop} 商品页读到 {len(products)} 个款式，请勾选要的款式"
     else:
@@ -272,7 +275,13 @@ def product_result(products: list[Product], page_url: str) -> dict[str, Any]:
     return {
         "kind": "list",
         "products": products,
-        "message": what + (f"。没读到：{'、'.join(missing)}" if missing else ""),
+        "message": what
+        + (f"。没读到：{'、'.join(missing)}" if missing else "")
+        + (
+            f"。选项有 {unsplit} 种组合，太多了，没有分开列。价格没算选项的加价，请自己核对"
+            if unsplit
+            else ""
+        ),
     }
 
 

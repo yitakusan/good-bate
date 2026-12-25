@@ -150,6 +150,23 @@ class MelonbooksTests(FrozenDateTests):
             self.assertEqual(got["source_url"], f"{MELON}/detail/detail.php?product_id=4020187")
             self.assertIn("image=212001637932.jpg", got["image_url"])
 
+    def test_jan_or_isbn_is_only_in_the_stock_script(self) -> None:
+        for code, jan in (
+            ("9784046610140", "9784046610140"),
+            ("4534530166449", "4534530166449"),
+            ("2120016379322", ""),  # 2 开头的是店里自己的编号
+        ):
+            url = f"{MELON}/detail/detail.php?product_id=3964504"
+            got = self.one(
+                url,
+                f"""<title>魔法世界の受付嬢になりたいです 10 通販 - メロンブックス</title>
+                <h1 class="page-header">魔法世界の受付嬢になりたいです 10</h1><span class="price--value">979&nbsp;</span>円（税込）
+                <script>$(function(){{ zaiko({{
+                    product_code:'{code}',
+                    product_name:'魔法世界の受付嬢になりたいです 10' }}); }});</script>""",
+            )
+            self.assertEqual(got["barcode"], jan)
+
     def test_list_page_does_not_take_the_bonus_for_the_name(self) -> None:
         def card(code: str, name: str, price: str, badge: str = "", label: str = "", state: str = "予約開始") -> str:
             link = f"/detail/detail.php?product_id={code}"
@@ -230,6 +247,7 @@ class DollfieTests(FrozenDateTests):
                 f"""<title>ファッション | ボークス公式 ドルフィーオンラインストア</title><h1>ファッション</h1><ul class="item_list">
                 {item('4518992460833', '想いでの街、原宿 アニバーサリードレス・白姫 2026 Ver.', '18,700', '準備中')}
                 {item('2300000106312', '番傘', '1,540', '商品入荷待ち')}
+                {item('2300000166408', 'VOLKS NEWS Vol.114（GLOBAL会員様0円販売）', '0', '')}
                 {item('4518992459592', '花色夢幻少女（赤彼岸花）・ミニ', '11,000', '完売しました')}</ul>""",
             )
             self.assertEqual(
@@ -238,6 +256,7 @@ class DollfieTests(FrozenDateTests):
                     ("想いでの街、原宿 アニバーサリードレス・白姫 2026 Ver.", 18700.0, "4518992460833"),
                     # 23 开头的是店里自己的编号，不是条码
                     ("番傘", 1540.0, ""),
+                    ("VOLKS NEWS Vol.114（GLOBAL会員様0円販売）", None, ""),
                     ("花色夢幻少女（赤彼岸花）・ミニ", 11000.0, "4518992459592"),
                 ],
             )

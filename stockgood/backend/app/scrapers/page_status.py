@@ -171,8 +171,9 @@ def no_answer_message(url: str) -> str:
 
 
 def gone_message(url: str, detail: str = "") -> str:
+    shop = shop_host(url)
     return (
-        f"{shop_host(url) or '这家店'} 的这个页面不存在了{detail}，商品可能已下架，或链接不完整。"
+        f"{f'{shop} 的' if shop else ''}这个页面不存在了{detail}，商品可能已下架，或链接不完整。"
         "请先在浏览器确认。"
     )
 

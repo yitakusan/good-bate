@@ -45,18 +45,21 @@ def victor_page(name: str, number: int, price: int, released: str, menu: str = "
         <div class="item-detail-main__item"><span>商品番号：</span><span>VOSF-13877</span></div>{menu}"""
 
 
-def victor_menu(shown: str = "商品を選択してください") -> str:
+def victor_menu(shown: str = "商品を選択してください", numbers: tuple[int, ...] = (112396, 112397, 112398)) -> str:
     def option(number: int, size: str, mark: str = "") -> str:
         return f"""<div class="item-detail-variation"><a href="/item/{number}">
             <div class="c-text-bold item-detail-variation__text">{size}</div>
             <div class="item-detail-variation__price-wrapper">{mark}
             <span class="item-detail-variation__price">12,000円(税込) </span></div></a></div>"""
 
+    options = {
+        112396: option(112396, "Mサイズ"),
+        112397: option(112397, "Lサイズ"),
+        112398: option(112398, "XLサイズ", '<span class="item-detail-variation__soldout">SOLD OUT</span>'),
+    }
     return f"""<div class="item-detail-variation-outer"><div class="item-detail-variation">
         <div class="item-detail-variation__text">{shown}</div></div></div>
-        <div class="item-detail-variation-items" style="display:none;">{option(112396, "Mサイズ")}
-        {option(112397, "Lサイズ")}
-        {option(112398, "XLサイズ", '<span class="item-detail-variation__soldout">SOLD OUT</span>')}</div>"""
+        <div class="item-detail-variation-items" style="display:none;">{"".join(options[n] for n in numbers)}</div>"""
 
 
 def victor_card(number: int, name: str, price: str) -> str:
@@ -98,6 +101,14 @@ class VictorTests(FrozenDate):
         [got] = scrape(url, {url: html})["products"]
         self.assertEqual((got["name"], got["source_url"]), (f"{self.SET} (Lサイズ)", url))
         self.assertFalse(got["needs_choice"])
+
+    def test_the_menu_may_leave_out_the_chosen_size(self) -> None:
+        name = "SPECIAL OTHERS Ⅲ | VICTOR ONLINE STORE 限定セット | 通常盤（2CD）＋Tシャツ（GOATボディ）"
+        url = f"{VICTOR}/item/112397"
+        others = victor_menu("Lサイズ", (112396, 112398))
+        for heading, expected in ((f"{name}L", f"{name}L"), (name, f"{name} (Lサイズ)")):
+            [got] = scrape(url, {url: victor_page(heading, 112397, 12000, "2027年02月24日", others)})["products"]
+            self.assertEqual((got["name"], got["source_url"]), (expected, url))
 
     def test_the_home_page_lists_products_not_categories(self) -> None:
         url = f"{VICTOR}/"
@@ -193,6 +204,24 @@ class OfficialGoodsStoreTests(FrozenDate):
         )
         self.assertEqual(rows[0]["source_url"], f"{OGS}/hkt48/v2/product/detail/HKT1193-001")
         self.assertEqual(rows[0]["image_url"], f"{OGS_IMG}/HKT1193-001/a.jpg")
+
+    def test_a_pasted_list_of_a_store_with_its_own_domain(self) -> None:
+        # ZUTOMAYO MART 的列表页没写自己的网址，指向公式サイト的链接比指向自己的还多
+        mart = "https://zutomayomart.net"
+        cards = "".join(
+            f"""<li class="ogs-v2-top-list-item"><a href="/v2/product/detail/{code}"><img src="{OGS_IMG}/{code}/a.jpg">
+            <p class="ogs-v2-top-list-text-title">{name}</p><p class="ogs-v2-top-list-price">¥5,900</p></a></li>"""
+            for code, name in (("ZMY963", "APICULA Tour Tee (Black)"), ("ZMY964", "APICULA Tour Tee (Moss Green)"))
+        )
+        links = '<a href="https://zutomayo.net/live/">LIVE</a>' * 9 + f'<a href="{mart}/v2/info/guide">ご利用ガイド</a>' * 5
+        rows = paste(f"<title>ZUTOMAYO MART</title><h1>在庫販売</h1><ul>{cards}</ul>{links}")["products"]
+        self.assertEqual(
+            [(row["name"], row["unit_cost"], row["source_url"]) for row in rows],
+            [
+                ("APICULA Tour Tee (Black)", 5900.0, f"{mart}/v2/product/detail/ZMY963"),
+                ("APICULA Tour Tee (Moss Green)", 5900.0, f"{mart}/v2/product/detail/ZMY964"),
+            ],
+        )
 
 
 def team_stock(kind: str, style: str, price: int) -> str:
@@ -317,6 +346,78 @@ class DolkTests(FrozenDate):
         self.assertEqual(got["name"], "【期間限定】神音&神乐 W Head + Gift (Human ears + Butterfly ears)")
         self.assertEqual((got["unit_cost"], got["source_url"]), (34300.0, f"{DOLK}/portal/itemDetail/?ItmID=253105"))
         self.assertEqual(got["image_url"], f"{DOLK}/ReUp/Item/ItmMainImg1.jpg")
+
+    def product(self, number: int, name: str, price: int, *menus: str, notes: str = "") -> str:
+        return f"""<title>{name}｜DOLK（ドルク）</title>
+            <meta property="og:url" content="{DOLK}/portal/itemDetail/?ItmID={number}">
+            <meta property="og:image" content="{DOLK}/ReUp/Item/ItmMainImg1.jpg">
+            <script type="application/ld+json">{{"@type": "Product", "name": "{name} ",
+            "offers": {{"@type": "Offer", "price": {price}, "priceCurrency": "JPY"}}, "brand": {{"name": "Kana doll"}}}}</script>
+            <div id="ItemDetail"><div id="IDRight"><p id="IDRMaker"><a>Kana doll</a></p><h1>{name} </h1>
+            <p class="OrderStart">受注開始： 2026/12/25 19:00　～</p><p class="OrderEnd">受注終了： 2027/01/07 09:00</p>
+            <p>価格<strong></strong><span>円</span>（税込）</p>{''.join(menus)}
+            <input class="ASPrs" name="IsiPrice1[0]" type="hidden" value="{price}.0"/>
+            <div class="delivery-box"><p>商品のお届けはご注文から約3ヶ月後が目安となります。<br/>
+            （本日ご注文の場合、2027年3月頃のお届け予定）</p></div>{notes}</div></div>"""
+
+    @staticmethod
+    def menu(title: str, *choices: tuple[str, int]) -> str:
+        # 看得到的是 ul，真正的选单是隐藏的
+        shown = "".join(f"<li>{name} ( + {extra:,} <font>円</font> )</li>" for name, extra in choices)
+        hidden = "".join(
+            f'<option title="{extra}" value="{at}">{name} ( + {extra:,} 円 )</option>'
+            for at, (name, extra) in enumerate(choices, 304018)
+        )
+        return f"""<div class="IDROption"><p class="optionName">{title}</p><ul class="dolk-select-drop">{shown}</ul>
+            <select class="ASOpt dolk-select-hidden" name="ItemOption[0]">{hidden}</select></div>"""
+
+    def test_every_combination_of_options_has_its_own_price(self) -> None:
+        url = f"{DOLK}/portal/itemDetail/?ItmID=252837"
+        name = "【期間限定】Sylvan Head (70head,75head)"
+        html = self.product(
+            252837,
+            name,
+            29050,
+            self.menu("ヘッドタイプ", ("70cm Body用-Head", 0), ("75cm Body用-Head", 1850)),
+            self.menu("スキンカラー", ("White Skin (mia白)", 0), ("Tan Skin", 7300)),
+        )
+        for result in (scrape(url, {url: html}), paste(html)):
+            rows = result["products"]
+            self.assertEqual(
+                [(row["name"], row["unit_cost"]) for row in rows],
+                [
+                    (f"{name} (70cm Body用-Head / White Skin (mia白))", 29050.0),
+                    (f"{name} (70cm Body用-Head / Tan Skin)", 36350.0),
+                    (f"{name} (75cm Body用-Head / White Skin (mia白))", 30900.0),
+                    (f"{name} (75cm Body用-Head / Tan Skin)", 38200.0),
+                ],
+            )
+            self.assertEqual({row["expected_ship_at"] for row in rows}, {"2027-03"})
+            self.assertTrue(all(row["needs_choice"] for row in rows))
+
+    def test_too_many_combinations_stay_one_row_and_say_so(self) -> None:
+        url = f"{DOLK}/portal/itemDetail/?ItmID=1234"
+        menus = [self.menu("アイ", *((f"No.{n}", n * 100) for n in range(30))) for _ in range(8)]
+        result = scrape(url, {url: self.product(1234, "キャストドール", 88000, *menus)})
+        [got] = result["products"]
+        self.assertEqual((got["name"], got["unit_cost"]), ("キャストドール", 88000.0))
+        self.assertIn(f"选项有 {30 ** 8} 种组合", result["message"])
+        self.assertNotIn("unsplit_styles", got)
+
+    def test_the_name_keeps_what_follows_the_bar_and_the_jan_is_in_the_notes(self) -> None:
+        url = f"{DOLK}/portal/itemDetail/?ItmID=253103"
+        name = "【期間限定】「The Eldritch Cabinet秘儀人偶箱」Blind Box Single｜ブラインドドール"
+        notes = "<pre>発売元：株式会社ボーダレス<br/>JANコード：4580816670032</pre>"
+        [got] = scrape(f"{url}&breadcrumb=no", {f"{url}&breadcrumb=no": self.product(253103, name, 4800, notes=notes)})["products"]
+        self.assertEqual((got["name"], got["unit_cost"], got["barcode"]), (name, 4800.0, "4580816670032"))
+        self.assertEqual((got["source_url"], got["release_date"]), (url, "2027-03"))
+
+    def test_an_unknown_number_answers_200_but_is_not_a_product(self) -> None:
+        html = """<title>ページが見つかりませんでした。｜DOLK（ドルク）</title><h1>ページが見つかりませんでした。</h1>
+            <p>お探しのページは移動または削除された可能性があります。</p><p>¥0</p>"""
+        self.assertIn("这个页面不存在了", self.refused(f"{DOLK}/portal/itemDetail/?ItmID=1", html))
+        with self.assertRaisesRegex(ValueError, "^这个页面不存在了"):
+            paste(html)
 
     def test_categories_and_campaigns_are_not_products(self) -> None:
         categories = """<title>カテゴリー一覧｜DOLK（ドルク）</title><h2>カテゴリー一覧</h2><ul><li>

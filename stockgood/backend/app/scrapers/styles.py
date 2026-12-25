@@ -15,7 +15,9 @@ import json
 import logging
 import re
 from itertools import product as every_combination
+from math import prod
 from typing import Any, Callable, Optional
+from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup, Tag
 
@@ -38,8 +40,19 @@ Style = tuple[str, Optional[float], str]
 _NO_COLOR_RE = re.compile(r"その他\d*")
 _NO_SIZES = {"サイズなし", "ONE SIZE", "FREE", "フリー", "F"}
 
+# 一件商品最多列多少款
+_MOST_STYLES = 100
+# DOLK 写在选项后面的加价
+_EXTRA_RE = re.compile(r"\s*\(\s*[+＋-]\s*[\d,]+\s*円\s*\)$")
+
 _PBANDAI_AXES = ("color", "size", "taste", "kind", "amount")
 _PBANDAI_CODE_RE = re.compile(r'"(\d{10}(?:_img1)?)"\s*:\s*"([^"]*)"')
+
+
+class TooManyStyles(Exception):
+    def __init__(self, count: int) -> None:
+        super().__init__(count)
+        self.count = count
 
 
 def is_written(name: str, style: str) -> bool:
@@ -79,13 +92,37 @@ def _base(soup: BeautifulSoup) -> list[Style]:
     return [(_text(option), None, "") for option in menu.select("option")] if menu else []
 
 
+def _combine(menus: list[list[Any]]) -> list[tuple[Any, ...]]:
+    """几个选单 → 全部组合。每个选单都有十几项时组合多到没法勾选，也不能真的去排。"""
+    count = prod(map(len, menus))
+    if count > _MOST_STYLES:
+        raise TooManyStyles(count)
+    return list(every_combination(*menus))
+
+
 def _makeshop(soup: BeautifulSoup) -> list[Style]:
     # value 0 是「選択してください」
     menus = [
         [_text(option) for option in menu.select("option") if option.get("value") != "0"]
         for menu in soup.select("select.makeshop-option-select")
     ]
-    return [(" / ".join(chosen), None, "") for chosen in every_combination(*menus)]
+    return [(" / ".join(chosen), None, "") for chosen in _combine(menus)]
+
+
+def _dolk(soup: BeautifulSoup) -> list[Style]:
+    """「Light Tan Skin ( + 7,300 円 )」：加价写在 title 里，商品本身的价格在隐藏的 input 里。"""
+    base = float(str(soup.select_one("input.ASPrs[value]")["value"]))
+    menus = [
+        [
+            (_EXTRA_RE.sub("", _text(option)), float(option.get("title") or 0))
+            for option in menu.select("option[value]")
+        ]
+        for menu in soup.select("#ItemDetail select.ASOpt")
+    ]
+    return [
+        (" / ".join(name for name, _ in chosen), base + sum(extra for _, extra in chosen), "")
+        for chosen in _combine(menus)
+    ]
 
 
 def _felissimo(soup: BeautifulSoup) -> list[Style]:
@@ -169,6 +206,7 @@ def _andmall(soup: BeautifulSoup) -> list[Style]:
 _READERS: tuple[tuple[str, Callable[[BeautifulSoup], list[Style]]], ...] = (
     ('id="valiationSelect"', _base),
     ("makeshop-option-select", _makeshop),
+    ("dolk-select-hidden", _dolk),
     ("product-size-choise-size", _felissimo),
     ('id="product_did"', _reni),
     ('"individualItemList"', _yahoo),
@@ -182,6 +220,8 @@ def split_styles(product: dict[str, Any], html: str) -> list[dict[str, Any]]:
     read = next((read for mark, read in _READERS if mark in html), None)
     try:
         styles = read(BeautifulSoup(html, "html.parser")) if read else []
+    except TooManyStyles as exc:
+        return [{**product, "unsplit_styles": exc.count}]
     except (AttributeError, LookupError, StopIteration, TypeError, ValueError):
         # 网站改了页面资料的写法时，商品本身还是读得到的
         logger.warning("款式读不出来：%s", product["source_url"], exc_info=True)
@@ -229,7 +269,8 @@ def shopify_styles(product: dict[str, Any], html: str) -> list[dict[str, Any]]:
                 "unit_cost": _shopify_unit_cost(offer.get("price"), product["source_url"]),
                 "barcode": extract_jan_from_shopify_product({"variants": [codes]}) or "",
                 "image_url": str(entry.get("image") or "") or product["image_url"],
-                "source_url": str(offer["url"]),
+                # 有的店写的链接不带域名（cocollabo）
+                "source_url": urljoin(product["source_url"], str(offer["url"])),
                 "needs_choice": True,
             }
         if len(rows) > 1:

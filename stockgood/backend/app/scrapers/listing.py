@@ -181,8 +181,11 @@ def _card_name(card: Tag, own_links: list[Tag], clean: Callable[[str], str]) -> 
     alts = [str(img.get("alt") or "") for img in card.find_all(_IMAGE_TAGS)]
     names = [clean(re.sub(r"\s+", " ", text)) for text in texts + alts]
     alts = names[len(texts) :]
-    # 先挑只有品名的，都带价格时再把后面的价格去掉
-    names = [n for n in names if not PRICE_RE.search(n)] + [_NAME_TAIL_RE.sub("", n) for n in names]
+    # 先挑只有品名的，都带价格时再把后面的价格去掉。
+    # 链接文字和图片说明一样时整个都是品名，里面的「0円販売」不是价格（ドルフィー）
+    whole = [n for n in names[: len(texts)] if n in alts or not PRICE_RE.search(n)]
+    whole += [n for n in alts if not PRICE_RE.search(n)]
+    names = whole + [_NAME_TAIL_RE.sub("", n) for n in names]
     names = [n for n in names if len(n) >= 2 and not _NOT_NAME_RE.search(n)]
     # 「再販：…」这样以状态开头的、「うちわ」这样很短的，没有别的可选时才用
     name = min(names, key=lambda n: (len(n) < 4, bool(_LABEL_RE.match(n))), default="")
@@ -290,9 +293,10 @@ def _guess_page_url(soup: BeautifulSoup, html: str) -> str:
     shop = makeshop_shop_in(html) if "makeshop" in html.lower() else None
     if shop:
         return shop["base"]
-    site, count = next(iter(Counter(urljoin(link, "/") for link in links).most_common(1)), ("", 0))
-    if count >= 5 and is_known_shop(site):
-        return site
+    # 指向自己以外的网站的链接也可能更多（ZUTOMAYO MART 的公式サイト）
+    for site, count in Counter(urljoin(link, "/") for link in links).most_common():
+        if count >= 5 and is_known_shop(site):
+            return site
     site = f"https://{_meta(soup, 'twitter:domain')}/"  # ティームストア
     return site if is_known_shop(site) else ""
 

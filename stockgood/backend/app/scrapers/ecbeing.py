@@ -110,7 +110,8 @@ def parse_ecbeing_page(html: str, page_url: str = "") -> list[dict[str, Any]]:
     product = parse_product_html(html, page_url)
     if not title or not product:
         return []
-    name = _text(title)
+    # 全角空格留着，和通用规则一样，已经入库的品名才对得上（カラオケまねきねこ）
+    name = re.sub(r"[ \t\r\n]+", " ", title.get_text(" ", strip=True))
     release = _release(name, soup)
     ship_at, ship_period = map_release_to_expected_ship(release)
     product.update(

@@ -87,6 +87,27 @@ class PochiMartTests(NewShopCase):
         [got] = scrape(link, {link: self.tee_page()})["products"]
         self.assertEqual((got["barcode"], got["source_url"], got["needs_choice"]), ("4533773747583", link, False))
 
+    def test_size_links_written_without_the_domain(self) -> None:
+        # cocollabo.net 的结构化数据里，各尺码的网址不带域名
+        link = "https://www.cocollabo.net/products/4570140164796"
+
+        def size(name: str, sku: str, number: int) -> dict:
+            path = f"/products/4570140164796?variant={number}"
+            return {"@type": "Offer", "name": name, "price": 7700.0, "sku": sku, "url": path}
+
+        offers = [size("M", "4570140164796", 48373467349204), size("L", "4570140164802", 48446147133652)]
+        rows = paste(
+            f"""<html><head>{SHOPIFY_CSS}<link rel="canonical" href="{link}">
+            {ld({"@type": "Product", "name": "大穢 ロンT", "gtin13": "4570140164796", "offers": offers})}</head></html>"""
+        )["products"]
+        self.assertEqual(
+            [(row["name"], row["barcode"], row["source_url"]) for row in rows],
+            [
+                ("大穢 ロンT - M", "4570140164796", f"{link}?variant=48373467349204"),
+                ("大穢 ロンT - L", "4570140164802", f"{link}?variant=48446147133652"),
+            ],
+        )
+
     def test_ship_date_not_decided_yet_and_jan_only_in_the_product_code(self) -> None:
         title = "ボンボンドロップシール ペコリーノ ＜■月■日(■)より発送予定＞"
         answer = item(
@@ -314,6 +335,9 @@ class HolidayNoticeTests(NewShopCase):
             ("年末年始休業のため、1月5日より順次発送いたします。", None),
             ("発送予定：1月下旬より順次発送（年末年始休業を除く）", "2027-01-下旬"),
             ("12月28日14時以降のご注文は1月4日より順次発送いたします。\n2027年3月下旬以降順次発送予定", "2027-03-下旬"),
+            # 只写到旬，或隔了一个多月：是这件商品的下一批（Anique、HMV）
+            ("配送時期：2次配送(2/25以降のご注文)：2026年7月中旬頃より順次配送予定", "2026-07-中旬"),
+            ("Nevermind(帯付)※2026/12/14以降のご注文は～2027/2/11以降のお届けとなります", "2027-02-11"),
         ):
             with self.subTest(text):
                 self.assertEqual(release_text.extract_release(text), expected)

@@ -169,6 +169,12 @@ def extract_jan_from_keywords(soup: BeautifulSoup) -> Optional[str]:
     return found.pop() if len(found) == 1 else None
 
 
+def _jan_or_isbn(code: str) -> str:
+    """没写明是条码的一栏里的 13 位数字，是日本的条码或书的 ISBN 才算。"""
+    digits = normalize_jan_digits(code)
+    return digits if re.match(r"(?=\d{13}$)(?:45|49|978)", digits) and is_valid_jan(digits) else ""
+
+
 _CODE_LABEL_RE = re.compile(r"^(?:ISBN|(?:型番|品番)(?:[(（](?:型番|品番)[)）])?)\s*[:：]?$")
 
 
@@ -177,22 +183,21 @@ def extract_jan_from_code_row(soup: BeautifulSoup) -> Optional[str]:
     for label in soup.find_all(["dt", "th"]):
         value = label.find_next_sibling(["dd", "td"])
         if value and _CODE_LABEL_RE.match(label.get_text(" ", strip=True)):
-            digits = normalize_jan_digits(value.get_text(" ", strip=True))
-            if re.match(r"(?:45|49|978)\d{10,}$", digits) and is_valid_jan(digits):
-                return digits
+            jan = _jan_or_isbn(value.get_text(" ", strip=True))
+            if jan:
+                return jan
     return None
 
 
-_STOCK_NUMBER_RE = re.compile(r'"goodsStkNo"\s*:\s*"(\d{13})"')
+# Bic Camera 的 "goodsStkNo":"45…"，メロンブックス 的 zaiko({ product_code:'978…'
+_STOCK_NUMBER_RE = re.compile(
+    r"""(?:"goodsStkNo"\s*:\s*|\bzaiko\(\{\s*product_code\s*:\s*)["'](\d{13})["']"""
+)
 
 
 def extract_jan_from_stock_number(html: str) -> Optional[str]:
-    """Bic Camera 的商品页上看不到条码，只写在脚本里。只有一个时才算。"""
-    found = {
-        jan
-        for code in _STOCK_NUMBER_RE.findall(html or "")
-        if (jan := canonicalize_jan(code, require_jp_prefix=True))
-    }
+    """商品页上看不到条码，只写在查库存的脚本里的店。只有一个时才算；2 开头的是店里自己的编号。"""
+    found = {jan for code in _STOCK_NUMBER_RE.findall(html or "") if (jan := _jan_or_isbn(code))}
     return found.pop() if len(found) == 1 else None
 
 
@@ -263,7 +268,7 @@ def extract_jan_from_html(html: str, soup: Optional[BeautifulSoup] = None) -> Op
       3) Labeled text patterns (JANコード：…)
       4) 13-digit codes in rows labeled 型番 / ISBN
       5) meta keywords, only when it holds exactly one JAN
-      6) the stock number in Bic Camera's page script
+      6) the stock number in the page script (Bic Camera, メロンブックス)
     Never picks unlabeled bare 13-digit runs (avoids analytics IDs).
     """
     soup = soup or BeautifulSoup(html or "", "html.parser")

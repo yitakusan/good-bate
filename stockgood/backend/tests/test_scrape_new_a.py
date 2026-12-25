@@ -94,7 +94,7 @@ class ParcoTests(ShopTests):
         )
         result = scrape(f"{url}?utm_source=x", {f"{url}?utm_source=x": html})
         got = result["products"][0]
-        self.assertEqual(got["name"], "攻殻機動隊展｜アクリルスタンド01 GITS")
+        self.assertEqual(got["name"], "攻殻機動隊展｜アクリルスタンド01　GITS")
         self.assertEqual((got["unit_cost"], got["shop"]), (2420.0, "online.parco.jp"))
         self.assertEqual(got["image_url"], f"{PARCO}/img/S027799/goods/L/P027799-08541.jpg")
         self.assertEqual(got["source_url"], url)
@@ -149,7 +149,7 @@ class ParcoTests(ShopTests):
             text='<div class="block-goods-comment4">■1月1日以降、順次お届けいたします。<br/>お申し込み後のキャンセルはできません。</div>',
         )
         rows = scrape(url, {url: html})["products"]
-        name = "【2027年福袋】VENEXレディース ネイビーセット"
+        name = "【2027年福袋】VENEXレディース　ネイビーセット"
         self.assertEqual(
             [(row["name"], row["source_url"][-7:]) for row in rows],
             [(f"{name} (ネイビー / M)", "-00806/"), (f"{name} (ネイビー / L)", "-00805/"), (f"{name} (ネイビー / XL)", "-00804/")],
