@@ -1,6 +1,6 @@
 # Stockgood AI Handoff
 
-新会话的第一份地图. 原地图日期: 2026-10-14. 正式版: **0.20.0**; 较新修改以 `docs/CHANGELOG_AI.md` 和实际代码为准.
+新会话的第一份地图. 原地图日期: 2026-10-14. 正式版: **0.21.0**; 较新修改以 `docs/CHANGELOG_AI.md` 和实际代码为准.
 
 本文件只记决策和路径. 细节以 `docs/CODE_INDEX.md` 的单个 FEATURE 为准, 原因以 `docs/CHANGELOG_AI.md` 为准. 不要把这里的摘要当成比代码更新的事实.
 
@@ -29,7 +29,7 @@ Effort 规则在 `AGENTS.md`. 单 FEATURE 常规改动用 Medium 或 High. 不�
 
 | 项 | 值 |
 |---|---|
-| 版本 | `0.20.0`, 落点: `VERSION`, `backend/app/main.py` 的 `APP_VERSION`, `frontend/package.json` |
+| 版本 | `0.21.0`, 落点: `VERSION`, `backend/app/main.py` 的 `APP_VERSION`, `frontend/package.json` |
 | 分包测试 | http://127.0.0.1:8017/packing , 专用影子库 `backend/data/stockgood.parcels-trial.sqlite` , 沿用该地址上的浏览器草稿 |
 | 界面 | http://localhost:5174 |
 | API | http://localhost:8002 , 文档 http://localhost:8002/docs |

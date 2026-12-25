@@ -1,6 +1,6 @@
 # FEATURE: ORDER_IMPORT — 抓取商品链接实现原理与解析
 
-本文记录 **当前代码实际行为** (v0.19.0), 不是规划。站点级 DOM 样例仍以 `backend/app/scrapers/templates/` 为准; 调用链地图见 `docs/CODE_INDEX.md` 的 `FEATURE: ORDER_IMPORT`。
+本文记录 **当前代码实际行为** (v0.21.0), 不是规划。站点级 DOM 样例仍以 `backend/app/scrapers/templates/` 为准; 调用链地图见 `docs/CODE_INDEX.md` 的 `FEATURE: ORDER_IMPORT`。
 
 抓取只做预览, **不写库存**。写入发生在员工点「导入为一笔订单」之后 (`POST /api/orders`)。测试写操作只用影子库。
 
@@ -182,7 +182,7 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 - 有几个款式时 **每款一行**: 各自的价格、条码、图片, 链接带 `?variant=`。链接里已经写了 `?variant=` 时只取那一款
 - 系列接口不带条码: 逐个取商品详情补 JAN。先试 3 个, 有补到才继续, 最多 60 个, 没查的数量写在提示里
 - 行数超过 300 时, 多款式的商品只列一行
-- bushiroad-store.com 税抜价 × 1.1。bushiroad-store 和 shop.anique.jp 的发货时间只写在网页上, 会再打开商品页补
+- bushiroad-store.com 税抜价 × 1.1。bushiroad-store、shop.anique.jp、cocollabo 和 fumo-collection 的发货时间只写在网页上, 会再打开商品页补。JUMP SHOP 的発売日在标签里 (`20261225`)
 - 接口没有时 (搜索结果页、专题页、下架的商品、不是 Shopify) 继续往下读网页
 
 ### 5.3 读网页: `page.open_page` + `page.read_whole_page`
@@ -197,12 +197,15 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 |------|------|
 | 404 / 410 | 页面不存在了, 可能已下架 |
 | 429 | 访问太频繁, 过几分钟再抓 |
+| 整个网站的维护公告 (`is_closed_page`) | 网站暂停开放, 恢复后再抓。粘贴的也一样 |
 | 202 / 503 / 等候页 / 验证页 | 要排队或通过机器人检查: 稍后再试, 或粘贴源代码 |
 | 401 / 403 | 拒绝自动抓取: 粘贴源代码 |
 | 其他 5xx | 网站暂时出错 |
 | 商品链接转到了首页或别的页面 | 可能已下架, 或店铺已关闭、搬走 |
 | 页面上几乎没有字 | 靠脚本加载: 从 Elements 复制整页 (用「查看网页源代码」看到的也是空壳) |
 | 粘贴的是等候页或安全检查页 | 等浏览器里显示出商品, 再复制一次 |
+| 状态码是 200, 内容却是「ページが見つかりません」「販売終了」 | 页面不存在了, 可能已下架 |
+| 整页只有「年齢認証」(メロンブックス 的 R18 作品) | 不代替用户确认: 在浏览器里确认年龄, 看到商品后粘贴源代码 |
 | 有内容但没有商品 | 不是商品页, 源代码里也没有商品列表 |
 
 **店铺拒绝自动访问时不绕过**: 不给更多店加 curl, 不解验证码, 只提示粘贴源代码。
@@ -302,8 +305,14 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 | `individualItemList` | Yahoo!ショッピング | `#__NEXT_DATA__` |
 | `orderno_list` | プレミアムバンダイ | 脚本里的「颜色 + 尺码」组合, 没有的组合写 `noselect` |
 | `productSkus` | &mall | `#__NUXT_DATA__` |
+| `#product_did` | ZUTOMAYO MART、official-goods-store.jp | 选单 |
+| `dolk-select-hidden` | DOLK | 选单, 有几个时列出全部组合, 加价 (`title`) 算进每一行的价格 |
 
-在自己的解析里分款式的: Shopify、STORES、ZOZO、Aniplex、AMNIBUS、ufotable、StarFolio, 以及ジャンプ公式 (`futureshop.parse_futureshop_page`: 每个尺码有自己的商品编号、链接和 JAN, 但在网页上换尺码时网址不变)。其余的店每个款式有自己的商品页, 不用分。
+几个选单的组合超过 100 种时不分行, 只留一行, 提示里写明有多少种、价格没算加价。
+
+Shopify 的商品接口打不开时 (多半是粘贴的源代码), 由 `styles.shopify_styles` 从 JSON-LD 的 `hasVariant` 或 `offers` 里读款式, 品名和链接的写法与接口读到的相同。
+
+在自己的解析里分款式的: Shopify、STORES、ZOZO、Aniplex、AMNIBUS、ufotable、StarFolio、ecbeing 的店、VICTOR、ティームストア, 以及ジャンプ公式 (`futureshop.parse_futureshop_page`: 每个尺码有自己的商品编号、链接和 JAN, 但在网页上换尺码时网址不变)。其余的店每个款式有自己的商品页, 不用分。
 
 ### 7.2 列表页 (`listing.py`)
 
@@ -316,7 +325,10 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 - 源代码里没写品名的商品 (要滚动到那里才加载) 不放进清单, 提示里写明有几件
 - ZOZO 的卡片上不写品名, 只有前几张图片带着说明, 所以读页面自带的资料 (`zozo.parse_zozo_list`)
 - 品名被网站截短成「...」的 (プレミアムバンダイ), 提示里写明有几件
-- 打折的商品取现在的价格, 不取划掉的原价
+- 打折的商品取现在的价格, 不取划掉的原价; 几个款式价格不同时 (「550円 - 4,400円」) 取最低的
+- 整页都卖完、不写价格的列表也读, 提示里写明有几件标着已售完
+- 商品写在 `<template>` 里、由脚本搬到页面上的列表也读 (JUMP SHOP、BASE 的 Euforia 版面)
+- 只有图片的顶部轮播广告不算商品
 - 列表页常常不写 JAN 和发货时间, 没有就留空, 需要时再单独抓那个商品的链接
 - 靠脚本加载的列表读不到: canime 搜索、&mall 店铺页、EDITH、ufotable、Yostar、chara-pic 分类页
 
@@ -329,10 +341,13 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 1. JSON-LD `gtin13` / `gtin` / `ean` / `jan` 等
 2. meta `product:upc` / `og:upc` / `gtin`
 3. `dt/dd`、`th/td` 标注「JANコード」
-4. meta `keywords` 里只有一个 JAN 时 (ホビーストック)
-5. 正文 `JANコード：…`
-6. 页面脚本里的 `goodsStkNo` (Bic Camera), 只有一个时才算
-7. 只有一个款式时, 主图文件名就是 JAN (movic、アソビストア、sofmap、animate)
+4. 正文 `JANコード：…`、`＜JAN＞…`、`【JANCD】…`
+5. 「型番」「ISBN」一栏里的 13 位数字 (セブンネット)
+6. meta `keywords` 里只有一个 JAN 时 (ホビーストック)
+7. 页面脚本里的库存编号: Bic Camera 的 `goodsStkNo`、メロンブックス 的 `zaiko({ product_code`, 只有一个时才算
+8. 只有一个款式时, 主图文件名就是 JAN (movic、アソビストア、sofmap、animate)
+
+第 5、7 步没有标明是条码, 所以只认 45、49 (日本的条码) 和 978 (书的 ISBN) 开头的; メロンブックス 自己的编号是 2 开头。
 
 商品编号本身就是 JAN 的店 (ジャンプ公式、EDITH、ufotable 等) 用 `jan_from_code`, 只认 13 位。HMV、1999、Bic Camera、gamers 的商品编号是 8 位, 每十个就有一个碰巧通过 JAN-8 的校验。
 
@@ -341,6 +356,8 @@ order_total: float?   # 订单合计 (导入时不强制使用)
 ### 7.4 发售与发货时间 (`release_text.py`)
 
 各站共用。标签和日期同一行、标签单独一行、日期在前 (「3月下旬以降順次発送」)、一段时间 (取开始) 都认。没写年份时取离今天最近的那一年, 「26年07月」是 2026 年。販売期間、予約期間、受注締切、開催期間 不是发货时间, 不取; 「12月25日(金)にお届け」是现货下单后的送达日, 也不取。「10月前半」只取到月份。
+
+放假通知也不取: 「12月28日14時以降のご注文は1月4日より順次発送」。同样的句式也用来写这件商品的下一批 (Anique「2/25以降のご注文：7月中旬頃より順次配送予定」), 所以只有写到哪一天、而且离下单日不到一个月的才当成放假通知。
 
 商品页的取值顺序: 品名里写的 → JSON-LD `releaseDate` → 页面文字。HMV 的页面文字里还有别的版本和新闻的日期。
 
@@ -520,6 +537,25 @@ tohoentertainmentonline.com、p-bandai.jp、amiami.jp、cystore.com、zozo.jp �
 - p-bandai.jp: 网页由脚本另外取来, 「查看网页源代码」只有空壳, 要在 F12 的 Elements 里复制。颜色和尺码按 7.1 分行; 订单页只写品名, 不写款式。发货时间取「発送日」。新着页按日期分成几段, 都读。网页会按浏览器语言翻成中文, 自动还原 (第 6 节开头)
 - amiami.jp: 标题后面的「-amiami.jp-あみあみオンライン本店-」去掉。卖完的商品没有价格, 留空。发售日写成「26年07月」
 
+### 8.25 0.21.0 新加的 19 家店 (只有商品页和列表页, 没有接订单页)
+
+| 店 | 系统 | 读法和要注意的 |
+|------|------|------|
+| online.parco.jp、lifetunes-mall.jp | ecbeing | `ecbeing.py`, 按标记 `block-goods-name--text` 认, 不按店名 (カラオケまねきねこ 也走这里)。品名取 h1, 因为「｜」后面也是品名; `releaseDate` 是开始接单的时间, 不能用; 每个颜色、尺码有自己的编号和链接, 从购物车的选单里读。LIFETUNES 首页只有排行榜在源代码里 |
+| store.toei-anim.co.jp | ecbeing 旧版 | 通用规则。每一页的 og 标签都是首页的, 不能用来猜作品 |
+| ichijin-shop.jp、kyoanishop.com | MakeShop | `makeshop.py`。几本书合成一套的不取单本的条码 |
+| hakuichi.jp、shop.koeitecmo.com | EC-CUBE | **没有见过真实的商品页**: 加进来时 (2026-12-25) 两家都在维护。只登记了链接的写法, 恢复后要用真实网页核对 |
+| pochimart.com、fumo-collection.com、jumpshop-benelic.com | Shopify | 走商品接口。fumo 的发货月只写在网页上; JUMP SHOP 的 8 位商品编号不是 JAN-8 |
+| market.algernonproduct.co.jp | BASE | 价格取 `product:price:amount`, 正文里第一个税込金额是 Pay ID 的付款上限 |
+| villagevanguard.stores.jp | STORES | 同 8.12。只核对到一个商品页, 之后网站要求验证 |
+| 7net.omni7.jp | Demandware | 税込价带小数 (`¥1,989 .90`), 照页面写的存 |
+| melonbooks.co.jp | 自己的 | R18 作品要先确认年龄, 只能粘贴源代码。条码在查库存的脚本里, 同人志没有 |
+| dollfie.ec.volks.co.jp | 自己的 | 商品编号就是 JAN (23 开头的是店里自己的)。同一商品从不同分类点进去网址不同, 统一成 `/item/{编号}.html` |
+| victor-store.jp | murket | `murket.py`。品名里本来就有「\|」。尺码各有自己的链接, 已经选了一款时只取那一款 |
+| official-goods-store.jp (HKT48 等)、zutomayomart.net | 自己的 | 通用规则。店名记成 `official-goods-store.jp/hkt48`, 各家店的购物车是分开的。会场受取的日子不是发货时间 |
+| team-ec.jp | SKIYAKI | `skiyaki.py`。款式各有自己的价格, JAN 写在说明里, 按款式名对上, 对不上就留空 |
+| dolk.jp | 自己的 | `dolk.py` 和 `styles._dolk`。没有的商品编号也返回 200。分类总览页和活动页不是商品列表 |
+
 ---
 
 ## 9. 代码里有、调度未接入
@@ -590,6 +626,7 @@ frontend/src/scrapeDelay.ts
 |------|------|
 | `backend/tests/test_scrape_product_pages.py` | 各店商品页: 价格、款式、条码、图片、IP |
 | `backend/tests/test_scrape_refusing_shops.py` | 拒绝自动访问的 9 家店: 商品页、列表页、已下架 |
+| `backend/tests/test_scrape_new_{a,b,c,d,e}.py` | 0.21.0 新加的 19 家店 (8.25): a ecbeing, b MakeShop 和维护公告, c Shopify、BASE、STORES 和放假通知, d セブンネット、メロンブックス、ドルフィー, e VICTOR、official-goods-store、ティームストア、DOLK |
 | `backend/tests/test_scrape_curl.py` | curl 带回的状态码和最后到达的网址 |
 | `backend/tests/test_scrape_shopify.py` | Shopify 单品、款式、系列、全店、粘贴 |
 | `backend/tests/test_scrape_lists.py` | 列表页 |

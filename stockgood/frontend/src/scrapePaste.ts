@@ -421,6 +421,12 @@ export const SCRAPE_SITE_GUIDE: ScrapeSiteGuide[] = [
     note: "canime.jp（ポニーキャニオン）、camos-store.com、hmv.co.jp、hobbystock.jp、wego.jp、p-bandai.jp、felissimo.co.jp、tohoentertainmentonline.com，以及 bushiroad-store 等旧版 Shopify。粘贴单笔订单详情页的整页源代码。",
   },
   {
+    id: "goods-shops",
+    name: "周边、书店和人偶店",
+    supports: ["商品 URL", "列表页 URL", "商品页源代码"],
+    note: "online.parco.jp、store.toei-anim.co.jp、lifetunes-mall.jp、ichijin-shop.jp、kyoanishop.com、pochimart.com、fumo-collection.com、jumpshop-benelic.com、market.algernonproduct.co.jp、7net.omni7.jp、melonbooks.co.jp、dollfie.ec.volks.co.jp、dolk.jp、victor-store.jp、official-goods-store.jp、team-ec.jp。颜色、尺码等款式各一行，请勾选要的。メロンブックス 的 R18 作品要先在浏览器里确认年龄，再粘贴源代码。订单页尚未接入。",
+  },
+  {
     id: "other-products",
     name: "其他可直接抓的店",
     supports: ["商品 URL"],
