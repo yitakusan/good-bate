@@ -13,6 +13,7 @@ frontend/dist/
 .env
 .env.production
 logs/
+customer-link.txt
 # 原始订单页 / 临时排查文件, 可能含个人信息
 backend/_user_*.html
 backend/_*_raw.html

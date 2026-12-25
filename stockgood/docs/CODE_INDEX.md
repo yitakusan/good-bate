@@ -939,7 +939,7 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 
 本机 Cloudflare 快速隧道，把前端 `5174` 暴露为临时 HTTPS。员工后台也会一起暴露。
 
-服务器上隧道由系统服务开着，只指到客户进程（见 `docs/deploy.md`）。设了 `STOCKGOOD_TUNNEL_LOG` 时，员工页从日志里读出当前网址，不能开关。
+客户网站在服务器上时（根目录有 `customer-link.txt`），隧道在服务器那边开着，只指到客户网站。`scripts/customer_link.py` 把隧道日志抄到 `logs/customer-tunnel.log`，员工页从里面读出当前网址，不能开关。见 `docs/deploy.md`。
 
 ### 用户入口
 

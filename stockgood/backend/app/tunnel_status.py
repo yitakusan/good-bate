@@ -155,13 +155,20 @@ def _managed_status(log: Path) -> dict[str, object]:
     }
 
 
-def _refuse_if_managed() -> None:
+def _managed_log() -> Path | None:
+    """客户网站在服务器上时，customer_link.py 把那边的隧道日志抄到这里。"""
     if get_settings().tunnel_log is not None:
+        return get_settings().tunnel_log
+    return LOGS / "customer-tunnel.log" if (ROOT / "customer-link.txt").is_file() else None
+
+
+def _refuse_if_managed() -> None:
+    if _managed_log() is not None:
         raise HTTPException(status_code=409, detail="隧道由服务器管理，不能在这里开关")
 
 
 def get_tunnel_status() -> dict[str, object]:
-    log = get_settings().tunnel_log
+    log = _managed_log()
     if log is not None:
         return _managed_status(log)
     running = _cloudflared_running()

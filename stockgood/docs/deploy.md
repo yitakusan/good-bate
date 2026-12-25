@@ -1,40 +1,59 @@
 # Stockgood 服务器部署
 
-- 服务器只跑 Stockgood：用下面的「独占一台服务器」。
-- 服务器上已经有别的网站：用「和别的网站共用一台服务器」，不装 Docker 和 Nginx，不改现有网站的配置。
+- 只把客户网站放到服务器上，数据留在店里的电脑：用「客户网站在服务器，数据在电脑」。
+- 整个 Stockgood 都放到服务器上：用「独占一台服务器」。
 
-## 和别的网站共用一台服务器
+## 客户网站在服务器，数据在电脑
 
 ```text
-客户 ── 临时隧道网址 ── cloudflared ── 127.0.0.1:8012  客户进程，只有 /apply 和 /me
-你的电脑 ── SSH 转发 ─────────────── 127.0.0.1:8002  员工进程，外面没有入口
-                                     两个进程用同一个数据库
+客户 ── 临时隧道网址 ── cloudflared ── 服务器 127.0.0.1:8012  客户网站（网页文件）
+                                            │ 接口
+                                       服务器 127.0.0.1:8013
+                                            │ SSH，由电脑连出去
+                                       电脑 127.0.0.1:8012  客户进程：下单接口、抓取商品
+                                       电脑 127.0.0.1:8002  员工后台，照旧，外面没有入口
 ```
 
-文件都在 `/srv/stockgood`，用专门的 `stockgood` 用户运行，服务文件在 [`deploy/shared-server/`](../deploy/shared-server/)。
+- 服务器上不存客户资料和库存数据，可以和别的网站共用，不改它们的配置，不装 Docker 和 Nginx。
+- 电脑关机、睡眠或断网时，客户能打开网页，但会看到「店里的电脑暂时没有连上」，不能抓取和下单。连上后自动恢复。
+- 隧道网址在每次重启隧道或服务器时会变，要重新发给客户。现在的网址在员工后台侧栏底部。电脑重启不会变。
+
+### 服务器
+
+文件在 [`deploy/shared-server/`](../deploy/shared-server/)，放到 `/srv/stockgood`：
 
 | 位置 | 内容 |
 |---|---|
-| `app/` | 本仓库的 `stockgood/`，加上打包好的 `frontend/dist`（在别处打包，不在服务器上跑 npm） |
-| `app/backend/data/` | 数据库、图片、每天的备份。更新程序时不能覆盖 |
-| `app/logs/` | 隧道日志。第一次要先建好 |
-| `venv/` | `python3 -m venv`，装 `backend/requirements.txt` |
+| `customer-site.mjs`、`link.sh` | 客户网站和 SSH 连接用的脚本 |
+| `dist/` | 打包好的 `frontend/dist`。电脑上的版本更新后这里也要换，再重启 `stockgood-site` |
 | `bin/cloudflared` | 官方单个文件，核对 SHA256 |
-| `stockgood.env` | 只有一行 `STOCKGOOD_SESSION_SECRET=随机长字符串`，权限 600 |
+| `logs/tunnel.log` | 隧道日志，要先建好，`stockgood-web` 可写，`stockgood-link` 可读 |
 
-启动顺序：`stockgood-staff`（启动时更新数据库结构）、`stockgood-public`、`stockgood-tunnel`，再开 `stockgood-backup.timer`。
+两个用户：`stockgood-web`（不能登录，运行两个服务）和 `stockgood-link`（只给电脑连接用）。`stockgood-link` 的 `authorized_keys` 只有一行，这把密钥只能转发 8013，不能登录服务器，也不能连服务器上的其他端口：
 
-开隧道前先在服务器上确认，前三个必须是 404，最后一个是 200：
+```text
+restrict,port-forwarding,permitlisten="127.0.0.1:8013",permitopen="127.0.0.1:1",command="/bin/sh /srv/stockgood/link.sh" ssh-ed25519 …
+```
+
+服务：`stockgood-site`（客户网站）、`stockgood-tunnel`（隧道）。
+
+### 电脑
+
+1. 在 `~/.ssh/config` 里给 `stockgood-link` 加一个名字，用单独的密钥。
+2. 在 `stockgood/` 建 `customer-link.txt`，第一行写这个名字。
+3. 重新运行 `启动.bat`。它会在后台启动 `scripts/customer_link.py`，没有窗口，断线自己重连。`停止.bat` 会一起停掉。
+
+不想对外开放时，停掉服务器上的 `stockgood-tunnel`，或删掉 `customer-link.txt` 再重启 Stockgood。
+
+### 开放前检查
 
 ```bash
-for p in /api/orders /api/recipients /orders /apply; do
+for p in /api/orders /api/recipients /orders /apply /api/auth/me; do
   curl -s -o /dev/null -w "$p %{http_code}\n" http://127.0.0.1:8012$p
 done
 ```
 
-- **隧道网址**：每次重启隧道或服务器都会变，要重新发给客户。当前网址在员工后台侧栏底部。
-- **打开员工后台**：在电脑的 `~/.ssh/config` 里加一个 `stockgood-hk`，运行 `deploy/shared-server/open-staff.bat`。给它单独的密钥，服务器上的 `authorized_keys` 写成 `restrict,port-forwarding,permitopen="127.0.0.1:8002"`，这把密钥就只能打开后台，不能登录服务器。
-- **退回**：停掉这几个服务，数据库拷回电脑，再启动电脑上的 Stockgood。两边不要同时用，否则会变成两份数据。
+前三个必须是 404，后两个是 200。
 
 ## 独占一台服务器
 

@@ -300,7 +300,7 @@ npm install
 
 - **本地默认**：无员工账号、未强制 `STOCKGOOD_AUTH_REQUIRED` 时，员工 API 仍可无登录使用。
 - **登录**：员工在管理页登录（角色 `admin` / `warehouse` / `finance`）；客户 `/me` 注册/登录；申请 `/apply` **须登录**，提交后直接进员工的「申请单」。
-- **服务器**：见 [`docs/deploy.md`](docs/deploy.md)（独占一台用 Docker Compose + Nginx；和别的网站共用一台用 `deploy/shared-server/`）。首启用 `STOCKGOOD_BOOTSTRAP_ADMIN_EMAIL` / `PASSWORD` 创建管理员。
+- **服务器**：见 [`docs/deploy.md`](docs/deploy.md)（客户网站放服务器、数据留电脑用 `deploy/shared-server/`；整个放服务器用 Docker Compose + Nginx）。首启用 `STOCKGOOD_BOOTSTRAP_ADMIN_EMAIL` / `PASSWORD` 创建管理员。
 
 ## 使用流程
 

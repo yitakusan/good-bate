@@ -32,3 +32,9 @@ $frontendCmd = @(
 Start-Process -WindowStyle Hidden -FilePath "cmd.exe" -ArgumentList "/c", $backendCmd | Out-Null
 Start-Sleep -Seconds 2
 Start-Process -WindowStyle Hidden -FilePath "cmd.exe" -ArgumentList "/c", $frontendCmd | Out-Null
+
+# Customer site on the server: keep this computer connected to it, without a window.
+$pythonw = Join-Path $root "backend\.venv\Scripts\pythonw.exe"
+if ($dbMode -eq "production" -and (Test-Path (Join-Path $root "customer-link.txt")) -and (Test-Path $pythonw)) {
+  Start-Process -WindowStyle Hidden -FilePath $pythonw -ArgumentList "`"$root\scripts\customer_link.py`"" | Out-Null
+}
