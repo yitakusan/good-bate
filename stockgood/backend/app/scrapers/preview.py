@@ -36,7 +36,7 @@ HEADERS = {
 }
 
 PRICE_RE = re.compile(
-    r"(?:¥|￥|JPY)\s*([\d,]+)|([\d,]+)\s*円",
+    r"(?:¥|￥|JPY)\s*([\d,]+(?:\.\d+)?)|([\d,]+(?:\.\d+)?)\s*円",
     re.IGNORECASE,
 )
 
@@ -44,10 +44,12 @@ PRICE_RE = re.compile(
 # 「10,000円（税込11,000円）」里前一个是税抜，税込后面紧跟着金额时取后面那个。
 # 「¥31,980 〜 (税込) 290 ポイント」是几个款式里最便宜的价格
 _TAX_IN_RE = re.compile(
-    r"(\d[\d,]*)\s*円?\s*[〜～~]?\s*"
+    r"(\d[\d,]*(?:\.\d+)?)\s*円?\s*[〜～~]?\s*"
     r"(?:[(（\[]\s*税込(?!(?:み|価格)?\s*[:：]?\s*[¥￥]?\s*\d)|税込(?!(?:み|価格)?[:：]?[¥￥]?\d))"
-    r"|税込(?:み|価格)?\s*[)）\]]?\s*[:：]?\s*[¥￥]?\s*(\d[\d,]*)"
+    r"|税込(?:み|価格)?\s*[)）\]]?\s*[:：]?\s*[¥￥]?\s*(\d[\d,]*(?:\.\d+)?)"
 )
+# セブンネット 的税込价带小数，小数另放一个标签：「¥5,781 .60 税込」
+_SPLIT_DECIMAL_RE = re.compile(r"(?<=\d)\s+(?=\.\d\d?(?!\d))")
 # 打折前的价格。旁边还有别的金额时，实际售价是另一个
 _LIST_PRICE_RE = re.compile(r"(?:標準|通常|希望小売|参考|メーカー)価格|定価")
 
@@ -140,6 +142,7 @@ def _tax_included_price(text: str) -> Optional[float]:
 
 def _display_price(text: str) -> Optional[float]:
     """同一处并列税抜和税込时取税込。"""
+    text = _SPLIT_DECIMAL_RE.sub("", text)
     value = _tax_included_price(text)
     return value if value is not None else _parse_price_text(text)
 
@@ -795,12 +798,14 @@ def _is_generic_site_image(url: str) -> bool:
     bad_tokens = (
         "/ogp.",
         "/ogp/",
+        "/ogp_",
         "og-image",
         "/logo.",
         "/logo-",
         "/assets/img/ogp",
         "apple-touch-icon",
         "favicon",
+        ".svg",
     )
     return any(token in text for token in bad_tokens)
 

@@ -9,6 +9,8 @@ import html as html_lib
 import re
 from urllib.parse import urlparse
 
+from bs4 import BeautifulSoup
+
 from app.scrapers.product_links import is_product_link, product_id_in_link, shop_host
 
 PASTE_HINT = "用浏览器打开这个页面，右键「查看网页源代码」，全选复制后粘贴到抓取框。"
@@ -49,6 +51,7 @@ _MISSING_TITLE_RE = re.compile(
     r"^\s*404\s*(?:[｜|:-]|not\s*found|エラー|$)|^\s*not\s*found|(?:ページ|商品)[がはを][^。]{0,12}見つかりません",
     re.I,
 )
+_AGE_CHECK_RE = re.compile(r"年齢(?:認証|確認)")
 _MEMBER_PATH_RE = re.compile(
     r"/(?:cart|mypage|login|checkouts?|account|orders?|order_?history|customer)(?:[/._]|$)", re.I
 )
@@ -97,6 +100,19 @@ def undo_site_translation(html: str) -> str:
 
 def is_browser_translated(html: str) -> bool:
     return bool(_BROWSER_TRANSLATED_RE.search(html or ""))
+
+
+def age_check_message(url: str, soup: BeautifulSoup, *, pasted: bool) -> str:
+    """整页只有「年齢認証」的页面（メロンブックス 的 R18 作品）。不代替用户确认；不是这种页面时返回空字符串。"""
+    titles = soup.find_all("h1") or soup.find_all("h2")
+    if not any(_AGE_CHECK_RE.fullmatch(tag.get_text(strip=True)) for tag in titles):
+        return ""
+    if pasted:
+        return "粘贴的是年龄确认页。请在浏览器里确认年龄、看到商品以后，再复制一次。"
+    return (
+        f"{shop_host(url)} 的这一页要先确认年龄（R18）才看得到，自动抓取进不去。"
+        "请用浏览器打开并确认年龄，看到商品以后右键「查看网页源代码」，全选复制后粘贴到抓取框。"
+    )
 
 
 def visible_text(html: str) -> str:

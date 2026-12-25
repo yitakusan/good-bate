@@ -106,7 +106,7 @@ class PochiMartTests(NewShopCase):
         with self.assertRaisesRegex(ValueError, "不存在了"):
             page.read_page(html, url)
         # 品名里的 404 不是「找不到页面」
-        doll = "<title>404小隊 アクリルスタンド</title><h1>404小隊 アクリルスタンド</h1><p>完売</p>"
+        doll = "<title>404小隊 アクリルスタンド</title><h1>404小隊 アクリルスタンド</h1><p>1,760円（税込）</p>"
         self.assertEqual(page.read_page(doll, url)["products"][0]["name"], "404小隊 アクリルスタンド")
 
 

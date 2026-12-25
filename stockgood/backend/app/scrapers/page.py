@@ -42,6 +42,7 @@ from app.scrapers.page_status import (
     ELEMENTS_HINT,
     PASTE_HINT,
     TRANSLATED_HINT,
+    age_check_message,
     closed_message,
     gone_message,
     is_browser_translated,
@@ -226,7 +227,11 @@ def parse_product_page(html: str, page_url: str = "") -> list[Product]:
     if len(products) < 2 and not any(product.get("unit_cost") is not None for product in products):
         # 有几个款式时不能换成通用规则的结果，那只有一行，价格也分不出是哪一款的
         generic = parse_product_html(html, page_url)
-        if generic and (not products or generic["unit_cost"] is not None):
+        # 价格、图片、条码都没有的是「页面不存在」这类页面，读到的只是标题
+        if generic and (
+            generic["unit_cost"] is not None
+            or (not products and (generic["image_url"] or generic["barcode"]))
+        ):
             products = [generic]
     if len(products) == 1:
         products = shopify_styles(products[0], html) or split_styles(products[0], html)
@@ -313,6 +318,9 @@ def read_page(html: str, page_url: str = "", *, pasted: bool = False) -> dict[st
         raise ValueError(gone_message(page_url))
     if is_closed_page(html):
         raise ValueError(closed_message(page_url, pasted=pasted))
+    age_check = age_check_message(page_url, soup, pasted=pasted)
+    if age_check:
+        raise ValueError(age_check)
     products: list[Product] = []
     if _is_product_page(soup, page_url):
         products = parse_product_page(html, page_url)

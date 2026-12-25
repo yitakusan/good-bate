@@ -37,6 +37,11 @@ _PRODUCT_LINKS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("hobbystock.jp", re.compile(r"^/item/view/([\w-]+)")),
     ("edith-online.com", re.compile(r"^/products/([\w-]+)/?$")),
     ("ufotable.co.jp", re.compile(r"^/product/detail/([\w-]+)")),
+    ("7net.omni7.jp", re.compile(r"^/detail/(\d{10})\.html")),
+    # 商品页里成套、关联的作品写成 /products/detail.php?product_id=，由下面的 EC-CUBE 写法认
+    ("melonbooks.co.jp", re.compile(r"^/detail/detail\.php\?(?:.*&)?product_id=(\d+)")),
+    # 分类页也以 .html 结尾（/category/D_WIG.html），商品编号都是条码
+    ("dollfie.ec.volks.co.jp", re.compile(r"^/(?:item|category/\w+)/(\d{8,})\.html")),
     ("", re.compile(r"/shop/g/g([^/?#]+)")),  # ecbeing
     ("", re.compile(r"/(?:view/item|shopdetail)/(\d{6,})", re.I)),  # MakeShop
     ("", re.compile(r"/products/detail(?:/|\.php\?product_id=)(\w[\w-]*)")),  # EC-CUBE
@@ -144,6 +149,11 @@ def clean_product_url(url: str) -> str:
         return url
     if host == "hmv.co.jp":
         return f"{base}/product/detail/{product_id}"
+    if host == "melonbooks.co.jp":
+        return f"{base}/detail/detail.php?product_id={product_id}"
+    if host == "dollfie.ec.volks.co.jp":
+        # 同一商品放在几个分类里，网页自己写的商品链接是不带分类的这种
+        return f"{base}/item/{product_id}.html"
     makeshop = _MAKESHOP_RE.search(parts.path)
     if makeshop:
         kind = "shopdetail" if host in _SHOPDETAIL_HOSTS else makeshop.group(1).lower()
