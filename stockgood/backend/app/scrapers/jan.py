@@ -22,7 +22,7 @@ _DIGIT_RE = re.compile(r"^\d{8}$|^\d{13}$")
 # Labeled JAN in text / HTML (capture group = candidate digits with optional separators).
 _LABELED_JAN_RE = re.compile(
     r"(?:"
-    r"JAN(?:\s*コード|\s*ｺｰﾄﾞ|\s*Code|\s*CODE)?"
+    r"JAN(?:\s*コード|\s*ｺｰﾄﾞ|\s*Code|\s*CODE|\s*/\s*ISBN)?"
     r"|バーコード|ﾊﾞｰｺｰﾄﾞ|Barcode|BARCODE"
     r"|GTIN(?:-?13|-?8)?"
     r"|EAN(?:-?13|-?8)?"

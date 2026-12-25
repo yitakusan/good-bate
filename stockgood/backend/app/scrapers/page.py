@@ -41,7 +41,9 @@ from app.scrapers.page_status import (
     ELEMENTS_HINT,
     PASTE_HINT,
     TRANSLATED_HINT,
+    closed_message,
     is_browser_translated,
+    is_closed_page,
     is_site_address,
     looks_like_order_page,
     no_answer_message,
@@ -301,6 +303,8 @@ def read_page(html: str, page_url: str = "", *, pasted: bool = False) -> dict[st
             "这看起来是订单页，但没认出是哪家店的格式。"
             "请确认复制的是单笔订单详情页的整页源代码。"
         )
+    if is_closed_page(html):
+        raise ValueError(closed_message(page_url, pasted=pasted))
     products: list[Product] = []
     if _is_product_page(soup, page_url):
         products = parse_product_page(html, page_url)

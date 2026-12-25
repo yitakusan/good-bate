@@ -1,4 +1,4 @@
-"""抓不到商品时说清楚原因：不是链接、已下架、被拒绝、要排队、网站故障、不是商品页。
+"""抓不到商品时说清楚原因：不是链接、已下架、被拒绝、要排队、网站故障或维护、不是商品页。
 
 店铺拒绝自动访问时不绕过，只请用户改用「粘贴网页源代码」。每条提示都写明下一步怎么做。
 """
@@ -26,6 +26,18 @@ _WAITING_RE = re.compile(
     r"|请稍候|安全验证|しばらくお待ちください|powered and protected by",
     re.I,
 )
+# 整个网站暂停的公告。「メンテナンス」也是商品分类（人偶、模型的保养用品），所以只认公告的说法
+_CLOSED_RE = re.compile(
+    r"メンテナンス(?:の?実施)?中(?:です|につき|の(?:ため|為)|(?=[\s。、,!！】]|$))"
+    r"|メンテナンス(?:を(?:行|おこな|実施し)って|の(?:ため|為)[、,\s])"
+    r"|(?:サイト|ショップ|ストア|サービス)[^。]{0,8}(?:一時|臨時)[^。]{0,3}(?:停止|休止|閉鎖|中断)"
+    r"|(?:under|down for|undergoing|scheduled)\s+maintenance",
+    re.I,
+)
+# 正文里的「メンテナンスのお知らせ」可能只是一条新闻的链接，写在标题里才是公告
+_CLOSED_TITLE_RE = re.compile(r"メンテナンス(?:中|の?実施)?(?:の?お知らせ|モード)")
+# 平时的页面都有购物车；维护公告上没有
+_CART_RE = re.compile(r"カート|かご|カゴ|\bcart\b", re.I)
 _HIDDEN_RE = re.compile(
     r"<!--.*?-->|<(script|style|noscript|template|head)\b.*?</\1\s*>", re.S | re.I
 )
@@ -94,6 +106,29 @@ def is_waiting_page(html: str) -> bool:
     return bool(_WAITING_RE.search(notice))
 
 
+def is_closed_page(html: str) -> bool:
+    """整个网站在维护，打开哪个商品都是同一张公告。标题就是公告，或整页只有几句话。
+
+    商品页的横幅、说明里也会提到「メンテナンス」，但那样的页面有购物车，标题是品名。
+    """
+    text = visible_text(html)
+    if _CART_RE.search(text):
+        return False
+    found = _TITLE_RE.search(html or "")
+    title = found.group(1) if found else ""
+    notice = f"{title} {text}" if len(text) < 400 else title
+    return bool(_CLOSED_TITLE_RE.search(title) or _CLOSED_RE.search(notice))
+
+
+def closed_message(url: str, *, pasted: bool = False) -> str:
+    if pasted:
+        return (
+            "粘贴的是网站的维护公告，网站现在暂停开放，里面没有商品。"
+            "请等网站恢复后，打开商品页再复制一次。"
+        )
+    return f"{shop_host(url)} 正在维护，网站暂停开放，现在看不到商品。请等网站恢复后再抓。"
+
+
 def no_answer_message(url: str) -> str:
     return f"{shop_host(url)} 没有响应。请稍后再试，或先在浏览器确认网站能打开。"
 
@@ -113,6 +148,8 @@ def refusal_message(url: str, *, status: int, final_url: str, html: str) -> str:
         return gone_message(url, f"（{status}）")
     if status == 429:
         return f"{shop} 提示访问太频繁（429）。请过几分钟再抓。"
+    if is_closed_page(html):
+        return closed_message(url)
     if status in (202, 503) or waiting:
         return f"{shop} 现在要排队或通过机器人检查，自动抓取进不去。请稍后再试，或{PASTE_HINT}"
     if status in (401, 403):
