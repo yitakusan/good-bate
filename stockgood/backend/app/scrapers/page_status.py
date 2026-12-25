@@ -30,6 +30,8 @@ _HIDDEN_RE = re.compile(
     r"<!--.*?-->|<(script|style|noscript|template|head)\b.*?</\1\s*>", re.S | re.I
 )
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
+# ecbeing 的店：商品撤下后网址还在，页面上只剩这句话和全店的菜单
+_GONE_RE = re.compile(r"ご指定の商品は販売終了か、ただ今お取扱いできない商品です")
 _MEMBER_PATH_RE = re.compile(
     r"/(?:cart|mypage|login|checkouts?|account|orders?|order_?history|customer)(?:[/._]|$)", re.I
 )
@@ -94,13 +96,17 @@ def is_waiting_page(html: str) -> bool:
     return bool(_WAITING_RE.search(notice))
 
 
+def is_gone_page(html: str) -> bool:
+    return bool(_GONE_RE.search(html or ""))
+
+
 def no_answer_message(url: str) -> str:
     return f"{shop_host(url)} 没有响应。请稍后再试，或先在浏览器确认网站能打开。"
 
 
 def gone_message(url: str, detail: str = "") -> str:
     return (
-        f"{shop_host(url)} 的这个页面不存在了{detail}，商品可能已下架，或链接不完整。"
+        f"{shop_host(url) or '这家店'} 的这个页面不存在了{detail}，商品可能已下架，或链接不完整。"
         "请先在浏览器确认。"
     )
 

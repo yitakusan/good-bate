@@ -1018,11 +1018,14 @@ def _page_context(soup: BeautifulSoup, ld: dict[str, Any]) -> str:
     crumb = soup.select_one(
         "[class*='breadcrumb' i], [class*='topicpath' i], [class*='pankuzu' i], [id*='breadcrumb' i]"
     )
+    # 东映动画每一页的 og 标签都是首页的，说明里写着「ONE PIECE・プリキュア」
+    site = _meta(soup, "og:site_name")
+    about_site = site and _meta(soup, "og:title") == site
     parts = [
         str(brand.get("name") or "") if isinstance(brand, dict) else str(brand or ""),
         str(ld.get("category") or ""),
         crumb.get_text(" ", strip=True)[:300] if crumb else "",
-        _meta(soup, "og:description"),
+        "" if about_site else _meta(soup, "og:description"),
         _meta(soup, "description"),
     ]
     return " ".join(part for part in parts if part)

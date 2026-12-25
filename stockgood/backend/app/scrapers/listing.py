@@ -143,7 +143,10 @@ def _main_cards(anchors: dict[str, list[Tag]]) -> list[tuple[str, Tag]]:
 
 
 def _card_name(card: Tag, own_links: list[Tag]) -> str:
-    tags = [*card.find_all(class_=_NAME_CLASS_RE), *own_links]
+    # 店名、厂商那一格的 class 也带「name」（LIFETUNES MALL），但里面没有商品链接，排在后面
+    linked = {id(node) for a in own_links for node in (a, *a.parents, *a.descendants)}
+    named = sorted(card.find_all(class_=_NAME_CLASS_RE), key=lambda tag: id(tag) not in linked)
+    tags = [*named, *own_links]
     texts = [tag.get_text(" ", strip=True) for tag in tags]
     texts += [str(link.get("title") or "") for link in own_links]
     alts = [str(img.get("alt") or "") for img in card.find_all(_IMAGE_TAGS)]

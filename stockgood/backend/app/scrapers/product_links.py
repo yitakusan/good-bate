@@ -53,6 +53,9 @@ _KNOWN_SHOPS = (
     "movic.jp",
     "karaokemanekineko-onlineshop.com",
     "tohoentertainmentonline.com",
+    "online.parco.jp",
+    "store.toei-anim.co.jp",
+    "lifetunes-mall.jp",
     # MakeShop
     "store-gk.com",
     "the-chara.com",
