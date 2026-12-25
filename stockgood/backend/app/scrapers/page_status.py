@@ -33,6 +33,9 @@ _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 _MEMBER_PATH_RE = re.compile(
     r"/(?:cart|mypage|login|checkouts?|account|orders?|order_?history|customer)(?:[/._]|$)", re.I
 )
+_GONE_HEADING_RE = re.compile(
+    r"(?:ページ|商品)(?:が|は)(?:見つかり|存在し|ござい)ません|Not\s?Found", re.I
+)
 _ORDER_HEADING_RE = re.compile(r"注文履歴|購入履歴|注文詳細|ご?注文内容|注文番号|注文情報")
 # WOVN.io：网站自己按浏览器语言翻译（プレミアムバンダイ），原文留在注释和 data- 属性里
 _WOVN_TEXT_RE = re.compile(r"<!--wovn-src:(.*?)-->[^<]*", re.S)
@@ -103,6 +106,11 @@ def gone_message(url: str, detail: str = "") -> str:
         f"{shop_host(url)} 的这个页面不存在了{detail}，商品可能已下架，或链接不完整。"
         "请先在浏览器确认。"
     )
+
+
+def is_gone_page(headings: str) -> bool:
+    """标题写着「お探しのページが見つかりません」。粘贴源代码时没有 404 状态码，只能看标题。"""
+    return bool(_GONE_HEADING_RE.search(headings))
 
 
 def refusal_message(url: str, *, status: int, final_url: str, html: str) -> str:

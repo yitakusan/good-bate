@@ -37,11 +37,14 @@ from app.scrapers.makeshop import is_makeshop_product_url, parse_makeshop_produc
 from app.scrapers.medicos import is_medicos_product_url, parse_medicos_product_html
 from app.scrapers.miraithings import is_miraithings_url, parse_miraithings_product_html
 from app.scrapers.movic import is_movic_goods_url, parse_movic_goods_html
+from app.scrapers.murket import is_murket_product_url, parse_murket_product_html
 from app.scrapers.page_status import (
     ELEMENTS_HINT,
     PASTE_HINT,
     TRANSLATED_HINT,
+    gone_message,
     is_browser_translated,
+    is_gone_page,
     is_site_address,
     looks_like_order_page,
     no_answer_message,
@@ -69,6 +72,7 @@ from app.scrapers.product_links import (
     shop_host,
 )
 from app.scrapers.release_text import today_jst
+from app.scrapers.skiyaki import is_skiyaki_product_url, parse_skiyaki_product_html
 from app.scrapers.sofmap import is_sofmap_product_url, parse_sofmap_product_html
 from app.scrapers.storesjp import (
     ITEM_OPTIONS_ATTR,
@@ -115,6 +119,8 @@ _PARSERS: tuple[tuple[Callable[[str], bool], Parser], ...] = (
     (is_amnibus_product_url, parse_amnibus_product_html),
     (is_edith_product_url, parse_edith_product_html),
     (is_aniplex_product_url, parse_aniplex_product_html),
+    (is_murket_product_url, parse_murket_product_html),
+    (is_skiyaki_product_url, parse_skiyaki_product_html),
     (is_1999_url, parse_1999_html),
     (is_stores_url, parse_stores_product_html),
     (is_zozo_url, parse_zozo_product_html),
@@ -310,8 +316,11 @@ def read_page(html: str, page_url: str = "", *, pasted: bool = False) -> dict[st
             return list_result(rows, page_url, unnamed)
         if not _is_other_page(soup, page_url):
             products = parse_product_page(html, page_url)
+    priced = any(product["unit_cost"] is not None for product in products)
+    if page_url and not priced and is_gone_page(headings):
+        raise ValueError(gone_message(page_url))
     # 网址和价格都没有时，读到的「品名」只是网页标题
-    if products and (page_url or any(p["unit_cost"] is not None for p in products)):
+    if products and (page_url or priced):
         return product_result(products, page_url)
     raise ValueError(unreadable_message(page_url, html, pasted=pasted))
 

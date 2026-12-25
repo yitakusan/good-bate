@@ -60,6 +60,10 @@ test("one product has one key whichever link leads to it", () => {
     ["https://a.sofmap.com/product_detail.aspx?sku=123&gid=1", "https://www.sofmap.com/product_detail.aspx?sku=123"],
     ["https://x.jp/collections/new/products/t?variant=1", "https://x.jp/products/t"],
     ["https://store.shopping.yahoo.co.jp/s/item1.html?sc_i=shp", "https://store.shopping.yahoo.co.jp/s/item1.html"],
+    ["https://victor-store.jp/item/112397?unselected=1", "https://victor-store.jp/item/112397"],
+    ["https://team-ec.jp/product/80868/%E3%80%902027%E5%B9%B4%E3%80%91", "https://team-ec.jp/product/80868"],
+    ["https://official-goods-store.jp/tgs/product/detail/TGS001", "https://official-goods-store.jp/tgs/v2/product/detail/TGS001"],
+    ["https://dolk.jp/portal/itemDetail/?ItmID=253105&breadcrumb=no", "https://dolk.jp/portal/itemDetail/?ItmID=253105"],
   ];
   for (const [a, b] of same) {
     assert.equal(scrapeProductMatchKey(row("", a)), scrapeProductMatchKey(row("", b)));
@@ -68,6 +72,7 @@ test("one product has one key whichever link leads to it", () => {
     ["https://www.amiami.jp/top/detail/detail?scode=FIG-1", "https://www.amiami.jp/top/detail/detail?scode=FIG-2"],
     ["https://x.jp/item.php?id=1", "https://x.jp/item.php?id=2"],
     ["https://a.jp/products/t", "https://b.jp/products/t"],
+    ["https://x.jp/product/2026/a", "https://x.jp/product/2026/b"],
   ];
   for (const [a, b] of different) {
     assert.notEqual(scrapeProductMatchKey(row("", a)), scrapeProductMatchKey(row("", b)));

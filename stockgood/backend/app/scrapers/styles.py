@@ -87,6 +87,15 @@ def _felissimo(soup: BeautifulSoup) -> list[Style]:
     ]
 
 
+def _reni(soup: BeautifulSoup) -> list[Style]:
+    # 没有款式时这一格是隐藏的 input。value 为空的是「選択してください」
+    return [
+        (_text(option), None, "")
+        for option in soup.select("select#product_did option")
+        if option.get("value")
+    ]
+
+
 def _yahoo(soup: BeautifulSoup) -> list[Style]:
     page = json.loads(soup.select_one("#__NEXT_DATA__").string)["props"]["pageProps"]
     return [
@@ -152,6 +161,7 @@ _READERS: tuple[tuple[str, Callable[[BeautifulSoup], list[Style]]], ...] = (
     ('id="valiationSelect"', _base),
     ("makeshop-option-select", _makeshop),
     ("product-size-choise-size", _felissimo),
+    ('id="product_did"', _reni),
     ('"individualItemList"', _yahoo),
     ("orderno_list", _pbandai),
     ('"productSkus"', _andmall),
