@@ -1,4 +1,4 @@
-"""抓不到商品时说清楚原因：不是链接、已下架、被拒绝、要排队、网站故障、不是商品页。
+"""抓不到商品时说清楚原因：不是链接、已下架、被拒绝、要排队、网站故障或维护、不是商品页。
 
 店铺拒绝自动访问时不绕过，只请用户改用「粘贴网页源代码」。每条提示都写明下一步怎么做。
 """
@@ -8,6 +8,8 @@ from __future__ import annotations
 import html as html_lib
 import re
 from urllib.parse import urlparse
+
+from bs4 import BeautifulSoup
 
 from app.scrapers.product_links import is_product_link, product_id_in_link, shop_host
 
@@ -26,10 +28,30 @@ _WAITING_RE = re.compile(
     r"|请稍候|安全验证|しばらくお待ちください|powered and protected by",
     re.I,
 )
+# 整个网站暂停的公告。「メンテナンス」也是商品分类（人偶、模型的保养用品），所以只认公告的说法
+_CLOSED_RE = re.compile(
+    r"メンテナンス(?:の?実施)?中(?:です|につき|の(?:ため|為)|(?=[\s。、,!！】]|$))"
+    r"|メンテナンス(?:を(?:行|おこな|実施し)って|の(?:ため|為)[、,\s])"
+    r"|(?:サイト|ショップ|ストア|サービス)[^。]{0,8}(?:一時|臨時)[^。]{0,3}(?:停止|休止|閉鎖|中断)"
+    r"|(?:under|down for|undergoing|scheduled)\s+maintenance",
+    re.I,
+)
+# 正文里的「メンテナンスのお知らせ」可能只是一条新闻的链接，写在标题里才是公告
+_CLOSED_TITLE_RE = re.compile(r"メンテナンス(?:中|の?実施)?(?:の?お知らせ|モード)")
+# 平时的页面都有购物车；维护公告上没有
+_CART_RE = re.compile(r"カート|かご|カゴ|\bcart\b", re.I)
 _HIDDEN_RE = re.compile(
     r"<!--.*?-->|<(script|style|noscript|template|head)\b.*?</\1\s*>", re.S | re.I
 )
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
+# ecbeing 的店：商品撤下后网址还在，页面上只剩这句话和全店的菜单
+_GONE_RE = re.compile(r"ご指定の商品は販売終了か、ただ今お取扱いできない商品です")
+# 「404小隊」是少女前线的队名，单独一个 404 不算
+_MISSING_TITLE_RE = re.compile(
+    r"^\s*404\s*(?:[｜|:-]|not\s*found|エラー|$)|^\s*not\s*found|(?:ページ|商品)[がはを][^。]{0,12}見つかりません",
+    re.I,
+)
+_AGE_CHECK_RE = re.compile(r"年齢(?:認証|確認)")
 _MEMBER_PATH_RE = re.compile(
     r"/(?:cart|mypage|login|checkouts?|account|orders?|order_?history|customer)(?:[/._]|$)", re.I
 )
@@ -80,6 +102,19 @@ def is_browser_translated(html: str) -> bool:
     return bool(_BROWSER_TRANSLATED_RE.search(html or ""))
 
 
+def age_check_message(url: str, soup: BeautifulSoup, *, pasted: bool) -> str:
+    """整页只有「年齢認証」的页面（メロンブックス 的 R18 作品）。不代替用户确认；不是这种页面时返回空字符串。"""
+    titles = soup.find_all("h1") or soup.find_all("h2")
+    if not any(_AGE_CHECK_RE.fullmatch(tag.get_text(strip=True)) for tag in titles):
+        return ""
+    if pasted:
+        return "粘贴的是年龄确认页。请在浏览器里确认年龄、看到商品以后，再复制一次。"
+    return (
+        f"{shop_host(url)} 的这一页要先确认年龄（R18）才看得到，自动抓取进不去。"
+        "请用浏览器打开并确认年龄，看到商品以后右键「查看网页源代码」，全选复制后粘贴到抓取框。"
+    )
+
+
 def visible_text(html: str) -> str:
     """页面上看得到的字。脚本加载的空壳页、机器人检查页几乎是空的。"""
     text = re.sub(r"<[^>]+>", " ", _HIDDEN_RE.sub(" ", html or ""))
@@ -94,13 +129,51 @@ def is_waiting_page(html: str) -> bool:
     return bool(_WAITING_RE.search(notice))
 
 
+def is_gone_page(html: str) -> bool:
+    return bool(_GONE_RE.search(html or ""))
+
+
+def is_closed_page(html: str) -> bool:
+    """整个网站在维护，打开哪个商品都是同一张公告。标题就是公告，或整页只有几句话。
+
+    商品页的横幅、说明里也会提到「メンテナンス」，但那样的页面有购物车，标题是品名。
+    """
+    text = visible_text(html)
+    if _CART_RE.search(text):
+        return False
+    found = _TITLE_RE.search(html or "")
+    title = found.group(1) if found else ""
+    notice = f"{title} {text}" if len(text) < 400 else title
+    return bool(_CLOSED_TITLE_RE.search(title) or _CLOSED_RE.search(notice))
+
+
+def closed_message(url: str, *, pasted: bool = False) -> str:
+    if pasted:
+        return (
+            "粘贴的是网站的维护公告，网站现在暂停开放，里面没有商品。"
+            "请等网站恢复后，打开商品页再复制一次。"
+        )
+    return f"{shop_host(url)} 正在维护，网站暂停开放，现在看不到商品。请等网站恢复后再抓。"
+
+
+def is_missing_page(html: str) -> bool:
+    title = _TITLE_RE.search(html or "")
+    return bool(title and _MISSING_TITLE_RE.search(title.group(1)))
+
+
+def is_notice_page(html: str) -> bool:
+    """「找不到页面」、排队页、验证页：上面的标题不是品名。"""
+    return is_missing_page(html) or is_waiting_page(html)
+
+
 def no_answer_message(url: str) -> str:
     return f"{shop_host(url)} 没有响应。请稍后再试，或先在浏览器确认网站能打开。"
 
 
 def gone_message(url: str, detail: str = "") -> str:
+    shop = shop_host(url)
     return (
-        f"{shop_host(url)} 的这个页面不存在了{detail}，商品可能已下架，或链接不完整。"
+        f"{f'{shop} 的' if shop else ''}这个页面不存在了{detail}，商品可能已下架，或链接不完整。"
         "请先在浏览器确认。"
     )
 
@@ -113,6 +186,8 @@ def refusal_message(url: str, *, status: int, final_url: str, html: str) -> str:
         return gone_message(url, f"（{status}）")
     if status == 429:
         return f"{shop} 提示访问太频繁（429）。请过几分钟再抓。"
+    if is_closed_page(html):
+        return closed_message(url)
     if status in (202, 503) or waiting:
         return f"{shop} 现在要排队或通过机器人检查，自动抓取进不去。请稍后再试，或{PASTE_HINT}"
     if status in (401, 403):
@@ -155,6 +230,8 @@ def looks_like_order_page(headings: str) -> bool:
 def unreadable_message(url: str, html: str, *, pasted: bool) -> str:
     """页面拿到了，但里面没有商品。"""
     shop = shop_host(url) or "这个页面"
+    if is_missing_page(html):
+        return gone_message(url)
     if pasted and is_browser_translated(html):
         return f"这一页被浏览器翻译过，价格和品名都不是原文，认不出商品。{TRANSLATED_HINT}"
     if pasted and is_waiting_page(html):

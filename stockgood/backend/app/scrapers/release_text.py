@@ -10,7 +10,9 @@
 - 没写年份：取离今天最近的那一年（12 月看到「2月下旬」是明年 2 月）；「26年07月」是 2026 年
 
 販売期間、予約期間、受注締切、開催期間 这类日期不是发货时间，不取；
-「12月25日(金)にお届け」是现货下单后的送达日，也不取。
+「12月25日(金)にお届け」是现货下单后的送达日，也不取；
+「12月28日14時以降のご注文につきましては、1月4日より順次発送」是全店的放假通知，也不取。
+隔一个多月，或只写到旬、月的不是放假通知，是这件商品的下一批：「2/25以降のご注文：7月中旬頃より順次配送予定」。
 返回 `YYYY-MM-上旬|中旬|下旬`、`YYYY-MM-DD` 或 `YYYY-MM`，与 `map_release_to_expected_ship` 对应。
 """
 
@@ -56,6 +58,9 @@ _LABEL_LINE_RE = re.compile(
     r"(?:時期|予定日?|開始(?:予定)?日?|日|について|時期について)?[\s\]】):]*$"
 )
 _NOT_SHIP_RE = re.compile(r"期間|締切|締め切|受付|終了|開催|入金|更新|販売開始|予約開始|まで")
+# 日期前面写着这些：年末年始放假前后下的单什么时候发，和这件商品无关
+_HOLIDAY_RE = re.compile(r"休業")
+_LATE_ORDER_RE = re.compile(r"以降の?ご?注文")
 _PERIOD = {"初旬": "上旬", "初め": "上旬", "半ば": "中旬", "末": "下旬"}
 
 _HTML_RE = re.compile(r"<[a-zA-Z!/]")
@@ -122,17 +127,33 @@ def _end_of_range(line: str, end: int) -> int:
     return second.end() if second else end
 
 
+def _is_holiday_notice(before: str, shipped: re.Match[str], today: date) -> bool:
+    if _HOLIDAY_RE.search(before):
+        return True
+    late_order = _LATE_ORDER_RE.search(before)
+    day = _format(shipped, today)
+    if not late_order or not re.fullmatch(r"\d{4}-\d\d-\d\d", day):
+        return False
+    ordered = [_format(match, today) for match in _DATE_RE.finditer(before[: late_order.start()])]
+    try:
+        return date.fromisoformat(day) - date.fromisoformat(ordered[-1]) <= timedelta(days=31)
+    except (IndexError, ValueError):
+        return True
+
+
 def _date_in_line(line: str, previous: str, today: date) -> Optional[str]:
     for match in _DATE_RE.finditer(line):
         end = _end_of_range(line, match.end())
         no_year = match.group("d3") or match.group("d1") and not match.group("y1")
         if no_year and _ARRIVES_RE.match(line, end):
             continue
+        before = line[: match.start()]
+        if _is_holiday_notice(before, match, today):
+            continue
         if _AFTER_RE.match(line, end):
             return _format(match, today)
         if match.group("m3"):
             continue
-        before = line[: match.start()]
         labels = list(_LABEL_RE.finditer(before))
         if labels:
             gap = before[labels[-1].end():]

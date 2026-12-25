@@ -22,12 +22,13 @@ _DIGIT_RE = re.compile(r"^\d{8}$|^\d{13}$")
 # Labeled JAN in text / HTML (capture group = candidate digits with optional separators).
 _LABELED_JAN_RE = re.compile(
     r"(?:"
-    r"JAN(?:\s*コード|\s*ｺｰﾄﾞ|\s*Code|\s*CODE)?"
+    r"JAN(?:\s*コード|\s*ｺｰﾄﾞ|\s*Code|\s*CODE|\s*CD|\s*/\s*ISBN)?"
     r"|バーコード|ﾊﾞｰｺｰﾄﾞ|Barcode|BARCODE"
     r"|GTIN(?:-?13|-?8)?"
     r"|EAN(?:-?13|-?8)?"
     r")"
-    r"\s*[:：]?\s*"
+    # 「＜JAN＞」「【JANCD】」后面接条码
+    r"\s*[＞>】\]]?\s*[:：]?\s*"
     # 条码后面隔着空格还有别的数字时，只取连着的 13 位
     r"(\d{13}(?!\d)|[0-9][0-9\-\s]{6,20}[0-9])",
     re.IGNORECASE,
@@ -168,16 +169,35 @@ def extract_jan_from_keywords(soup: BeautifulSoup) -> Optional[str]:
     return found.pop() if len(found) == 1 else None
 
 
-_STOCK_NUMBER_RE = re.compile(r'"goodsStkNo"\s*:\s*"(\d{13})"')
+def _jan_or_isbn(code: str) -> str:
+    """没写明是条码的一栏里的 13 位数字，是日本的条码或书的 ISBN 才算。"""
+    digits = normalize_jan_digits(code)
+    return digits if re.match(r"(?=\d{13}$)(?:45|49|978)", digits) and is_valid_jan(digits) else ""
+
+
+_CODE_LABEL_RE = re.compile(r"^(?:ISBN|(?:型番|品番)(?:[(（](?:型番|品番)[)）])?)\s*[:：]?$")
+
+
+def extract_jan_from_code_row(soup: BeautifulSoup) -> Optional[str]:
+    """有的店把条码写在「型番（品番）」「ISBN」一栏（セブンネット）。只认 13 位，短的是店里自己的编号。"""
+    for label in soup.find_all(["dt", "th"]):
+        value = label.find_next_sibling(["dd", "td"])
+        if value and _CODE_LABEL_RE.match(label.get_text(" ", strip=True)):
+            jan = _jan_or_isbn(value.get_text(" ", strip=True))
+            if jan:
+                return jan
+    return None
+
+
+# Bic Camera 的 "goodsStkNo":"45…"，メロンブックス 的 zaiko({ product_code:'978…'
+_STOCK_NUMBER_RE = re.compile(
+    r"""(?:"goodsStkNo"\s*:\s*|\bzaiko\(\{\s*product_code\s*:\s*)["'](\d{13})["']"""
+)
 
 
 def extract_jan_from_stock_number(html: str) -> Optional[str]:
-    """Bic Camera 的商品页上看不到条码，只写在脚本里。只有一个时才算。"""
-    found = {
-        jan
-        for code in _STOCK_NUMBER_RE.findall(html or "")
-        if (jan := canonicalize_jan(code, require_jp_prefix=True))
-    }
+    """商品页上看不到条码，只写在查库存的脚本里的店。只有一个时才算；2 开头的是店里自己的编号。"""
+    found = {jan for code in _STOCK_NUMBER_RE.findall(html or "") if (jan := _jan_or_isbn(code))}
     return found.pop() if len(found) == 1 else None
 
 
@@ -222,6 +242,9 @@ def extract_jan_from_shopify_product(item: dict[str, Any]) -> Optional[str]:
                 continue
             text = str(val).strip()
             # SKU is often not JAN; only accept if it validates as JAN.
+            # 8 位的商品编号（JUMP SHOP）每十个就有一个碰巧通过 JAN-8 的校验，见 jan_from_code
+            if key == "sku" and len(normalize_jan_digits(text)) != 13:
+                continue
             jan = canonicalize_jan(text, require_jp_prefix=False)
             if jan:
                 candidates.append(jan)
@@ -243,8 +266,9 @@ def extract_jan_from_html(html: str, soup: Optional[BeautifulSoup] = None) -> Op
       1) JSON-LD / meta gtin*
       2) Labeled table / definition list rows
       3) Labeled text patterns (JANコード：…)
-      4) meta keywords, only when it holds exactly one JAN
-      5) the stock number in Bic Camera's page script
+      4) 13-digit codes in rows labeled 型番 / ISBN
+      5) meta keywords, only when it holds exactly one JAN
+      6) the stock number in the page script (Bic Camera, メロンブックス)
     Never picks unlabeled bare 13-digit runs (avoids analytics IDs).
     """
     soup = soup or BeautifulSoup(html or "", "html.parser")
@@ -253,6 +277,7 @@ def extract_jan_from_html(html: str, soup: Optional[BeautifulSoup] = None) -> Op
         lambda: extract_jan_from_meta(soup),
         lambda: extract_jan_from_definition_lists(soup),
         lambda: extract_jan_from_labeled_text(soup.get_text(" ", strip=True)),
+        lambda: extract_jan_from_code_row(soup),
         lambda: extract_jan_from_keywords(soup),
         lambda: extract_jan_from_stock_number(html),
     ):

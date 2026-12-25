@@ -36,17 +36,20 @@ HEADERS = {
 }
 
 PRICE_RE = re.compile(
-    r"(?:¥|￥|JPY)\s*([\d,]+)|([\d,]+)\s*円",
+    r"(?:¥|￥|JPY)\s*([\d,]+(?:\.\d+)?)|([\d,]+(?:\.\d+)?)\s*円",
     re.IGNORECASE,
 )
 
 # 标明「税込」的金额，税込写在前面或后面都有。
-# 「10,000円（税込11,000円）」里前一个是税抜，税込后面紧跟着金额时取后面那个
+# 「10,000円（税込11,000円）」里前一个是税抜，税込后面紧跟着金额时取后面那个。
+# 「¥31,980 〜 (税込) 290 ポイント」是几个款式里最便宜的价格
 _TAX_IN_RE = re.compile(
-    r"(\d[\d,]*)\s*円?\s*"
+    r"(\d[\d,]*(?:\.\d+)?)\s*円?\s*[〜～~]?\s*"
     r"(?:[(（\[]\s*税込(?!(?:み|価格)?\s*[:：]?\s*[¥￥]?\s*\d)|税込(?!(?:み|価格)?[:：]?[¥￥]?\d))"
-    r"|税込(?:み|価格)?\s*[)）\]]?\s*[:：]?\s*[¥￥]?\s*(\d[\d,]*)"
+    r"|税込(?:み|価格)?\s*[)）\]]?\s*[:：]?\s*[¥￥]?\s*(\d[\d,]*(?:\.\d+)?)"
 )
+# セブンネット 的税込价带小数，小数另放一个标签：「¥5,781 .60 税込」
+_SPLIT_DECIMAL_RE = re.compile(r"(?<=\d)\s+(?=\.\d\d?(?!\d))")
 # 打折前的价格。旁边还有别的金额时，实际售价是另一个
 _LIST_PRICE_RE = re.compile(r"(?:標準|通常|希望小売|参考|メーカー)価格|定価")
 
@@ -67,6 +70,9 @@ def _shop_from_url(url: str) -> str:
     if host == "store.shopping.yahoo.co.jp":
         # 一个网站里有很多家店，网址第一段才是店名
         return parts.path.strip("/").split("/")[0] or host
+    if host == "official-goods-store.jp":
+        # 各家店的购物车和订单是分开的
+        return f"{host}/{parts.path.strip('/').split('/')[0]}".rstrip("/")
     return _SHOP_NAMES.get(host, host)
 
 
@@ -139,6 +145,7 @@ def _tax_included_price(text: str) -> Optional[float]:
 
 def _display_price(text: str) -> Optional[float]:
     """同一处并列税抜和税込时取税込。"""
+    text = _SPLIT_DECIMAL_RE.sub("", text)
     value = _tax_included_price(text)
     return value if value is not None else _parse_price_text(text)
 
@@ -179,6 +186,11 @@ def _parse_price_from_page(soup: BeautifulSoup, html: str) -> Optional[float]:
                 value = _display_price(tag.get_text(" ", strip=True))
             if value is not None:
                 return value
+
+    # BASE：正文里第一个「税込」金额可能是 Pay ID 后付的上限「55,000円（税込）まで」
+    value = _to_price(_meta(soup, "product:price:amount")) if "thebase.in" in html else None
+    if value is not None:
+        return value
 
     m = re.search(r"price\s*:\s*(\d+)\s*,\s*//\s*商品金額", html)
     if m:
@@ -489,6 +501,16 @@ def _shopify_list_result(
     return {"kind": "list", "products": rows, "message": message}
 
 
+# 商品页的「発売日 2026年12月25日」在接口里是标签「20261225」的店
+_RELEASE_TAG_HOSTS = ("jumpshop-benelic.com",)
+_RELEASE_TAG_RE = re.compile(r"(?<!\d)(20\d\d)(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)")
+
+
+def _release_in_tags(tags: str, shop_host: str) -> Optional[str]:
+    found = _RELEASE_TAG_RE.search(tags) if shop_host.endswith(_RELEASE_TAG_HOSTS) else None
+    return "-".join(found.groups()) if found else None
+
+
 def _from_shopify_product(item: dict[str, Any], shop_host: str, base: str) -> dict[str, Any]:
     handle = item.get("handle") or ""
     title = str(item.get("title") or handle)
@@ -506,7 +528,7 @@ def _from_shopify_product(item: dict[str, Any], shop_host: str, base: str) -> di
     search_text = " ".join(p for p in (vendor, product_type, tags_text, body) if p)
     release_date = _extract_release_from_text(
         f"<p>{title}</p>{body_html}<p>{tags_text}</p>", today=_shopify_listed_on(item)
-    )
+    ) or _release_in_tags(tags_text, shop_host)
     return _product_dict(
         name=title,
         source_url=f"{base}/products/{handle}" if handle else base,
@@ -578,7 +600,12 @@ def _shopify_rows(
 
 
 # 发货时间只写在网页上、商品 JSON 里没有的店
-_SHIP_DATE_ON_PAGE_HOSTS = ("bushiroad-store.com", "shop.anique.jp", "cocollabo.net")
+_SHIP_DATE_ON_PAGE_HOSTS = (
+    "bushiroad-store.com",
+    "shop.anique.jp",
+    "cocollabo.net",
+    "fumo-collection.com",
+)
 # cocollabo：页面上的「2026年11月上旬〜中旬頃に発送予定」由脚本写出，源代码里是这个时间（UTC）
 _SHIPPING_START_RE = re.compile(r'"shippingStart":"(20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d)Z"')
 
@@ -774,12 +801,14 @@ def _is_generic_site_image(url: str) -> bool:
     bad_tokens = (
         "/ogp.",
         "/ogp/",
+        "/ogp_",
         "og-image",
         "/logo.",
         "/logo-",
         "/assets/img/ogp",
         "apple-touch-icon",
         "favicon",
+        ".svg",
     )
     return any(token in text for token in bad_tokens)
 
@@ -864,6 +893,7 @@ def _pick_html_product_image(soup: BeautifulSoup, page_url: str) -> str:
         "img[data-src*='/img/goods/']",
         "img[src*='imgz.jp']",
         "img[data-src*='imgz.jp']",
+        "img[src*='official-goods-store.jp/product/']",
         "img.product__media",
         "img.product-single__photo",
         "media-gallery img",
@@ -929,13 +959,16 @@ _SAVED_FROM_RE = re.compile(r"<!-- saved from url=\(\d+\)(https?://\S+) -->", re
 
 
 def _product_url_from_form(soup: BeautifulSoup, html: str) -> str:
-    """有的店网页里不写自己的网址，从「カートに入れる」的表单里取商品编号。"""
+    """有的店网页里不写自己的网址，从「カートに入れる」的表单或分享按钮里取。"""
     actions = {str(form["action"]) for form in soup.select("form[action*='/products/add_cart/']")}
     if len(actions) == 1:  # EC-CUBE（MEDICOS）；列表页里每个商品各有一个，不能用
         return actions.pop().replace("/products/add_cart/", "/products/detail/")
     code = soup.select_one("input[name='brandcode'][value]")
     if code and "quarasmirai" in html:
         return f"https://miraithings.com/view/item/{code['value']}"
+    share = soup.select("a[href*='line.me/lineit/share?url=']")
+    if len(share) == 1:  # official-goods-store.jp 只在 LINE 分享按钮上写着完整网址
+        return parse_qs(urlparse(str(share[0]["href"])).query)["url"][0]
     return ""
 
 
@@ -1018,11 +1051,14 @@ def _page_context(soup: BeautifulSoup, ld: dict[str, Any]) -> str:
     crumb = soup.select_one(
         "[class*='breadcrumb' i], [class*='topicpath' i], [class*='pankuzu' i], [id*='breadcrumb' i]"
     )
+    # 东映动画每一页的 og 标签都是首页的，说明里写着「ONE PIECE・プリキュア」
+    site = _meta(soup, "og:site_name")
+    about_site = site and _meta(soup, "og:title") == site
     parts = [
         str(brand.get("name") or "") if isinstance(brand, dict) else str(brand or ""),
         str(ld.get("category") or ""),
         crumb.get_text(" ", strip=True)[:300] if crumb else "",
-        _meta(soup, "og:description"),
+        "" if about_site else _meta(soup, "og:description"),
         _meta(soup, "description"),
     ]
     return " ".join(part for part in parts if part)
