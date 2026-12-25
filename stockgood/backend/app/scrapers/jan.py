@@ -22,12 +22,13 @@ _DIGIT_RE = re.compile(r"^\d{8}$|^\d{13}$")
 # Labeled JAN in text / HTML (capture group = candidate digits with optional separators).
 _LABELED_JAN_RE = re.compile(
     r"(?:"
-    r"JAN(?:\s*コード|\s*ｺｰﾄﾞ|\s*Code|\s*CODE|\s*/\s*ISBN)?"
+    r"JAN(?:\s*コード|\s*ｺｰﾄﾞ|\s*Code|\s*CODE|\s*CD|\s*/\s*ISBN)?"
     r"|バーコード|ﾊﾞｰｺｰﾄﾞ|Barcode|BARCODE"
     r"|GTIN(?:-?13|-?8)?"
     r"|EAN(?:-?13|-?8)?"
     r")"
-    r"\s*[:：]?\s*"
+    # 「＜JAN＞」「【JANCD】」后面接条码
+    r"\s*[＞>】\]]?\s*[:：]?\s*"
     # 条码后面隔着空格还有别的数字时，只取连着的 13 位
     r"(\d{13}(?!\d)|[0-9][0-9\-\s]{6,20}[0-9])",
     re.IGNORECASE,
@@ -222,6 +223,9 @@ def extract_jan_from_shopify_product(item: dict[str, Any]) -> Optional[str]:
                 continue
             text = str(val).strip()
             # SKU is often not JAN; only accept if it validates as JAN.
+            # 8 位的商品编号（JUMP SHOP）每十个就有一个碰巧通过 JAN-8 的校验，见 jan_from_code
+            if key == "sku" and len(normalize_jan_digits(text)) != 13:
+                continue
             jan = canonicalize_jan(text, require_jp_prefix=False)
             if jan:
                 candidates.append(jan)

@@ -76,6 +76,8 @@ _KNOWN_SHOPS = (
     # 这两家加进来时网站在维护，只核对过链接的写法，还没见过真实的商品页
     "hakuichi.jp",
     "shop.koeitecmo.com",
+    # BASE
+    "market.algernonproduct.co.jp",
     # STORES 的店都是 {店名}.stores.jp
     "stores.jp",
 )

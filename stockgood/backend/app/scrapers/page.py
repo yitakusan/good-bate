@@ -47,6 +47,7 @@ from app.scrapers.page_status import (
     is_browser_translated,
     is_closed_page,
     is_gone_page,
+    is_notice_page,
     is_site_address,
     looks_like_order_page,
     no_answer_message,
@@ -81,7 +82,7 @@ from app.scrapers.storesjp import (
     item_id_from_url,
     parse_stores_product_html,
 )
-from app.scrapers.styles import split_styles
+from app.scrapers.styles import shopify_styles, split_styles
 from app.scrapers.zozo import (
     classify_fetch,
     fetch_failure_message,
@@ -228,7 +229,7 @@ def parse_product_page(html: str, page_url: str = "") -> list[Product]:
         if generic and (not products or generic["unit_cost"] is not None):
             products = [generic]
     if len(products) == 1:
-        products = split_styles(products[0], html)
+        products = shopify_styles(products[0], html) or split_styles(products[0], html)
     if len(products) == 1 and not products[0]["barcode"]:
         # 有几个款式时主图是共用的，不能当成每一款的条码
         products[0]["barcode"] = jan_in_image(products[0]["image_url"])
@@ -321,8 +322,10 @@ def read_page(html: str, page_url: str = "", *, pasted: bool = False) -> dict[st
             return list_result(rows, page_url, unnamed)
         if not _is_other_page(soup, page_url):
             products = parse_product_page(html, page_url)
-    # 网址和价格都没有时，读到的「品名」只是网页标题
-    if products and (page_url or any(p["unit_cost"] is not None for p in products)):
+    # 网址和价格都没有时，读到的「品名」只是网页标题。
+    # 网址是商品链接，内容却是「404 Not Found」、验证页时也一样
+    priced = any(p["unit_cost"] is not None for p in products)
+    if priced or (products and page_url and not is_notice_page(html)):
         return product_result(products, page_url)
     raise ValueError(unreadable_message(page_url, html, pasted=pasted))
 

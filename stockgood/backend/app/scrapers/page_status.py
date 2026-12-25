@@ -44,6 +44,11 @@ _HIDDEN_RE = re.compile(
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 # ecbeing 的店：商品撤下后网址还在，页面上只剩这句话和全店的菜单
 _GONE_RE = re.compile(r"ご指定の商品は販売終了か、ただ今お取扱いできない商品です")
+# 「404小隊」是少女前线的队名，单独一个 404 不算
+_MISSING_TITLE_RE = re.compile(
+    r"^\s*404\s*(?:[｜|:-]|not\s*found|エラー|$)|^\s*not\s*found|(?:ページ|商品)[がはを][^。]{0,12}見つかりません",
+    re.I,
+)
 _MEMBER_PATH_RE = re.compile(
     r"/(?:cart|mypage|login|checkouts?|account|orders?|order_?history|customer)(?:[/._]|$)", re.I
 )
@@ -135,6 +140,16 @@ def closed_message(url: str, *, pasted: bool = False) -> str:
     return f"{shop_host(url)} 正在维护，网站暂停开放，现在看不到商品。请等网站恢复后再抓。"
 
 
+def is_missing_page(html: str) -> bool:
+    title = _TITLE_RE.search(html or "")
+    return bool(title and _MISSING_TITLE_RE.search(title.group(1)))
+
+
+def is_notice_page(html: str) -> bool:
+    """「找不到页面」、排队页、验证页：上面的标题不是品名。"""
+    return is_missing_page(html) or is_waiting_page(html)
+
+
 def no_answer_message(url: str) -> str:
     return f"{shop_host(url)} 没有响应。请稍后再试，或先在浏览器确认网站能打开。"
 
@@ -198,6 +213,8 @@ def looks_like_order_page(headings: str) -> bool:
 def unreadable_message(url: str, html: str, *, pasted: bool) -> str:
     """页面拿到了，但里面没有商品。"""
     shop = shop_host(url) or "这个页面"
+    if is_missing_page(html):
+        return gone_message(url)
     if pasted and is_browser_translated(html):
         return f"这一页被浏览器翻译过，价格和品名都不是原文，认不出商品。{TRANSLATED_HINT}"
     if pasted and is_waiting_page(html):
