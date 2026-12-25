@@ -70,6 +70,9 @@ def _shop_from_url(url: str) -> str:
     if host == "store.shopping.yahoo.co.jp":
         # 一个网站里有很多家店，网址第一段才是店名
         return parts.path.strip("/").split("/")[0] or host
+    if host == "official-goods-store.jp":
+        # 各家店的购物车和订单是分开的
+        return f"{host}/{parts.path.strip('/').split('/')[0]}".rstrip("/")
     return _SHOP_NAMES.get(host, host)
 
 
@@ -890,6 +893,7 @@ def _pick_html_product_image(soup: BeautifulSoup, page_url: str) -> str:
         "img[data-src*='/img/goods/']",
         "img[src*='imgz.jp']",
         "img[data-src*='imgz.jp']",
+        "img[src*='official-goods-store.jp/product/']",
         "img.product__media",
         "img.product-single__photo",
         "media-gallery img",
@@ -955,13 +959,16 @@ _SAVED_FROM_RE = re.compile(r"<!-- saved from url=\(\d+\)(https?://\S+) -->", re
 
 
 def _product_url_from_form(soup: BeautifulSoup, html: str) -> str:
-    """有的店网页里不写自己的网址，从「カートに入れる」的表单里取商品编号。"""
+    """有的店网页里不写自己的网址，从「カートに入れる」的表单或分享按钮里取。"""
     actions = {str(form["action"]) for form in soup.select("form[action*='/products/add_cart/']")}
     if len(actions) == 1:  # EC-CUBE（MEDICOS）；列表页里每个商品各有一个，不能用
         return actions.pop().replace("/products/add_cart/", "/products/detail/")
     code = soup.select_one("input[name='brandcode'][value]")
     if code and "quarasmirai" in html:
         return f"https://miraithings.com/view/item/{code['value']}"
+    share = soup.select("a[href*='line.me/lineit/share?url=']")
+    if len(share) == 1:  # official-goods-store.jp 只在 LINE 分享按钮上写着完整网址
+        return parse_qs(urlparse(str(share[0]["href"])).query)["url"][0]
     return ""
 
 

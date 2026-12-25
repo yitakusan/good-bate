@@ -38,6 +38,7 @@ from app.scrapers.makeshop import is_makeshop_product_url, parse_makeshop_produc
 from app.scrapers.medicos import is_medicos_product_url, parse_medicos_product_html
 from app.scrapers.miraithings import is_miraithings_url, parse_miraithings_product_html
 from app.scrapers.movic import is_movic_goods_url, parse_movic_goods_html
+from app.scrapers.murket import is_murket_product_url, parse_murket_product_html
 from app.scrapers.page_status import (
     ELEMENTS_HINT,
     PASTE_HINT,
@@ -76,6 +77,7 @@ from app.scrapers.product_links import (
     shop_host,
 )
 from app.scrapers.release_text import today_jst
+from app.scrapers.skiyaki import is_skiyaki_product_url, parse_skiyaki_product_html
 from app.scrapers.sofmap import is_sofmap_product_url, parse_sofmap_product_html
 from app.scrapers.storesjp import (
     ITEM_OPTIONS_ATTR,
@@ -122,6 +124,8 @@ _PARSERS: tuple[tuple[Callable[[str], bool], Parser], ...] = (
     (is_amnibus_product_url, parse_amnibus_product_html),
     (is_edith_product_url, parse_edith_product_html),
     (is_aniplex_product_url, parse_aniplex_product_html),
+    (is_murket_product_url, parse_murket_product_html),
+    (is_skiyaki_product_url, parse_skiyaki_product_html),
     (is_1999_url, parse_1999_html),
     (is_stores_url, parse_stores_product_html),
     (is_zozo_url, parse_zozo_product_html),

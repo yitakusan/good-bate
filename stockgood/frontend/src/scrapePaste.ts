@@ -112,7 +112,14 @@ const PRODUCT_ID_PATHS = [
   /\/products\/([^/]+)/i, // Shopify, EDITH
   /^\/(.+)\.html$/i, // Yahoo!, Aniplex, フェリシモ
 ];
-const PRODUCT_ID_PARAMS = ["sku", "pid", "product_id", "scode", "gcode"];
+// 写法太普通，别的店的 /item/、/product/ 后面可能不是商品编号，只对这几家用
+const SHOP_PRODUCT_ID_PATHS: Record<string, RegExp> = {
+  "victor-store.jp": /^\/item\/(\d+)/i,
+  "team-ec.jp": /^\/product\/(\d+)/i, // 编号后面的品名可有可无
+  "official-goods-store.jp": /\/product\/detail\/([\w-]+)/i,
+  "zutomayomart.net": /\/product\/detail\/([\w-]+)/i,
+};
+const PRODUCT_ID_PARAMS = ["sku", "pid", "product_id", "scode", "gcode", "ItmID"];
 // 链接里指定款式的参数：Shopify, ZOZO
 const STYLE_PARAMS = ["variant", "did"];
 const TRACKING_PARAM_RE = /^(?:utm_|_|fbclid|gclid|yclid|srsltid|ref$|category_page_id$)/i;
@@ -141,7 +148,9 @@ export function scrapeProductMatchKey(product: {
   host = host.endsWith(".stores.jp") ? "stores.jp" : SAME_SHOP[host] ?? host;
   const id =
     PRODUCT_ID_PARAMS.map((key) => url.searchParams.get(key)).find(Boolean) ??
-    PRODUCT_ID_PATHS.map((pattern) => url.pathname.match(pattern)?.[1]).find(Boolean);
+    [SHOP_PRODUCT_ID_PATHS[host], ...PRODUCT_ID_PATHS]
+      .map((pattern) => pattern && url.pathname.match(pattern)?.[1])
+      .find(Boolean);
   if (id) return `${host}#${id}`.toLowerCase();
   const query = [...url.searchParams]
     .filter(([key]) => !TRACKING_PARAM_RE.test(key))

@@ -42,6 +42,12 @@ _PRODUCT_LINKS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("melonbooks.co.jp", re.compile(r"^/detail/detail\.php\?(?:.*&)?product_id=(\d+)")),
     # 分类页也以 .html 结尾（/category/D_WIG.html），商品编号都是条码
     ("dollfie.ec.volks.co.jp", re.compile(r"^/(?:item|category/\w+)/(\d{8,})\.html")),
+    ("victor-store.jp", re.compile(r"^/item/(\d+)(?:[/?]|$)")),
+    # 同一个网站里有很多家店，网址第一段是店：/hkt48/v2/product/detail/HKT1193-001。也有用自己域名的
+    ("official-goods-store.jp", re.compile(r"/product/detail/([\w-]+)")),
+    ("zutomayomart.net", re.compile(r"/product/detail/([\w-]+)")),
+    ("team-ec.jp", re.compile(r"^/product/(\d+)(?:[/?]|$)")),
+    ("dolk.jp", re.compile(r"^/portal/itemDetail/?\?(?:.*&)?ItmID=(\d+)", re.I)),
     ("", re.compile(r"/shop/g/g([^/?#]+)")),  # ecbeing
     ("", re.compile(r"/(?:view/item|shopdetail)/(\d{6,})", re.I)),  # MakeShop
     ("", re.compile(r"/products/detail(?:/|\.php\?product_id=)(\w[\w-]*)")),  # EC-CUBE
@@ -90,7 +96,7 @@ _SHOPIFY_RE = re.compile(r"/products/(?!(?:detail|list|title)/?$)([^/.]+)/?$")
 _SHOPIFY_COLLECTION_RE = re.compile(r"/collections/[^/]+(?=/products/)")
 # Shopify 给搜索结果和推荐位的链接加的来源记号，每次打开都不一样
 _SHOPIFY_TRACKING_RE = re.compile(r"_(?:pos|sid|ss|psq|v|fid|fids)|pr_\w+")
-_ID_PARAMS = ("sku", "pid", "scode", "gcode", "product_id")
+_ID_PARAMS = ("sku", "pid", "scode", "gcode", "product_id", "itmid")
 _MAKESHOP_RE = re.compile(r"/(view/item|shopdetail)/(\d{6,})", re.I)
 # 这几家的注文履歴里是 /shopdetail/{id}/，商品页也统一成这种，同一商品才对得上
 _SHOPDETAIL_HOSTS = ("store-gk.com", "the-chara.com", "shop.twincre.com")
