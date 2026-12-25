@@ -28,6 +28,7 @@ from app.scrapers.aniplex import (
 )
 from app.scrapers.asobistore import is_asobi_url, parse_asobi_product_html
 from app.scrapers.curl_fetch import fetch_with_curl
+from app.scrapers.ecbeing import is_ecbeing_goods_html, parse_ecbeing_page
 from app.scrapers.edith import is_edith_product_url, parse_edith_product_html
 from app.scrapers.futureshop import is_futureshop_product_url, parse_futureshop_page
 from app.scrapers.hobbysearch import is_1999_url, parse_1999_html
@@ -41,7 +42,9 @@ from app.scrapers.page_status import (
     ELEMENTS_HINT,
     PASTE_HINT,
     TRANSLATED_HINT,
+    gone_message,
     is_browser_translated,
+    is_gone_page,
     is_site_address,
     looks_like_order_page,
     no_answer_message,
@@ -212,6 +215,8 @@ def parse_product_page(html: str, page_url: str = "") -> list[Product]:
     if not parse and ITEM_OPTIONS_ATTR in html:
         # 用自有域名的 STORES 店（internetangel.shop），从网址认不出来
         parse = parse_stores_product_html
+    elif not parse and is_ecbeing_goods_html(html):
+        parse = parse_ecbeing_page
     if parse:
         found = parse(html, page_url)
         products = found if isinstance(found, list) else [found] if found else []
@@ -301,6 +306,8 @@ def read_page(html: str, page_url: str = "", *, pasted: bool = False) -> dict[st
             "这看起来是订单页，但没认出是哪家店的格式。"
             "请确认复制的是单笔订单详情页的整页源代码。"
         )
+    if is_gone_page(html):
+        raise ValueError(gone_message(page_url))
     products: list[Product] = []
     if _is_product_page(soup, page_url):
         products = parse_product_page(html, page_url)
