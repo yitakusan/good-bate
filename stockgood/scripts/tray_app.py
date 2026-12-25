@@ -186,6 +186,18 @@ def _start_frontend() -> None:
     _log("frontend started")
 
 
+def _start_customer_link() -> None:
+    """有 customer-link.txt 时，在后台把这台电脑连到服务器上的客户网站。"""
+    if _db_mode() != "production" or not (ROOT / "customer-link.txt").is_file():
+        return
+    subprocess.Popen(
+        [str(PYTHONW if PYTHONW.is_file() else PYTHON), str(ROOT / "scripts" / "customer_link.py")],
+        cwd=str(ROOT),
+        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+    )
+    _log("customer link started")
+
+
 def _ensure_services() -> None:
     _run_backup("start")
     _start_backend()
@@ -195,6 +207,7 @@ def _ensure_services() -> None:
         _log("WARN: backend port not ready")
     if not _wait_port(FRONTEND_PORT, 90):
         _log("WARN: frontend port not ready")
+    _start_customer_link()
 
 
 def _stop_services() -> None:
@@ -203,6 +216,8 @@ def _stop_services() -> None:
         return
     _stopping = True
     _log("stopping services")
+    _kill_port(8013)  # customer_link.py 和它启动的进程
+    _kill_port(8012)
     _kill_port(BACKEND_PORT)
     _kill_port(FRONTEND_PORT)
     time.sleep(1)

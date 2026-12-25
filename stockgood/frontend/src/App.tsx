@@ -1407,7 +1407,8 @@ export default function App() {
     setError("");
     try {
       const chrome = await loadChrome();
-      if (chrome && !tabAllowed(tab, chrome.user?.role)) {
+      if (!chrome) return; // 要先登录，后面的接口都会被拒绝
+      if (!tabAllowed(tab, chrome.user?.role)) {
         goToTab("home");
         return;
       }
@@ -1445,7 +1446,9 @@ export default function App() {
     reportMonth,
   ]);
 
+  const tunnelNeeded = !!meta && !meta.is_shadow && !meta.auth_required;
   useEffect(() => {
+    if (!tunnelNeeded) return;
     let cancelled = false;
     async function pollTunnel() {
       try {
@@ -1463,7 +1466,7 @@ export default function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [tunnelNeeded]);
 
   useEffect(() => {
     if (tab !== "inbound" || !preferredInboundOrderIds.length) return;
@@ -4151,6 +4154,26 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
     else goToTab(key);
   }
 
+  // FEATURE: AUTH — 只有后端设了 STOCKGOOD_AUTH_REQUIRED=true（服务器）才要求员工登录；本机不设就直接进后台。
+  if (
+    meta?.auth_required &&
+    !(authUser?.role === "admin" || authUser?.role === "warehouse" || authUser?.role === "finance") &&
+    !getAdminToken()
+  ) {
+    return (
+      <div className="app staff-login">
+        <AuthPanel
+          title="员工登录"
+          onSuccess={(u) => {
+            setAuthUser(u);
+            void refresh();
+          }}
+        />
+        {authUser && <p className="muted">当前登录的是顾客账号，不能进员工后台。<a href="/me">去我的订单</a></p>}
+      </div>
+    );
+  }
+
   return (
     <div className={tab === "packing" ? "app parcel-mode" : "app"} data-tab={tab}>
       <dialog ref={groceryDialog} className="grocery-dialog" aria-labelledby="grocery-export-title"
@@ -4290,26 +4313,6 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
         </div>
       </header>
 
-      {/* TEMP: 员工登录先关掉。恢复时改回 meta?.auth_required && */}
-      {false &&
-      meta?.auth_required &&
-      !(
-        authUser?.role === "admin" ||
-        authUser?.role === "warehouse" ||
-        authUser?.role === "finance"
-      ) &&
-      !getAdminToken() ? (
-        // FEATURE: AUTH — 员工主界面登录（AuthPanel）
-        <AuthPanel
-          title="员工登录"
-          onSuccess={(u) => {
-            setAuthUser(u);
-            setMessage(`已登录 ${u.email}`);
-            void refresh();
-          }}
-        />
-      ) : null}
-
       {false && meta?.auth_required ? (
         <div className="admin-token-bar panel">
           <label>
@@ -4446,7 +4449,8 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
           ))}
         </div>
         <div className="nav-foot">
-          {meta && !meta.is_shadow && (
+          {meta && !meta.is_shadow && !meta.auth_required && (
+            // FEATURE: TUNNEL — 放在服务器上（要求登录）时有固定网址，不需要隧道，这一块不显示。
             // FEATURE: TUNNEL — Cloudflare 临时隧道开关和顾客申请页链接；docs/CODE_INDEX.md#feature-tunnel
             <div className={`nav-tunnel${tunnel?.running ? " on" : ""}${tunnel?.stale ? " stale" : ""}`}>
               <div className="nav-tunnel-row">
@@ -4460,13 +4464,13 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
                         ? "隧道已断开"
                         : "隧道未开启"}
                 </span>
-                {!tunnel?.running && (
+                {!tunnel?.running && !tunnel?.managed && (
                   <button type="button" disabled={tunnelBusy} title="开启 Cloudflare 临时隧道"
                     onClick={() => void onTunnelStart()}>
                     {tunnelBusy ? "开启中…" : "开启"}
                   </button>
                 )}
-                {(tunnel?.running || tunnel?.stale || tunnel?.url) && (
+                {!tunnel?.managed && (tunnel?.running || tunnel?.stale || tunnel?.url) && (
                   <button type="button" disabled={tunnelBusy} title="关闭隧道" onClick={() => void onTunnelStop()}>
                     {tunnelBusy && tunnel?.running ? "关闭中…" : "关闭"}
                   </button>

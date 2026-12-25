@@ -7,6 +7,9 @@ echo ========================================
 echo   Stockgood one-click stop
 echo ========================================
 echo.
+echo Stopping customer link (ports 8013, 8012)...
+call :kill_port 8013
+call :kill_port 8012
 echo Stopping backend (port 8002)...
 call :kill_port 8002
 echo Stopping frontend (port 5174)...

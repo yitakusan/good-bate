@@ -23,6 +23,7 @@ from app.release_date import map_release_to_expected_ship
 from app.scrapers.biccamera import is_biccamera_blocked_page, is_biccamera_url
 from app.scrapers.hmv import is_hmv_empty_shell, is_hmv_url
 from app.scrapers.jan import extract_jan_from_html, extract_jan_from_shopify_product
+from app.scrapers.public_address import PUBLIC_SITES_ONLY
 from app.scrapers.release_text import extract_release, period_of
 from app.settings import get_settings
 
@@ -306,7 +307,7 @@ async def _fill_ecbeing_goods_images(products: list[dict[str, Any]]) -> int:
         return {}
 
     images: list[str] = [""] * len(pending)
-    async with httpx.AsyncClient(headers=HEADERS) as client:
+    async with httpx.AsyncClient(headers=HEADERS, event_hooks=PUBLIC_SITES_ONLY) as client:
         # movic 串行取图和 JAN（逐个等排队），其它站并发
         for index, product in enumerate(pending):
             url = str(product.get("source_url") or "")
@@ -1614,7 +1615,7 @@ async def _scrape_pasted(html: str, source_url: str) -> dict[str, Any]:
             if not product.get("ip"):
                 product["ip"] = _guess_ip(product.get("name") or "")
 
-        async with httpx.AsyncClient(headers=HEADERS) as client:
+        async with httpx.AsyncClient(headers=HEADERS, event_hooks=PUBLIC_SITES_ONLY) as client:
             async def client_get(url: str) -> str:
                 try:
                     resp = await _fetch(client, url, timeout=12.0)
@@ -2402,7 +2403,7 @@ async def _scrape_link(url: str) -> dict[str, Any]:
     if member_page:
         raise ValueError(member_page)
 
-    async with httpx.AsyncClient(headers=HEADERS) as client:
+    async with httpx.AsyncClient(headers=HEADERS, event_hooks=PUBLIC_SITES_ONLY) as client:
         if is_ufotable_product_url(url):
             products = await scrape_ufotable_product(client, url)
             if products:

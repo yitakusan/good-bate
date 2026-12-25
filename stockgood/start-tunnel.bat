@@ -3,6 +3,13 @@ REM Cloudflare tunnel launcher. Chinese-named wrapper calls this file.
 chcp 65001 >nul
 setlocal EnableExtensions
 cd /d "%~dp0"
+REM This tunnel opens the staff pages too. With customer-link.txt the server already runs a customer-only tunnel.
+if exist "customer-link.txt" (
+    echo The customer site runs on the server. No tunnel is needed on this computer.
+    echo Copy the current link from the bottom of the staff page sidebar.
+    pause
+    exit /b 1
+)
 echo ========================================
 echo   Stockgood Cloudflare Tunnel
 echo ========================================

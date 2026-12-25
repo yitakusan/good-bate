@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     # First-boot admin (only if users table empty)
     bootstrap_admin_email: Optional[str] = None
     bootstrap_admin_password: Optional[str] = None
+    # 对外只开客户端（下单页和「我的订单」），员工页面和接口一律 404。给接隧道的进程用。
+    public_only: bool = False
+    # 隧道由系统服务管理时，填它的日志文件。员工页只显示网址，不能开关。
+    tunnel_log: Optional[Path] = None
     # Serve built SPA from this directory when set (Docker / production)
     static_dir: Optional[Path] = None
     # SMTP notifications (optional)
@@ -85,9 +89,9 @@ class Settings(BaseSettings):
                 return False
         return value
 
-    @field_validator("database_path", mode="before")
+    @field_validator("database_path", "tunnel_log", mode="before")
     @classmethod
-    def empty_database_path_as_none(cls, value: object) -> object:
+    def empty_path_as_none(cls, value: object) -> object:
         if value is None:
             return None
         if isinstance(value, str) and not value.strip():

@@ -1,0 +1,21 @@
+# 客户网站：下单页的网页，接口转给店主电脑。
+[Unit]
+Description=Stockgood customer site
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/env node /srv/stockgood/customer-site.mjs
+Restart=on-failure
+RestartSec=5
+MemoryMax=200M
+MemorySwapMax=0
+CPUQuota=30%
+User=stockgood-web
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+
+[Install]
+WantedBy=multi-user.target

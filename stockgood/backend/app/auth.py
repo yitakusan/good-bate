@@ -65,7 +65,7 @@ def user_count() -> int:
 
 def auth_required() -> bool:
     settings = get_settings()
-    if settings.auth_required is True:
+    if settings.auth_required is True or settings.public_only:
         return True
     # TEMP: 员工登录先关掉。有员工账号时也不再自动要求登录。
     # 测试或 Docker 仍可设 STOCKGOOD_AUTH_REQUIRED=true。

@@ -13,9 +13,13 @@ frontend/dist/
 .env
 .env.production
 logs/
+customer-link.txt
 # 原始订单页 / 临时排查文件, 可能含个人信息
 backend/_user_*.html
 backend/_*_raw.html
 backend/_*_inspect.txt
 backend/_tmp_*.py
 backend/data/_fee*_inspect.txt
+# 更新前的备份里有正式数据库
+_backup-*/
+_update-*/

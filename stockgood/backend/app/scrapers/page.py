@@ -77,6 +77,7 @@ from app.scrapers.product_links import (
     product_id_in_link,
     shop_host,
 )
+from app.scrapers.public_address import PUBLIC_SITES_ONLY
 from app.scrapers.release_text import today_jst
 from app.scrapers.skiyaki import is_skiyaki_product_url, parse_skiyaki_product_html
 from app.scrapers.sofmap import is_sofmap_product_url, parse_sofmap_product_html
@@ -371,7 +372,7 @@ async def read_whole_page(
 async def read_pasted_page(html: str, page_url: str = "") -> dict[str, Any]:
     """粘贴的源代码 → 抓取结果。"""
     page_url = page_url or _page_url_from_html(html)
-    async with httpx.AsyncClient(headers=HEADERS) as client:
+    async with httpx.AsyncClient(headers=HEADERS, event_hooks=PUBLIC_SITES_ONLY) as client:
         if (
             "cdn.shopify.com" in html
             and is_site_address(page_url)
