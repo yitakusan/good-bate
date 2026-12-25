@@ -134,7 +134,7 @@ SQLite：生产 `backend/data/stockgood.sqlite`，影子库 `backend/data/stockg
 
 已知未接线（代码存在、前端未调用；**不是必须立刻补上的 bug**）：
 
-- `POST /api/auth/change-password`（规范第 8 节待实现；现码仍为旧定金流程）
+- `POST /api/auth/change-password`（规范第 8 节待实现）
 - `GET /api/order-requests/{request_id}`（员工列表多用列表接口）
 - `POST /api/shipments` 通用建单（进库 UI 走 `POST /api/orders/{id}/inbound`）
 

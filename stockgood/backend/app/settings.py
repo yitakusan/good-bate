@@ -45,8 +45,6 @@ class Settings(BaseSettings):
     smtp_from: Optional[str] = None
     smtp_use_tls: bool = True
     notify_enabled: bool = True
-    # Deposit rate for customer apply (0.3 = 30%); finance gateway later
-    deposit_rate: float = 0.3
     # Env STOCKGOOD_DATABASE_PATH: tests point at a temp sqlite so they never
     # touch production or the shared shadow file. Empty/unset → db_mode path.
     database_path: Optional[Path] = None

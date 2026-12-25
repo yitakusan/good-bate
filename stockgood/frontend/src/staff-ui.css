@@ -439,9 +439,7 @@
 .app .toolbar select,
 .app .form-grid input,
 .app .form-grid select,
-.app .form-grid textarea,
-.app .scrape-bar input,
-.app .scrape-bar textarea {
+.app .form-grid textarea {
   border: 1px solid var(--line-strong);
   border-radius: 8px;
   background: var(--bg-row);
@@ -2318,7 +2316,6 @@
 }
 
 .app .badge.request-submitted { background: #f8ddd4; color: #93331f; }
-.app .badge.request-pending_payment { background: #f5e6c9; color: #7c4c08; }
 .app .badge.request-ordered { background: #d5ebdb; color: #195c3b; }
 
 .app .request-card:is(.is-ordered, .is-rejected) {

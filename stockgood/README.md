@@ -8,7 +8,7 @@
 
 **目标**：单团队长期运营；员工 + 客户账号；**不做**多租户 / 自动下单。当前约 **v0.9.4**。
 
-客户侧产品死规定见 [`docs/client-product-rules.md`](docs/client-product-rules.md)（入口、定金、双编号、`/me` 职责、已拍板细节与明确推迟项）。个人主页相关新能力（改昵称/密码、凭证上传、员工二次确认、未登录不可看单等）**已写入规范第 8 节待办，暂不开发**。
+客户侧产品死规定见 [`docs/client-product-rules.md`](docs/client-product-rules.md)（入口、双编号、`/me` 职责、已拍板细节与明确推迟项）。个人主页相关新能力（改昵称/密码）**已写入规范第 8 节待办，暂不开发**。
 
 ### 已落地
 
@@ -16,13 +16,13 @@
 |---|---|
 | 部署 | Docker Compose、Nginx、备份脚本；见 [`docs/deploy.md`](docs/deploy.md) |
 | 账号 | Cookie 登录；角色 `admin` / `warehouse` / `finance` / `customer`；客户门户 `/me` |
-| 申请 | 须登录；「待付定金」（商品金额 30%）→ 确认付款后才变为「已提交」 |
+| 申请 | 须登录；贴链接、填数量、提交，直接进员工的「申请单」。没有定金 |
 | 双编号 | 全站 `SG-0001…`（后台台账/统计）+ 账户 `SGuid-0001…`（用户端只显示账户流水） |
 | 统计 | 后台「统计」Tab：日/月单量、热门链接、花费用户、商品 IP |
 
 ### 明确未做
 
-- 自动下单 / 付款对接（对接前：客户凭证 + 员工二次确认，见规范；代码待个人主页迭代）
+- 自动下单 / 付款对接
 - 多租户 SaaS
 - 真实支付网关
 - 详见 [`docs/client-product-rules.md`](docs/client-product-rules.md) 第 7–8 节
@@ -133,7 +133,7 @@ deploy/            Docker / systemd
 | 员工主界面 | 多个 Tab | `frontend/src/App.tsx` | 见各 FEATURE |
 | 登录框 | AUTH | `frontend/src/AuthPanel.tsx` | `login`, `registerCustomer` |
 | 订单申请 `/apply` | ORDER_REQUEST | `frontend/src/ApplyPage.tsx` | `publicScrapeUrl`, `createOrderRequest` |
-| 客户门户 `/me` | CUSTOMER_PORTAL | `frontend/src/MePage.tsx` | `fetchMyOrderRequests`, `confirmDeposit` |
+| 客户门户 `/me` | CUSTOMER_PORTAL | `frontend/src/MePage.tsx` | `fetchMyOrderRequests` |
 | 路由分流 | SHARED | `frontend/src/main.tsx` | — |
 
 ### 前端 API 索引
@@ -299,7 +299,7 @@ npm install
 ### 账号与服务器部署
 
 - **本地默认**：无员工账号、未强制 `STOCKGOOD_AUTH_REQUIRED` 时，员工 API 仍可无登录使用。
-- **登录**：员工在管理页登录（角色 `admin` / `warehouse` / `finance`）；客户 `/me` 注册/登录；申请 `/apply` **须登录**，提交后为「待付定金」，确认付款后才「已提交」。
+- **登录**：员工在管理页登录（角色 `admin` / `warehouse` / `finance`）；客户 `/me` 注册/登录；申请 `/apply` **须登录**，提交后直接进员工的「申请单」。
 - **服务器**：见 [`docs/deploy.md`](docs/deploy.md)（Docker Compose + Nginx + 日备）。首启用 `STOCKGOOD_BOOTSTRAP_ADMIN_EMAIL` / `PASSWORD` 创建管理员。
 
 ## 使用流程

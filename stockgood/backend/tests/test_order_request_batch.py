@@ -60,13 +60,42 @@ class OrderRequestBatchTests(IsolatedDbTestCase):
         self.assertEqual([row["name"] for row in created], [f"商品 {n}" for n in range(1, 26)])
         self.assertEqual(len({row["request_code"] for row in created}), 25)
         self.assertEqual(len({row["account_order_no"] for row in created}), 25)
-        self.assertEqual({row["status"] for row in created}, {"pending_payment"})
-        self.assertEqual(created[0]["deposit_amount"], 300.3)
+        self.assertEqual({row["status"] for row in created}, {"submitted"})
         self.assertEqual(len(self._mine()), 25)
+
+    def test_goes_straight_to_staff_with_the_customer_name(self) -> None:
+        self._login()
+        res = self._submit([_item(1, qty=3), _item(2, unit_cost=None)])
+        self.assertEqual(res.status_code, 200, res.text)
+        rows = self.client.get("/api/order-requests?status=submitted").json()
+        self.assertEqual(
+            [(row["name"], row["qty"], row["unit_cost"], row["customer_name"]) for row in rows],
+            [("商品 2", 1, None, "Cust"), ("商品 1", 3, 1001, "Cust")],
+        )
+        res = self.client.post(
+            f"/api/order-requests/{rows[0]['id']}/confirm-ordered",
+            json={"shop_order_ref": "A-1", "create_stock_order": True},
+        )
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()["status"], "ordered")
+
+    def test_customers_only_see_their_own_orders(self) -> None:
+        self._login()
+        code = self._submit([_item(1)]).json()[0]["request_code"]
+        create_user(email="other@example.com", password="password1", role="customer")
+        self.client.post(
+            "/api/auth/login", json={"email": "other@example.com", "password": "password1"}
+        )
+        self.assertEqual(self._mine(), [])
+        self.client.cookies.clear()
+        self.assertEqual(self.client.get("/api/me/order-requests").status_code, 401)
+        for path in ("", f"/{code}"):
+            res = self.client.get(f"/api/public/order-requests{path}")
+            self.assertIn(res.status_code, (404, 405), path)
 
     def test_one_bad_product_creates_nothing(self) -> None:
         self._login()
-        res = self._submit([_item(1), _item(2, unit_cost=None), _item(3)])
+        res = self._submit([_item(1), _item(2, unit_cost=-1), _item(3)])
         self.assertEqual(res.status_code, 400, res.text)
         self.assertEqual(self._mine(), [])
 
@@ -77,7 +106,7 @@ class OrderRequestBatchTests(IsolatedDbTestCase):
         self.assertEqual(res.status_code, 200, res.text)
         self.assertEqual(
             [(call.args[0]["name"], call.args[1]) for call in notify.call_args_list],
-            [("商品 1", "pending_payment"), ("商品 2", "pending_payment")],
+            [("商品 1", "submitted"), ("商品 2", "submitted")],
         )
 
     def test_requires_login_and_a_reasonable_size(self) -> None:

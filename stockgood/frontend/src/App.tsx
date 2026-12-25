@@ -105,7 +105,6 @@ import {
   scrapeUrl,
   setAdminToken,
   setUserActive,
-  staffConfirmDeposit,
   undoActionLog,
   updateItem,
   updateOrder,
@@ -251,7 +250,6 @@ function tabAllowed(key: Tab, role: string | undefined): boolean {
   return true;
 }
 const REQUEST_STATUS_LABEL: Record<OrderRequestStatus, string> = {
-  pending_payment: "待付定金",
   submitted: "已提交",
   ordered: "已下单",
   rejected: "已拒绝",
@@ -4137,7 +4135,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
   ].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)).slice(0, 80) : [];
 
   /** 看全部时把要处理的放前面, 各组里保持后端的新旧顺序. */
-  const REQUEST_ORDER: OrderRequestStatus[] = ["submitted", "pending_payment", "ordered", "rejected"];
+  const REQUEST_ORDER: OrderRequestStatus[] = ["submitted", "ordered", "rejected"];
   const sortedRequests = orderRequests.slice().sort((a, b) =>
     REQUEST_ORDER.indexOf(a.status) - REQUEST_ORDER.indexOf(b.status));
 
@@ -4956,7 +4954,9 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
                 <dl className="stat-row">
                   <div><dt>顾客申请</dt><dd><b className="num">{applyReport.order_count}</b> 单</dd></div>
                   <div><dt>商品金额</dt><dd><b className="num">{moneyText(applyReport.goods_jpy, "0")}</b> 日元</dd></div>
-                  <div><dt>定金</dt><dd><b className="num">{moneyText(applyReport.deposit_jpy, "0")}</b> 日元</dd></div>
+                  {applyReport.deposit_jpy > 0 && (
+                    <div><dt>已收定金</dt><dd><b className="num">{moneyText(applyReport.deposit_jpy, "0")}</b> 日元</dd></div>
+                  )}
                   {Object.entries(applyReport.by_status).map(([k, v]) => (
                     <div key={k}><dt>{STAFF_REQUEST_LABEL[k as OrderRequestStatus] || k}</dt><dd><b className="num">{v}</b> 单</dd></div>
                   ))}
@@ -5020,7 +5020,7 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
       {/* ============================================================
           FEATURE: ORDER_REQUEST
           [功能] 员工确认 / 拒绝顾客申请
-          [前端 API] fetchOrderRequests / confirmOrderRequest / rejectOrderRequest / staffConfirmDeposit
+          [前端 API] fetchOrderRequests / confirmOrderRequest / rejectOrderRequest
           [后端] /api/order-requests*
           [代码索引] docs/CODE_INDEX.md#feature-order_request
           ============================================================ */}
@@ -5029,7 +5029,6 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
           {([
             ["", "全部"],
             ["submitted", "等你下单"],
-            ["pending_payment", "待付定金"],
             ["ordered", "已下单"],
             ["rejected", "已拒绝"],
           ] as const).map(([value, label]) => (
@@ -5070,13 +5069,12 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
                     </h2>
                     <p className="request-facts">
                       <span><b>{req.qty}</b> 件</span>
-                      {req.unit_cost != null && <span>单价 {moneyText(req.unit_cost)} 日元</span>}
+                      <span>{req.unit_cost != null ? `单价 ${moneyText(req.unit_cost)} 日元` : "没标价"}</span>
                       {req.shop && <span>{req.shop}</span>}
-                      {req.deposit_amount != null && (
-                        <span>定金 {moneyText(req.deposit_amount)} 日元（{Math.round((req.deposit_rate ?? 0.3) * 100)}%）</span>
-                      )}
+                      {req.deposit_paid_at && <span>已付定金 {moneyText(req.deposit_amount)} 日元</span>}
                     </p>
                     <p className="request-meta">
+                      {req.customer_name ? <span>顾客 {req.customer_name}</span> : null}
                       <span>{req.account_order_no || req.request_code}（全站 {req.request_code}）</span>
                       {req.contact ? <span>顾客 ID：{req.contact}</span> : null}
                       {req.payment_ref ? <span>支付单号 {req.payment_ref}</span> : null}
@@ -5091,25 +5089,6 @@ function retailerCartCopyText(cart: RetailerCartShopCart): string {
                     {STAFF_REQUEST_LABEL[req.status]}
                   </span>
                 </div>
-                {req.status === "pending_payment" ? (
-                  <div className="request-actions">
-                    <span className="muted">核对收到定金后再确认，确认后这单进入「等你下单」。</span>
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={() => {
-                        void staffConfirmDeposit(req.id)
-                          .then(() => {
-                            setMessage(`已确认定金 ${req.request_code}`);
-                            return loadOrderRequests();
-                          })
-                          .catch((err) => setError(errorText(err)));
-                      }}
-                    >
-                      确认定金已付
-                    </button>
-                  </div>
-                ) : null}
                 {req.status === "submitted" ? (
                   <div className="request-actions">
                     <label>

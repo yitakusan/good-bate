@@ -74,7 +74,6 @@ export interface AppMeta {
   auth_required?: boolean;
   version?: string;
   user?: AuthUser | null;
-  deposit_rate?: number;
 }
 
 export type UserRole = UserOut["role"];
@@ -264,10 +263,9 @@ export function fetchMe() {
 
 // ============================================================
 // FEATURE: CUSTOMER_PORTAL
-// [API函数] fetchMyOrderRequests / confirmDeposit
-// [调用页面] MePage.tsx（ApplyPage 也调用 confirmDeposit）
+// [API函数] fetchMyOrderRequests
+// [调用页面] MePage.tsx
 // [后端接口] GET /api/me/order-requests
-//            POST /api/me/order-requests/{code}/confirm-deposit
 // [代码索引] docs/CODE_INDEX.md#feature-customer_portal
 // ============================================================
 export function fetchMyOrderRequests(status?: string) {
@@ -275,34 +273,6 @@ export function fetchMyOrderRequests(status?: string) {
   if (status) qs.set("status", status);
   const suffix = qs.toString() ? `?${qs}` : "";
   return request<OrderRequestPublic[]>(`/api/me/order-requests${suffix}`);
-}
-
-export function confirmDeposit(code: string, payment_ref = "") {
-  return request<OrderRequestPublic>(
-    `/api/me/order-requests/${encodeURIComponent(code)}/confirm-deposit`,
-    {
-      method: "POST",
-      body: JSON.stringify({ payment_ref }),
-    },
-  );
-}
-
-// ============================================================
-// FEATURE: ORDER_REQUEST
-// [API函数] staffConfirmDeposit / createOrderRequests / fetchPublicOrderRequests /
-//   fetchOrderRequestByCode / fetchOrderRequests / confirmOrderRequest / rejectOrderRequest
-// [调用页面] App.tsx 申请单 Tab；ApplyPage.tsx（公开提交）
-// [说明] fetchOrderRequestByCode 前端页面未调用（仅封装）
-// [代码索引] docs/CODE_INDEX.md#feature-order_request
-// ============================================================
-export function staffConfirmDeposit(requestId: number, payment_ref = "") {
-  return request<OrderRequest>(
-    `/api/order-requests/${requestId}/confirm-deposit`,
-    {
-      method: "POST",
-      body: JSON.stringify({ payment_ref }),
-    },
-  );
 }
 
 // ============================================================
@@ -579,17 +549,6 @@ export function createOrderRequests(items: OrderRequestCreate[]) {
     method: "POST",
     body: JSON.stringify({ items }),
   });
-}
-
-export function fetchPublicOrderRequests(status?: string) {
-  const qs = status ? `?status=${encodeURIComponent(status)}` : "";
-  return request<OrderRequestPublic[]>(`/api/public/order-requests${qs}`);
-}
-
-export function fetchOrderRequestByCode(code: string) {
-  return request<OrderRequestPublic>(
-    `/api/public/order-requests/${encodeURIComponent(code.trim())}`,
-  );
 }
 
 export function fetchOrderRequests(status?: string) {

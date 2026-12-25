@@ -70,7 +70,7 @@ def send_email(to_addr: str, subject: str, body: str) -> bool:
 
 
 def notify_order_request_status(row: dict[str, Any], event: str) -> None:
-    """event: pending_payment | ordered | rejected | submitted"""
+    """event: submitted | ordered | rejected"""
     to_addr = _recipient_for_request(row)
     if not to_addr:
         return
@@ -89,16 +89,10 @@ def notify_order_request_status(row: dict[str, Any], event: str) -> None:
             f"您好，您的申请 {code}（{name}）已被拒绝。\n"
             f"原因：{row.get('reject_reason') or '—'}\n"
         )
-    elif event == "pending_payment":
-        subject = f"[Stockgood] 申请 {code} 待付定金"
-        body = (
-            f"您好，申请 {code}（{name}）已创建，请支付 30% 定金后才会正式提交。\n"
-            f"定金金额（JPY）：{row.get('deposit_amount') if row.get('deposit_amount') is not None else '—'}\n"
-        )
     elif event == "submitted":
         subject = f"[Stockgood] 申请 {code} 已提交"
         body = (
-            f"您好，申请 {code}（{name}）定金已确认，订单已提交，请等待处理。\n"
+            f"您好，申请 {code}（{name}）已提交，请等待处理。\n"
         )
     else:
         return

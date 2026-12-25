@@ -40,10 +40,6 @@ export interface CreateUserIn {
   display_name?: string;
 }
 
-export interface DepositConfirmIn {
-  payment_ref?: string;
-}
-
 export interface FinanceMonthBucket {
   goods_jpy: number;
   shipping_jpy: number;
@@ -291,7 +287,7 @@ export interface OrderRequestOut {
   id: number;
   request_code: string;
   account_order_no: string;
-  status: "pending_payment" | "submitted" | "ordered" | "rejected";
+  status: "submitted" | "ordered" | "rejected";
   name: string;
   shop: string;
   unit_cost: number | null;
@@ -308,6 +304,7 @@ export interface OrderRequestOut {
   reject_reason: string;
   stock_order_id: number | null;
   user_id: number | null;
+  customer_name: string;
   deposit_rate: number | null;
   deposit_amount: number | null;
   deposit_paid_at: string | null;
@@ -319,7 +316,7 @@ export interface OrderRequestOut {
 export interface OrderRequestPublicOut {
   request_code: string;
   account_order_no: string;
-  status: "pending_payment" | "submitted" | "ordered" | "rejected";
+  status: "submitted" | "ordered" | "rejected";
   name: string;
   shop: string;
   unit_cost: number | null;
@@ -334,10 +331,6 @@ export interface OrderRequestPublicOut {
   created_at: string;
   updated_at: string;
   status_label: string;
-  deposit_rate: number | null;
-  deposit_amount: number | null;
-  deposit_paid_at: string | null;
-  payment_ref: string;
 }
 
 export interface OrderRequestReject {

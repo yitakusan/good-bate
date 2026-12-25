@@ -654,9 +654,7 @@ class SetActiveIn(BaseModel):
 
 # --- Customer order requests (C-end apply) ---
 
-OrderRequestStatus = Literal["pending_payment", "submitted", "ordered", "rejected"]
-
-DEPOSIT_RATE_DEFAULT = 0.3
+OrderRequestStatus = Literal["submitted", "ordered", "rejected"]
 
 
 # ============================================================
@@ -693,12 +691,6 @@ class OrderRequestReject(BaseModel):
     reject_reason: str = Field(min_length=1)
 
 
-class DepositConfirmIn(BaseModel):
-    """Mark 30% deposit paid (stub until finance system webhook)."""
-
-    payment_ref: str = ""
-
-
 class OrderRequestOut(BaseModel):
     id: int
     request_code: str
@@ -720,6 +712,8 @@ class OrderRequestOut(BaseModel):
     reject_reason: str = ""
     stock_order_id: Optional[int] = None
     user_id: Optional[int] = None
+    customer_name: str = ""
+    # 只有 0.20.0 以前收过定金的旧申请才有值
     deposit_rate: Optional[float] = None
     deposit_amount: Optional[float] = None
     deposit_paid_at: Optional[str] = None
@@ -748,7 +742,3 @@ class OrderRequestPublicOut(BaseModel):
     created_at: str
     updated_at: str
     status_label: str = ""
-    deposit_rate: Optional[float] = None
-    deposit_amount: Optional[float] = None
-    deposit_paid_at: Optional[str] = None
-    payment_ref: str = ""
