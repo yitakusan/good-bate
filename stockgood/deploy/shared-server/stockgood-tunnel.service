@@ -2,8 +2,8 @@
 [Unit]
 Description=Stockgood temporary Cloudflare tunnel
 After=network-online.target stockgood-site.service
-Wants=network-online.target
-Requires=stockgood-site.service
+# 用 Wants：Requires 会在更新网站时把隧道一起重启，网址就变了
+Wants=network-online.target stockgood-site.service
 
 [Service]
 ExecStart=/srv/stockgood/bin/cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8012
