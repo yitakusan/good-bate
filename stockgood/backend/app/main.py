@@ -9,7 +9,8 @@ from urllib.parse import quote
 
 from fastapi import BackgroundTasks, Cookie, Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -83,6 +84,7 @@ from app.models import (
     WarehouseOut,
 )
 from app.notifications import notify_order_request_status
+from app.public_only import is_customer_request
 from app.rate_limit import rate_limit
 from app.scrapers.preview import scrape_html_document, scrape_url
 from app.services.product_catalog import apply_catalog
@@ -101,7 +103,7 @@ from app.settings import get_settings
 from app.tunnel_status import get_tunnel_status, start_tunnel, stop_tunnel
 
 ITEM_IMAGES_DIR = DATA_DIR / "item_images"
-APP_VERSION = "0.20.0"
+APP_VERSION = "0.20.1"
 
 # ============================================================
 # SHARED MODULE
@@ -159,6 +161,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# 服务器出口带宽小，网页文件压缩后约为原来的三成
+app.add_middleware(GZipMiddleware, minimum_size=1000)
+
 ITEM_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
 app.mount(
     "/media/item_images",
@@ -199,6 +204,18 @@ async def bind_warehouse(request: Request, call_next):
     finally:
         if token is not None:
             reset_current_warehouse_id(token)
+
+
+@app.middleware("http")
+async def customer_pages_only(request: Request, call_next):
+    """STOCKGOOD_PUBLIC_ONLY=true 时只回答下单页要用的网址，其余当作不存在。"""
+    if get_settings().public_only:
+        path = request.scope["path"]
+        if request.method == "GET" and path == "/":
+            return RedirectResponse("/apply")
+        if not is_customer_request(request.method, path):
+            return JSONResponse({"detail": "not found"}, status_code=404)
+    return await call_next(request)
 
 
 # ============================================================
@@ -278,7 +295,9 @@ def meta(
 
 
 @app.post("/api/auth/login", response_model=UserOut, tags=["账号"], summary="登录")
-def auth_login(payload: LoginIn, response: Response) -> dict:
+def auth_login(payload: LoginIn, request: Request, response: Response) -> dict:
+    # 放到公网后防止反复试密码；按 IP 计
+    rate_limit(request, limit=10, window=60.0)
     row = get_user_by_email(payload.email)
     if not row or not verify_password(payload.password, row.get("_password_hash") or ""):
         raise HTTPException(status_code=401, detail="invalid email or password")
@@ -308,7 +327,10 @@ def auth_me(user: Optional[dict] = Depends(get_optional_user)) -> Optional[dict]
     tags=["账号"],
     summary="客户自助注册",
 )
-def auth_register(payload: RegisterCustomerIn, response: Response) -> dict:
+def auth_register(
+    payload: RegisterCustomerIn, request: Request, response: Response
+) -> dict:
+    rate_limit(request, limit=10, window=60.0)
     user = create_user(
         email=payload.email,
         password=payload.password,
@@ -1614,6 +1636,18 @@ def undo_action_log(
     return action_log_svc.undo(log_id)
 
 
+def _spa_file(root: Path, full_path: str) -> Optional[Path]:
+    """打包目录里的文件；不存在或在目录外就是 None。
+
+    网址里的 ../（也可能写成 %2e%2e）或开头的 / 会指到目录外，
+    不挡住的话，不登录就能下载数据库和系统文件。
+    """
+    if not full_path or "\0" in full_path:
+        return None
+    target = (root / full_path).resolve()
+    return target if target.is_relative_to(root) and target.is_file() else None
+
+
 def _mount_spa() -> None:
     settings = get_settings()
     static_dir = settings.static_dir
@@ -1624,7 +1658,7 @@ def _mount_spa() -> None:
             static_dir = candidate
     if not static_dir or not Path(static_dir).is_dir():
         return
-    root = Path(static_dir)
+    root = Path(static_dir).resolve()
     assets = root / "assets"
     if assets.is_dir():
         app.mount("/assets", StaticFiles(directory=str(assets)), name="spa_assets")
@@ -1633,8 +1667,8 @@ def _mount_spa() -> None:
     def spa_fallback(full_path: str) -> FileResponse:
         if full_path.startswith("api/") or full_path.startswith("media/"):
             raise HTTPException(status_code=404)
-        target = root / full_path
-        if full_path and target.is_file():
+        target = _spa_file(root, full_path)
+        if target:
             return FileResponse(target)
         index = root / "index.html"
         if not index.is_file():

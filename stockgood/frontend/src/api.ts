@@ -144,6 +144,8 @@ export interface TunnelStatus {
   running: boolean;
   url: string;
   stale: boolean;
+  /** 服务器上由系统服务开着，页面里只看网址，不能开关 */
+  managed?: boolean;
 }
 
 export type ActionLog = ActionLogOut;

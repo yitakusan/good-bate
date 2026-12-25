@@ -27,6 +27,7 @@ from app.scrapers.preview import (
     _product_dict,
 )
 from app.scrapers.product_links import shop_host
+from app.scrapers.public_address import PUBLIC_SITES_ONLY
 from app.scrapers.styles import is_written
 
 SHOP = "shop.yostar.co.jp"
@@ -498,7 +499,7 @@ async def scrape_yostar_product(url: str) -> list[dict[str, Any]]:
         "Referer": f"{base}/products/detail/{pid}",
     }
     async with httpx.AsyncClient(
-        headers=headers, follow_redirects=True, timeout=30.0
+        headers=headers, follow_redirects=True, timeout=30.0, event_hooks=PUBLIC_SITES_ONLY
     ) as client:
         try:
             resp = await client.post(base + API_PRODUCT_DETAIL, json={"product_id": pid})

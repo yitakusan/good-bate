@@ -1,0 +1,28 @@
+# Cloudflare 临时隧道。每次重启网址都会变，新网址显示在员工后台的侧栏底部。
+[Unit]
+Description=Stockgood temporary Cloudflare tunnel (customer pages only)
+After=network-online.target stockgood-public.service
+Wants=network-online.target
+Requires=stockgood-public.service
+
+[Service]
+ExecStart=/srv/stockgood/bin/cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8012
+StandardOutput=append:/srv/stockgood/app/logs/tunnel.log
+StandardError=append:/srv/stockgood/app/logs/tunnel.log
+# 停掉后清空日志，员工页就不会再显示旧网址
+ExecStopPost=/usr/bin/truncate -s 0 /srv/stockgood/app/logs/tunnel.log
+Restart=on-failure
+RestartSec=30
+MemoryMax=200M
+MemorySwapMax=0
+CPUQuota=30%
+User=stockgood
+Group=stockgood
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/srv/stockgood/app/backend/data /srv/stockgood/app/logs
+
+[Install]
+WantedBy=multi-user.target

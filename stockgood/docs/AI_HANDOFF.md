@@ -1,6 +1,6 @@
 # Stockgood AI Handoff
 
-新会话的第一份地图. 原地图日期: 2026-10-14. 正式版: **0.20.0**; 较新修改以 `docs/CHANGELOG_AI.md` 和实际代码为准.
+新会话的第一份地图. 原地图日期: 2026-10-14. 正式版: **0.20.1**; 较新修改以 `docs/CHANGELOG_AI.md` 和实际代码为准.
 
 本文件只记决策和路径. 细节以 `docs/CODE_INDEX.md` 的单个 FEATURE 为准, 原因以 `docs/CHANGELOG_AI.md` 为准. 不要把这里的摘要当成比代码更新的事实.
 
@@ -29,7 +29,7 @@ Effort 规则在 `AGENTS.md`. 单 FEATURE 常规改动用 Medium 或 High. 不�
 
 | 项 | 值 |
 |---|---|
-| 版本 | `0.20.0`, 落点: `VERSION`, `backend/app/main.py` 的 `APP_VERSION`, `frontend/package.json` |
+| 版本 | `0.20.1`, 落点: `VERSION`, `backend/app/main.py` 的 `APP_VERSION`, `frontend/package.json` |
 | 分包测试 | http://127.0.0.1:8017/packing , 专用影子库 `backend/data/stockgood.parcels-trial.sqlite` , 沿用该地址上的浏览器草稿 |
 | 界面 | http://localhost:5174 |
 | API | http://localhost:8002 , 文档 http://localhost:8002/docs |
@@ -119,7 +119,7 @@ cd backend
 
 | FEATURE | 入口 | 前端 | API | 后端 |
 |---|---|---|---|---|
-| AUTH | 员工登录已短路; `/apply` `/me` 仍登录 | `AuthPanel.tsx`, `App.tsx`, `ApplyPage.tsx`, `MePage.tsx` | `/api/auth/login` `logout` `me` `register`. `change-password` 仅后端 | `auth.py`, `auth_context.py`, `admin_auth.py`. 表 `users` `sessions` |
+| AUTH | 员工登录默认关, 设 `STOCKGOOD_AUTH_REQUIRED=true` 才出现; `/apply` `/me` 仍登录 | `AuthPanel.tsx`, `App.tsx`, `ApplyPage.tsx`, `MePage.tsx` | `/api/auth/login` `logout` `me` `register`. `change-password` 仅后端 | `auth.py`, `auth_context.py`, `admin_auth.py`. 表 `users` `sessions` |
 | USER_MANAGEMENT | 系统 / 用户, 仅 admin | `App.tsx` `tab === "users"` | `/api/users` | `auth.py` `list_users` / `create_user` / `set_user_active` |
 | CUSTOMER_PORTAL | `/me` | `MePage.tsx` | `/api/me/order-requests` | `order_requests.py` |
 | ORDER | 库存步骤 / 订单 | `App.tsx` `orders` | `/api/orders`, `/api/items`, `/api/stats` | `orders.py`, `items.py`, `order_status.py` |
@@ -149,7 +149,7 @@ cd backend
 
 ### 已完成 (代码与 CHANGELOG 已落地)
 
-- **0.9.46 员工登录临时关闭.** `auth.py` `auth_required()` 在未设 `STOCKGOOD_AUTH_REQUIRED=true` 时固定返回 false (旧的「有员工账号就要求登录」保留为注释). `App.tsx` 员工 `AuthPanel` 和管理口令栏是 `false &&` 短路. 客户 `/apply` `/me` 仍要登录. 恢复前不要把自动登录加回去. unittest / Docker 仍可设 `STOCKGOOD_AUTH_REQUIRED=true`.
+- **0.9.46 员工登录临时关闭.** `auth.py` `auth_required()` 在未设 `STOCKGOOD_AUTH_REQUIRED=true` 时固定返回 false (旧的「有员工账号就要求登录」保留为注释). `App.tsx` 员工 `AuthPanel` 只在 `meta.auth_required` 时出现 (0.20.1), 管理口令栏仍是 `false &&` 短路. 客户 `/apply` `/me` 仍要登录. 恢复前不要把自动登录加回去. unittest / Docker 仍可设 `STOCKGOOD_AUTH_REQUIRED=true`.
 - **0.9.43-0.9.52 模板加购**, 不代付. 白名单按店拆开. 种类与 host (`SHOP_CATALOG`):
   - Shopify permalink, Bushiroad `bushiroad-store.com` 税抜 x 1.1; 税込: `lafary.shop`, `animeshi.jp`, `cocollabo.net`, `qinocop.com`, `mono-mo.com`, `cho-kaguyahime-officialstore.bookstores.jp`
   - FutureShop: `jumpcs.shueisha.co.jp`, `store.kadokawa.co.jp`

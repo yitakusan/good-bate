@@ -1,5 +1,14 @@
 # AI Development Changelog
 
+## 2026-12-25 · FEATURE: AUTH / TUNNEL · 为放到服务器做准备
+
+- 用户要把 Stockgood 放到服务器上，先用 Cloudflare 临时隧道，只把用户端映射出去。那台服务器和别的网站共用，没有 Docker 和 Nginx，所以另写了 `deploy/shared-server/`，不用 `docker-compose.yml`。
+- 对外开放按进程分，不按网址或请求头判断：员工进程（8002）只在本机，客户进程（8012）设 `STOCKGOOD_PUBLIC_ONLY=true`，隧道只指到 8012。`public_only.py` 只写允许的地址，以后加的员工接口默认不对外。
+- 员工登录保持关闭，这是用户以前的选择。服务器上的员工后台靠 SSH 转发进入，外面没有入口。
+- `App.tsx` 的员工登录框从 `false &&` 改回看 `meta.auth_required`。`auth_required()` 没设环境变量时仍返回 false，所以电脑上没有变化。
+- 抓取接口不登录就能用，网址由别人填，所以每次请求（含跳转）都查是不是公开地址（`scrapers/public_address.py`）。新写抓取时 `httpx.AsyncClient` 要带 `event_hooks=PUBLIC_SITES_ONLY`，测试会查。`198.18.0.0/15` 放行，因为有些代理软件把所有域名都解析成这一段。
+- 换了网络，商店的反应也会变：从云服务器打开时，有几家会拒绝或超时，要粘贴网页源代码。
+
 ## 2026-12-25 · FEATURE: ORDER_REQUEST / CUSTOMER_PORTAL · 关掉定金，下单缩成一页
 
 - 用户决定（2026-12-25）：关掉定金，下单越简单越好，只要「贴链接 → 取得商品 → 填数量 → 确认 → 提交」，提交后直接到员工这边。这取代 `client-product-rules.md` 里先付 30% 定金的规则。

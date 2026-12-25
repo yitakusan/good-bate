@@ -38,7 +38,7 @@ def fake_web(pages: dict[str, Page]) -> Iterator[list[str]]:
         return _response(pages.get(str(request.url), 404))
 
     def client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
-        return real_client(*args, **{**kwargs, "transport": httpx.MockTransport(answer)})
+        return real_client(*args, **{**kwargs, "transport": httpx.MockTransport(answer), "event_hooks": {}})
 
     async def curl(url: str) -> httpx.Response:
         async with client(follow_redirects=True) as web:

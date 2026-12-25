@@ -1,6 +1,44 @@
-# Stockgood 服务器部署（模式 B）
+# Stockgood 服务器部署
 
-单机 VPS + Docker Compose：应用（FastAPI + 静态前端）+ Nginx + 日备。
+- 服务器只跑 Stockgood：用下面的「独占一台服务器」。
+- 服务器上已经有别的网站：用「和别的网站共用一台服务器」，不装 Docker 和 Nginx，不改现有网站的配置。
+
+## 和别的网站共用一台服务器
+
+```text
+客户 ── 临时隧道网址 ── cloudflared ── 127.0.0.1:8012  客户进程，只有 /apply 和 /me
+你的电脑 ── SSH 转发 ─────────────── 127.0.0.1:8002  员工进程，外面没有入口
+                                     两个进程用同一个数据库
+```
+
+文件都在 `/srv/stockgood`，用专门的 `stockgood` 用户运行，服务文件在 [`deploy/shared-server/`](../deploy/shared-server/)。
+
+| 位置 | 内容 |
+|---|---|
+| `app/` | 本仓库的 `stockgood/`，加上打包好的 `frontend/dist`（在别处打包，不在服务器上跑 npm） |
+| `app/backend/data/` | 数据库、图片、每天的备份。更新程序时不能覆盖 |
+| `app/logs/` | 隧道日志。第一次要先建好 |
+| `venv/` | `python3 -m venv`，装 `backend/requirements.txt` |
+| `bin/cloudflared` | 官方单个文件，核对 SHA256 |
+| `stockgood.env` | 只有一行 `STOCKGOOD_SESSION_SECRET=随机长字符串`，权限 600 |
+
+启动顺序：`stockgood-staff`（启动时更新数据库结构）、`stockgood-public`、`stockgood-tunnel`，再开 `stockgood-backup.timer`。
+
+开隧道前先在服务器上确认，前三个必须是 404，最后一个是 200：
+
+```bash
+for p in /api/orders /api/recipients /orders /apply; do
+  curl -s -o /dev/null -w "$p %{http_code}\n" http://127.0.0.1:8012$p
+done
+```
+
+- **隧道网址**：每次重启隧道或服务器都会变，要重新发给客户。当前网址在员工后台侧栏底部。
+- **打开员工后台**：在电脑的 `~/.ssh/config` 里加一个 `stockgood-hk`，运行 `deploy/shared-server/open-staff.bat`。给它单独的密钥，服务器上的 `authorized_keys` 写成 `restrict,port-forwarding,permitopen="127.0.0.1:8002"`，这把密钥就只能打开后台，不能登录服务器。
+- **退回**：停掉这几个服务，数据库拷回电脑，再启动电脑上的 Stockgood。两边不要同时用，否则会变成两份数据。
+
+## 独占一台服务器
+
+（模式 B）单机 VPS + Docker Compose：应用（FastAPI + 静态前端）+ Nginx + 日备。
 
 ## 快速开始
 

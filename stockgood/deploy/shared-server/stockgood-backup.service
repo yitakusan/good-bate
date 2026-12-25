@@ -1,0 +1,15 @@
+[Unit]
+Description=Stockgood database backup
+
+[Service]
+Type=oneshot
+Environment=TZ=Asia/Tokyo
+Environment=PATH=/srv/stockgood/venv/bin:/usr/bin:/bin
+ExecStart=/bin/sh /srv/stockgood/app/scripts/backup-db.sh daily
+User=stockgood
+Group=stockgood
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/srv/stockgood/app/backend/data /srv/stockgood/app/logs

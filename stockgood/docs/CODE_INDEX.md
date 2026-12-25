@@ -84,11 +84,11 @@
 
 Cookie 会话登录、登出、当前用户、客户自助注册。可选环境变量要求登录。
 
-**临时**：员工主界面登录已关掉（`auth.py` `auth_required()` 在非强制 `STOCKGOOD_AUTH_REQUIRED=true` 时返回 false；`App.tsx` 员工 `AuthPanel` 已短路）。客户门户登录仍在。
+**临时**：员工主界面登录默认关掉。`auth.py` `auth_required()` 只在设了 `STOCKGOOD_AUTH_REQUIRED=true` 或 `STOCKGOOD_PUBLIC_ONLY=true` 时返回 true，`App.tsx` 这时才显示员工 `AuthPanel`。客户门户登录仍在。
 
 ### 用户入口
 
-- 员工主界面未登录时 `AuthPanel`（`allowRegister=false`；**当前已用 `false &&` 短路，不弹出**）
+- 员工主界面未登录时 `AuthPanel`（`allowRegister=false`；只在 `meta.auth_required` 时出现）
 - `/apply`、`/me` 上的登录/注册（`allowRegister` 因页而异）
 
 ### 前端页面
@@ -937,7 +937,9 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 
 ### 功能说明
 
-本机 Cloudflare 快速隧道，把前端 `5174` 暴露为临时 HTTPS。
+本机 Cloudflare 快速隧道，把前端 `5174` 暴露为临时 HTTPS。员工后台也会一起暴露。
+
+服务器上隧道由系统服务开着，只指到客户进程（见 `docs/deploy.md`）。设了 `STOCKGOOD_TUNNEL_LOG` 时，员工页从日志里读出当前网址，不能开关。
 
 ### 用户入口
 
@@ -1019,7 +1021,9 @@ Cookie 会话登录、登出、当前用户、客户自助注册。可选环境�
 | `backend/app/settings.py` | 环境变量、库模式、CORS | SYSTEM / AUTH |
 | `backend/app/services/order_status.py` | 订单状态由明细汇总 | ORDER / INBOUND / OUTBOUND |
 | `backend/app/tracking_links.py` | 承运商查询 URL | INBOUND / OUTBOUND |
-| `backend/app/rate_limit.py` | 公开接口限流 | ORDER_REQUEST |
+| `backend/app/rate_limit.py` | 公开接口、登录和注册限流 | ORDER_REQUEST / AUTH |
+| `backend/app/public_only.py` | 对外只开客户端时允许的地址 | ORDER_REQUEST / CUSTOMER_PORTAL / AUTH |
+| `backend/app/scrapers/public_address.py` | 抓取时拒绝内网地址 | ORDER_IMPORT / ORDER_REQUEST |
 | `backend/app/notifications.py` | 申请通知（若启用） | ORDER_REQUEST |
 | `frontend/src/main.tsx` | `/` `App`、`/apply`、`/me` 分流 | AUTH / ORDER_REQUEST / CUSTOMER_PORTAL |
 

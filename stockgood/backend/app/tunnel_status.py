@@ -20,7 +20,7 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
-from app.settings import BACKEND_ROOT
+from app.settings import BACKEND_ROOT, get_settings
 
 ROOT = BACKEND_ROOT.parent
 LOGS = ROOT / "logs"
@@ -135,7 +135,35 @@ def _read_url() -> str:
         return ""
 
 
+def _managed_status(log: Path) -> dict[str, object]:
+    """隧道由系统服务开着：日志里最后一个网址就是现在的网址，每次重启都会换。"""
+    try:
+        with open(log, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 200_000))
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        text = ""
+    # 每次启动先记一行 Requesting new quick Tunnel，之后才有新网址
+    current = text.rsplit("Requesting new quick Tunnel", 1)[-1]
+    found = _URL_RE.findall(current)
+    return {
+        "running": bool(found),
+        "url": found[-1] if found else "",
+        "stale": False,
+        "managed": True,
+    }
+
+
+def _refuse_if_managed() -> None:
+    if get_settings().tunnel_log is not None:
+        raise HTTPException(status_code=409, detail="隧道由服务器管理，不能在这里开关")
+
+
 def get_tunnel_status() -> dict[str, object]:
+    log = get_settings().tunnel_log
+    if log is not None:
+        return _managed_status(log)
     running = _cloudflared_running()
     url = _read_url()
     return {
@@ -209,6 +237,7 @@ def _pipe_reader(proc: subprocess.Popen[str]) -> None:
 
 
 def start_tunnel() -> dict[str, object]:
+    _refuse_if_managed()
     if _cloudflared_running():
         status = get_tunnel_status()
         status["ok"] = True
@@ -269,6 +298,7 @@ def start_tunnel() -> dict[str, object]:
 
 
 def stop_tunnel() -> dict[str, object]:
+    _refuse_if_managed()
     pids = _our_tunnel_pids()
     if not pids and not _read_url():
         status = get_tunnel_status()
